@@ -21,7 +21,9 @@ jobs:
         with:
           python-version: "3.12"
       - name: Syntax check
-        run: npm run test:check
+        run: |
+          npm run test:check
+          python -m py_compile core/engine/format_builder.py core/engine/render_word.py
       - name: Build standalone VSIX
         run: npm run build:vsix
       - name: Run cross-platform composite test suite

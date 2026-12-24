@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -64,7 +64,6 @@ export function detectPython(override = '') {
     }
   }
   const missing = { ok: false, command: envPy || 'python', prefixArgs: [], executable: '' };
-  cachedPythonMap.set(cacheKey, missing);
   return missing;
 }
 
@@ -160,12 +159,22 @@ export function normalizeConnectHost(host = '127.0.0.1') {
   return h;
 }
 
-export function atomicWriteFileSync(targetPath, content, encoding = 'utf8') {
-  const abs = resolve(String(targetPath));
+export function atomicWriteFileSync(targetPath, content, encoding = 'utf8', { mode } = {}) {
+  let abs = resolve(String(targetPath));
+  let preserveMode = mode;
+  try {
+    if (existsSync(abs)) {
+      abs = realpathSync(abs);
+      if (preserveMode === undefined && process.platform !== 'win32') {
+        preserveMode = statSync(abs).mode & 0o777;
+      }
+    }
+  } catch {}
   mkdirSync(dirname(abs), { recursive: true });
   const tmp = `${abs}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
   try {
-    writeFileSync(tmp, content, encoding);
+    const writeOpts = preserveMode !== undefined ? { encoding, mode: preserveMode } : encoding;
+    writeFileSync(tmp, content, writeOpts);
     let lastErr = null;
     for (let attempt = 0; attempt < 4; attempt++) {
       try {
@@ -174,8 +183,8 @@ export function atomicWriteFileSync(targetPath, content, encoding = 'utf8') {
       } catch (err) {
         lastErr = err;
         if (err && (err.code === 'EPERM' || err.code === 'EBUSY' || err.code === 'EACCES') && attempt < 3) {
-          const end = Date.now() + 25 * (attempt + 1);
-          while (Date.now() < end) {}
+          const sab = new Int32Array(new SharedArrayBuffer(4));
+          Atomics.wait(sab, 0, 0, 25 * (attempt + 1));
           continue;
         }
         break;
@@ -195,15 +204,19 @@ export function openTargetWithSystem(target) {
   const raw = String(target || '').trim();
   if (!raw) return false;
   if (process.platform === 'win32') {
-    spawn(
+    const child = spawn(
       'powershell.exe',
       ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', 'Start-Process -FilePath $env:MDWP_OPEN_TARGET'],
       { env: { ...process.env, MDWP_OPEN_TARGET: raw }, detached: true, stdio: 'ignore', windowsHide: true },
-    ).unref();
+    );
+    child.on('error', () => {});
+    child.unref();
     return true;
   }
   const opener = process.platform === 'darwin' ? 'open' : 'xdg-open';
-  spawn(opener, [raw], { detached: true, stdio: 'ignore' }).unref();
+  const child = spawn(opener, [raw], { detached: true, stdio: 'ignore' });
+  child.on('error', () => {});
+  child.unref();
   return true;
 }
 

@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 import { randomBytes } from 'node:crypto';
-import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { spawn } from 'node:child_process';
+import { accessSync, constants as fsConstants, existsSync, mkdirSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { delimiter, join, resolve } from 'node:path';
 import { isEntrypoint, openTargetWithSystem, resolveDataDir, resolveDataPaths } from '../../core/lib/env.mjs';
 import { callInstanceApi, findActiveInstance } from '../../core/lib/runtime-registry.mjs';
 import { startServer } from '../../core/server.mjs';
@@ -19,10 +20,23 @@ export function parseAppArgs(argv = process.argv.slice(2)) {
     else if (a === '--height') opts.height = Number.parseInt(next(), 10) || 980;
     else if (a === '--no-browser') opts.openBrowser = false;
     else if (a === '--new') opts.forceNew = true;
-    else if (a === '--detach') opts.detach = true;
     else if (!a.startsWith('-') && !opts.file) opts.file = a;
   }
   return opts;
+}
+
+function findInPath(bins) {
+  const dirs = String(process.env.PATH || '').split(delimiter).filter(Boolean);
+  for (const bin of bins) {
+    for (const d of dirs) {
+      const cand = join(d, bin);
+      try {
+        accessSync(cand, fsConstants.X_OK);
+        return cand;
+      } catch {}
+    }
+  }
+  return '';
 }
 
 export function findChromiumBrowser() {
@@ -46,21 +60,23 @@ export function findChromiumBrowser() {
   }
 
   if (process.platform === 'darwin') {
+    const homeApps = join(homedir(), 'Applications');
     const candidates = [
       '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
       '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
       '/Applications/Chromium.app/Contents/MacOS/Chromium',
       '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
+      join(homeApps, 'Microsoft Edge.app/Contents/MacOS/Microsoft Edge'),
+      join(homeApps, 'Google Chrome.app/Contents/MacOS/Google Chrome'),
     ];
     for (const c of candidates) if (existsSync(c)) return c;
     return '';
   }
 
-  for (const bin of ['microsoft-edge', 'google-chrome', 'chromium', 'chromium-browser']) {
-    const r = spawnSync('which', [bin], { encoding: 'utf8' });
-    if (r.status === 0 && r.stdout.trim()) return r.stdout.trim();
-  }
-  return '';
+  return findInPath([
+    'microsoft-edge', 'microsoft-edge-stable', 'google-chrome', 'google-chrome-stable',
+    'chromium', 'chromium-browser', 'brave-browser',
+  ]);
 }
 
 export function launchFramelessWindow(url, { dataDir, width = 880, height = 980 } = {}) {
@@ -76,6 +92,7 @@ export function launchFramelessWindow(url, { dataDir, width = 880, height = 980 
       '--no-default-browser-check',
     ];
     const child = spawn(browser, args, { detached: true, stdio: 'ignore', windowsHide: false });
+    child.on('error', () => openTargetWithSystem(url));
     child.unref();
     return { launched: true, mode: 'app-window', browser, pid: child.pid };
   }
@@ -99,16 +116,18 @@ export async function runCliApp(opts = {}) {
   if (!opts.forceNew) {
     const existing = await findActiveInstance(paths.runtimePath);
     if (existing) {
+      let openRes = null;
       if (absFile && existsSync(absFile)) {
-        await callInstanceApi(existing, '/api/open-file', {
+        openRes = await callInstanceApi(existing, '/api/open-file', {
           method: 'POST',
           body: { path: absFile, source: 'cli-app' },
-        }).catch(() => {});
+        }).catch(() => null);
       }
       const targetUrl = buildAppUrl(existing.baseUrl, { token: existing.token, file: absFile });
-      const win = opts.openBrowser !== false
+      const alreadyConnected = Boolean(openRes && openRes.listeners > 0);
+      const win = (opts.openBrowser !== false && !alreadyConnected)
         ? launchFramelessWindow(targetUrl, { dataDir, width: opts.width, height: opts.height })
-        : { launched: false };
+        : { launched: false, mode: alreadyConnected ? 'reused-live-tab' : 'none' };
       console.log(`[md-word-preview] attached to running server: ${targetUrl}`);
       return { reused: true, url: targetUrl, instance: existing, window: win };
     }

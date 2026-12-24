@@ -56,7 +56,8 @@ async function testMcpChaosAndLock(root) {
   ]);
   assert.equal(r1.code, 0, r1.stderr);
   const lines1 = r1.stdout.trim().split(/\r?\n/).map((l) => JSON.parse(l));
-  assert.deepEqual(lines1.map((x) => x.id), [1, 2], lines1);
+  assert.equal(lines1.filter((x) => x.error && x.error.code === -32700).length, 2, lines1);
+  assert.deepEqual(lines1.filter((x) => x.id !== null).map((x) => x.id), [1, 2], lines1);
 
   // 2. Content-Type before Content-Length + UTF-8 multi-byte chunked
   const body = JSON.stringify({
@@ -208,8 +209,9 @@ async function testCliAppCleanReuse(root) {
 }
 
 async function testUnpackedVsixMockHost(root) {
-  const vsixPath = join(REPO, 'dist', 'md-word-preview-2.0.0.vsix');
-  assert.ok(existsSync(vsixPath), 'Run npm run build:vsix before composite_suite');
+  const extPkg = JSON.parse(readFileSync(join(REPO, 'adapters', 'vscode-ext', 'package.json'), 'utf8'));
+  const vsixPath = join(REPO, 'dist', `${extPkg.name}-${extPkg.version}.vsix`);
+  assert.ok(existsSync(vsixPath), `Run npm run build:vsix before composite_suite (missing ${vsixPath})`);
   const unpackDir = join(root, 'vsix_unpacked');
   const dataDir = join(root, 'vsix_data');
   const workDir = join(root, 'vsix_work');
@@ -248,6 +250,8 @@ const mockVscode = {
   ViewColumn: { Beside: 2 },
   ConfigurationTarget: { Global: 1 },
   workspace: {
+    workspaceFolders: [{ uri: { fsPath: ${JSON.stringify(workDir)} } }],
+    onDidChangeConfiguration() { return { dispose(){} }; },
     getConfiguration: () => ({
       get(k, def) {
         if (k === 'dataDir') return ${JSON.stringify(dataDir)};
@@ -297,6 +301,127 @@ const ext = require(${JSON.stringify(join(unpackDir, 'extension', 'src', 'extens
   console.log('PASS [4] Standalone unpacked VSIX + mock VSCode host + #/&/+ iframe URL + clean deactivate');
 }
 
+async function testSecurityHardeningAndBlockTags(root) {
+  const dataDir = join(root, 'sec_data');
+  const workDir = join(root, 'sec_work');
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(workDir, { recursive: true });
+  const mdPath = join(workDir, 'sec_ch.md');
+  writeFileSync(mdPath, '# Security\n\n原始段落内容。\n', 'utf8');
+
+  const srv = await startServer({ port: 0, dataDir, token: 'sec_tok_123', registerRuntime: false });
+  try {
+    // 1. Origin: null CSRF blocked (403) + text/plain simple POST blocked (415)
+    const rNullOrigin = await fetch(`${srv.url}/api/state`, {
+      method: 'POST',
+      headers: { 'X-Sidecar-Token': srv.token, 'Origin': 'null', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ autoRefresh: false }),
+    });
+    assert.equal(rNullOrigin.status, 403, 'Origin: null must be rejected');
+
+    const rPlain = await fetch(`${srv.url}/api/state`, {
+      method: 'POST',
+      headers: { 'X-Sidecar-Token': srv.token, 'Content-Type': 'text/plain' },
+      body: JSON.stringify({ autoRefresh: false }),
+    });
+    assert.equal(rPlain.status, 415, 'text/plain JSON POST must be rejected');
+
+    // 2. save-spec must strip builder_script / builder_python
+    const rSpec = await fetch(`${srv.url}/api/presets/save-spec`, {
+      method: 'POST',
+      headers: { 'X-Sidecar-Token': srv.token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ spec: { name: '安全测试预设', builder_script: 'evil.py', builder_python: 'evil_py', header_text: 'Test "Header" & <XML>' } }),
+    });
+    const specData = await rSpec.json();
+    assert.equal(rSpec.status, 200, JSON.stringify(specData));
+    assert.equal(specData.preset.builder_script, undefined, 'builder_script leaked into saved preset!');
+    assert.equal(specData.preset.builder_python, undefined, 'builder_python leaked into saved preset!');
+
+    // 3. Builtin preset deletion bypass blocked (../cn-thesis and CN-THESIS)
+    for (const badId of ['../cn-thesis', 'CN-THESIS', '!!!']) {
+      const rDel = await fetch(`${srv.url}/api/presets/delete`, {
+        method: 'POST',
+        headers: { 'X-Sidecar-Token': srv.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: badId }),
+      });
+      assert.equal(rDel.status, 400, `Builtin delete bypass succeeded for ${badId}`);
+    }
+
+    // 4. .json & dataDir blocked on /api/file and /api/file/save; missing content rejected without truncation
+    const rJsonRead = await fetch(`${srv.url}/api/file?path=${encodeURIComponent(join(dataDir, 'state.json'))}`, {
+      headers: { 'X-Sidecar-Token': srv.token },
+    });
+    assert.ok(rJsonRead.status === 400 || rJsonRead.status === 403, `Reading state.json allowed: ${rJsonRead.status}`);
+    const rMissingContent = await fetch(`${srv.url}/api/file/save`, {
+      method: 'POST',
+      headers: { 'X-Sidecar-Token': srv.token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: mdPath }),
+    });
+    assert.equal(rMissingContent.status, 400, 'Missing content must return 400');
+    assert.ok(readFileSync(mdPath, 'utf8').includes('原始段落内容'), 'File was truncated on missing content!');
+
+    // 5. Block-tag prevAnchor atomic migration + null/empty status validation
+    const rBadStatus = await fetch(`${srv.url}/api/block-tags`, {
+      method: 'POST',
+      headers: { 'X-Sidecar-Token': srv.token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mdPath, anchor: 'aaaa1111bbbb2222', status: '' }),
+    });
+    assert.equal(rBadStatus.status, 400, 'Empty status must return 400');
+    const rAdd = await fetch(`${srv.url}/api/block-tags`, {
+      method: 'POST',
+      headers: { 'X-Sidecar-Token': srv.token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mdPath, anchor: 'aaaa1111bbbb2222', status: 'todo', note: '原备注', snippet: '原摘录', startLine: 3, endLine: 3 }),
+    });
+    const addJson = await rAdd.json();
+    assert.ok(addJson.ok && addJson.tagsStamp, 'Missing tagsStamp on block-tag save');
+    const rMig = await fetch(`${srv.url}/api/block-tags`, {
+      method: 'POST',
+      headers: { 'X-Sidecar-Token': srv.token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mdPath, prevAnchor: 'aaaa1111bbbb2222', anchor: 'cccc3333dddd4444', status: 'doing' }),
+    });
+    const migJson = await rMig.json();
+    assert.ok(migJson.byAnchor['cccc3333dddd4444'] && !migJson.byAnchor['aaaa1111bbbb2222'], 'prevAnchor migration failed');
+    assert.equal(migJson.byAnchor['cccc3333dddd4444'].note, '原备注', 'prevAnchor migration lost note');
+
+    // 6. Verify OOXML header1.xml + footer1.xml exist in built preset docx when pandoc+lxml present
+    const builtDocx = join(dataDir, 'presets', `${specData.preset.id}.docx`);
+    if (existsSync(builtDocx)) {
+      const py = detectPython();
+      const chk = spawnSync(py.command, [...py.prefixArgs, '-c',
+        'import sys, zipfile; z=set(zipfile.ZipFile(sys.argv[1]).namelist()); assert "word/footer1.xml" in z and "word/header1.xml" in z, z; print("OOXML_HF_OK")',
+        builtDocx,
+      ], { encoding: 'utf8', windowsHide: true });
+      assert.equal(chk.status, 0, chk.stderr || chk.stdout);
+    }
+  } finally {
+    await srv.close();
+  }
+
+  // 7. Concurrent 5x5 offline MCP block-tags lock stress
+  const stressDir = join(root, 'blk_stress');
+  mkdirSync(stressDir, { recursive: true });
+  const workers = Array.from({ length: 5 }, (_, w) => new Promise((res, rej) => {
+    const c = spawn(process.execPath, [MCP_BIN], {
+      env: { ...process.env, MD_WORD_PREVIEW_DATA_DIR: stressDir },
+      stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+    });
+    let out = '';
+    c.stdout.on('data', (d) => { out += d.toString('utf8'); });
+    c.on('close', (code) => code === 0 ? res(out) : rej(new Error(`blk worker ${w} exit ${code}`)));
+    for (let k = 0; k < 5; k++) {
+      c.stdin.write(JSON.stringify({
+        jsonrpc: '2.0', id: k + 1, method: 'tools/call',
+        params: { name: 'update_block_tag', arguments: { md_path: mdPath, raw_text: `并发段落_${w}_${k}`, status: 'todo', note: `bn_${w}_${k}` } },
+      }) + '\n');
+    }
+    c.stdin.end();
+  }));
+  await Promise.all(workers);
+  const blkStore = JSON.parse(readFileSync(join(stressDir, 'block-tags.json'), 'utf8'));
+  assert.equal(Object.keys(blkStore).length, 25, `Expected 25 concurrent block tags, got ${Object.keys(blkStore).length}`);
+  console.log('PASS [5] Security (CSRF/builder_script/builtin/dataDir) + block-tag lock 25/25 + OOXML header/footer');
+}
+
 async function main() {
   const root = mkdtempSync(join(tmpdir(), 'mdwp-composite-'));
   try {
@@ -304,6 +429,7 @@ async function main() {
     await testSpecialCharsSecurityAndScan(root);
     await testCliAppCleanReuse(root);
     await testUnpackedVsixMockHost(root);
+    await testSecurityHardeningAndBlockTags(root);
     console.log('ALL_COMPOSITE_SUITE_PASSED!');
   } finally {
     rmSync(root, { recursive: true, force: true });

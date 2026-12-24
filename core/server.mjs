@@ -2,9 +2,9 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir } from 'node:os';
-import { delimiter, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
+import { delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { listBlockTags, upsertBlockTag } from './lib/block-tags.mjs';
-import { createBridge } from './lib/bridge.mjs';
+import { createBridge, extractMarkdownImageRefs, resolveResourceCandidate } from './lib/bridge.mjs';
 import { PUBLIC_DIR, atomicWriteFileSync, isEntrypoint, normalizeConnectHost } from './lib/env.mjs';
 import { assertTextPath, cleanAssetRelPath, listFigureTags, upsertFigureTag } from './lib/figure-tags.mjs';
 import { clearRuntimeInfo, writeRuntimeInfo } from './lib/runtime-registry.mjs';
@@ -46,15 +46,9 @@ function computeTagsStamp(figFile, blkFile) {
 
 function computeAssetsStamp(mdPath, mdText) {
   const baseDir = dirname(resolve(String(mdPath)));
-  const seen = new Set();
   const parts = [];
-  const re = /!\[[^\]]*\]\(([^)]+)\)/g;
-  let m;
-  while ((m = re.exec(String(mdText || ''))) !== null) {
-    const rel = cleanAssetRelPath(m[1]);
-    if (!rel || /^https?:|^data:/i.test(rel) || seen.has(rel)) continue;
-    seen.add(rel);
-    const abs = resolve(baseDir, rel);
+  for (const rel of extractMarkdownImageRefs(mdText)) {
+    const abs = resolveResourceCandidate(baseDir, rel);
     try { const st = statSync(abs); parts.push(`${rel}:${Math.round(st.mtimeMs)}:${st.size}`); }
     catch { parts.push(`${rel}:0:0`); }
   }
@@ -102,13 +96,36 @@ function loadPreloadJs(useAgySdk) {
   return UNIVERSAL_PRELOAD;
 }
 
-function isAllowedOrigin(req) {
+function isLoopbackHostName(h) {
+  const s = String(h || '').trim().toLowerCase();
+  return s === '127.0.0.1' || s === 'localhost' || s === '::1' || s === '[::1]';
+}
+
+function isAllowedHost(req, hasToken) {
+  const rawHost = String(req.headers.host || '').trim();
+  if (!rawHost) return false;
+  try {
+    const parsed = new URL(`http://${rawHost}`);
+    if (isLoopbackHostName(parsed.hostname)) return true;
+    return Boolean(hasToken);
+  } catch {
+    return false;
+  }
+}
+
+function isAllowedOrigin(req, hasToken) {
   const origin = String(req.headers.origin || '').trim();
-  if (!origin || origin === 'null') return true;
+  if (!origin) return true;
+  if (origin === 'null') return false;
   if (/^vscode-webview:\/\//i.test(origin) || /^sidecar:\/\//i.test(origin)) return true;
   try {
     const u = new URL(origin);
-    return u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '[::1]' || u.hostname === '::1';
+    if (isLoopbackHostName(u.hostname)) return true;
+    if (hasToken) {
+      const fwd = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim().toLowerCase();
+      if (fwd && u.host.toLowerCase() === fwd) return true;
+    }
+    return false;
   } catch {
     return false;
   }
@@ -144,16 +161,26 @@ function sendJson(res, status, data) {
 
 function readJson(req, maxBytes = 2 * 1024 * 1024) {
   return new Promise((resolveP, rejectP) => {
+    const ct = String(req.headers['content-type'] || '').toLowerCase();
     let total = 0;
+    let tooLarge = false;
     const chunks = [];
     req.on('data', (c) => {
+      if (tooLarge) return;
       total += c.length;
-      if (total > maxBytes) { req.destroy(); rejectP(Object.assign(new Error('请求体过大'), { statusCode: 413 })); return; }
+      if (total > maxBytes) { tooLarge = true; chunks.length = 0; return; }
       chunks.push(c);
     });
     req.on('end', () => {
+      if (tooLarge) return rejectP(Object.assign(new Error('请求体过大'), { statusCode: 413 }));
       const s = Buffer.concat(chunks).toString('utf8').trim();
       if (!s) return resolveP({});
+      if (ct && !ct.includes('application/json') && !ct.includes('+json')) {
+        return rejectP(Object.assign(new Error('POST JSON 接口要求 Content-Type: application/json'), { statusCode: 415 }));
+      }
+      if (!ct && req.headers.origin) {
+        return rejectP(Object.assign(new Error('缺少 Content-Type: application/json'), { statusCode: 415 }));
+      }
       try { resolveP(JSON.parse(s)); } catch { rejectP(Object.assign(new Error('JSON 格式错误'), { statusCode: 400 })); }
     });
     req.on('error', rejectP);
@@ -184,9 +211,13 @@ export async function startServer(options = {}) {
   const uiToken = options.token !== undefined
     ? String(options.token || '')
     : String(process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || process.env.MD_WORD_PREVIEW_TOKEN || '');
+  if (!isLoopbackHostName(host) && !uiToken) {
+    throw new Error(`禁止在非回环地址 (${host}) 无 --token 监听，请传入 --token`);
+  }
   const initialFile = options.file ? resolve(String(options.file)) : '';
   const registerRuntime = options.registerRuntime !== false;
   const bootId = sha1Hex(`${process.pid}:${Date.now()}:${Math.random()}`).slice(0, 12);
+  let inFlightSaves = 0;
 
   const bridge = createBridge({
     dataDir: options.dataDir,
@@ -194,6 +225,17 @@ export async function startServer(options = {}) {
     renderBackend: options.renderBackend,
   });
   await bridge.ensureInit();
+  const dataDirReal = (() => { try { return realpathSync(bridge.paths.dataDir); } catch { return resolve(bridge.paths.dataDir); } })();
+  function assertUserTextPath(p) {
+    const abs = assertTextPath(p);
+    const cmp = (() => { try { return existsSync(abs) ? realpathSync(abs) : abs; } catch { return abs; } })();
+    const rel = relative(dataDirReal, cmp);
+    const isOutside = rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel);
+    if (!rel || !isOutside) {
+      throw Object.assign(new Error('禁止通过文档接口访问插件内部数据目录'), { statusCode: 403 });
+    }
+    return abs;
+  }
   if (initialFile && existsSync(initialFile)) {
     bridge.saveState({ lastFile: initialFile });
   }
@@ -246,7 +288,7 @@ export async function startServer(options = {}) {
 
     if (method === 'POST' && p === '/api/open-file') {
       const body = await readJson(req);
-      const abs = assertTextPath(body.path);
+      const abs = assertUserTextPath(body.path);
       if (!existsSync(abs)) return sendJson(res, 404, { ok: false, error: `文件不存在: ${abs}` });
       bridge.saveState({ lastFile: abs });
       broadcast('open-file', { path: abs, source: body.source || 'api', ts: Date.now() });
@@ -267,7 +309,7 @@ export async function startServer(options = {}) {
     }
 
     if (method === 'GET' && p === '/api/file') {
-      const abs = assertTextPath(url.searchParams.get('path'));
+      const abs = assertUserTextPath(url.searchParams.get('path'));
       if (!existsSync(abs)) return sendJson(res, 404, { ok: false, error: `文件不存在: ${abs}` });
       const content = readFileSync(abs, 'utf8');
       const st = statSync(abs);
@@ -283,7 +325,7 @@ export async function startServer(options = {}) {
     }
 
     if (method === 'GET' && p === '/api/file/stat') {
-      const abs = assertTextPath(url.searchParams.get('path'));
+      const abs = assertUserTextPath(url.searchParams.get('path'));
       if (!existsSync(abs)) {
         return sendJson(res, 404, { ok: false, exists: false, bootId, assetVersion: computeUiAssetVersion() });
       }
@@ -306,57 +348,74 @@ export async function startServer(options = {}) {
 
     if (method === 'POST' && p === '/api/file/save') {
       const body = await readJson(req, 10 * 1024 * 1024);
-      const abs = assertTextPath(body.path);
-      const nextContent = String(body.content ?? '');
-      if (body.baseHash && !body.force && existsSync(abs)) {
-        const diskContent = readFileSync(abs, 'utf8');
-        const diskHash = sha1Hex(diskContent);
-        if (diskHash !== body.baseHash && diskContent !== nextContent) {
-          const dst = statSync(abs);
-          return sendJson(res, 409, {
-            ok: false, conflict: true, error: '磁盘文件已被外部或 AI 更新',
-            path: abs, diskContent, diskHash, mtimeMs: dst.mtimeMs, size: dst.size,
-          });
-        }
+      const abs = assertUserTextPath(body.path);
+      if (typeof body.content !== 'string') {
+        return sendJson(res, 400, { ok: false, error: '缺少字符串类型的 content 字段' });
       }
-      atomicWriteFileSync(abs, nextContent, 'utf8');
-      const st = statSync(abs);
-      bridge.saveState({ lastFile: abs });
-      return sendJson(res, 200, {
-        ok: true, path: abs, mtimeMs: st.mtimeMs, size: st.size,
-        contentHash: sha1Hex(nextContent),
-        assetsStamp: computeAssetsStamp(abs, nextContent),
-      });
+      const nextContent = body.content;
+      inFlightSaves++;
+      try {
+        if (body.baseHash && !body.force) {
+          if (!existsSync(abs)) {
+            return sendJson(res, 409, { ok: false, conflict: true, error: '目标文件已在磁盘上被删除', path: abs, diskContent: '', diskHash: '' });
+          }
+          const diskContent = readFileSync(abs, 'utf8');
+          const diskHash = sha1Hex(diskContent);
+          if (diskHash !== body.baseHash && diskContent !== nextContent) {
+            const dst = statSync(abs);
+            return sendJson(res, 409, {
+              ok: false, conflict: true, error: '磁盘文件已被外部或 AI 更新',
+              path: abs, diskContent, diskHash, mtimeMs: dst.mtimeMs, size: dst.size,
+            });
+          }
+        }
+        atomicWriteFileSync(abs, nextContent, 'utf8');
+        const st = statSync(abs);
+        bridge.saveState({ lastFile: abs });
+        return sendJson(res, 200, {
+          ok: true, path: abs, mtimeMs: st.mtimeMs, size: st.size,
+          contentHash: sha1Hex(nextContent),
+          assetsStamp: computeAssetsStamp(abs, nextContent),
+        });
+      } finally {
+        inFlightSaves = Math.max(0, inFlightSaves - 1);
+      }
     }
 
     if (method === 'POST' && p === '/api/render') {
-      const body = await readJson(req);
-      const abs = assertTextPath(body.path);
+      const body = await readJson(req, 10 * 1024 * 1024);
+      const abs = assertUserTextPath(body.path);
       if (typeof body.content === 'string' && body.saveBeforeRender) {
         if (body.baseHash && existsSync(abs)) {
           const diskContent = readFileSync(abs, 'utf8');
-          if (sha1Hex(diskContent) !== body.baseHash && diskContent !== body.content) {
-            return sendJson(res, 409, { ok: false, conflict: true, error: '渲染前检测到磁盘文件已被外部更新' });
+          const diskHash = sha1Hex(diskContent);
+          if (diskHash !== body.baseHash && diskContent !== body.content) {
+            const dst = statSync(abs);
+            return sendJson(res, 409, {
+              ok: false, conflict: true, error: '渲染前检测到磁盘文件已被外部更新',
+              path: abs, diskContent, diskHash, mtimeMs: dst.mtimeMs, size: dst.size,
+            });
           }
         }
         atomicWriteFileSync(abs, body.content, 'utf8');
       }
       const presetId = body.presetId || bridge.loadState().lastPresetId || 'cn-thesis';
-      const dpi = Number(body.dpi) || 150;
+      const dpi = Math.max(72, Math.min(600, Math.round(Number(body.dpi) || 150)));
       bridge.saveState({ lastFile: abs, lastPresetId: presetId, dpi });
       const result = await bridge.renderWithCache({ mdPath: abs, presetId, dpi, force: Boolean(body.force), backend: body.backend || '' });
       return sendJson(res, 200, result);
     }
 
     if (method === 'GET' && p === '/api/asset') {
-      const baseAbs = assertTextPath(url.searchParams.get('base'));
+      const baseAbs = assertUserTextPath(url.searchParams.get('base'));
       if (!existsSync(baseAbs)) return sendJson(res, 404, { ok: false, error: '基准文档不存在' });
       const rel = cleanAssetRelPath(url.searchParams.get('rel'), { alreadyDecoded: true });
-      if (!rel || isAbsolute(rel)) return sendJson(res, 400, { ok: false, error: '非法图片路径' });
-      const imgAbs = resolve(dirname(baseAbs), rel);
-      const ext = extname(imgAbs).toLowerCase();
-      if (!IMAGE_EXTS.has(ext)) return sendJson(res, 400, { ok: false, error: `不支持的图片类型: ${ext}` });
+      if (!rel || isAbsolute(rel) || /^[A-Za-z]:/.test(rel)) return sendJson(res, 400, { ok: false, error: '非法图片路径' });
+      const imgAbs = resolveResourceCandidate(dirname(baseAbs), rel);
       if (!existsSync(imgAbs) || !statSync(imgAbs).isFile()) return sendJson(res, 404, { ok: false, error: `图片不存在: ${imgAbs}` });
+      const imgReal = realpathSync(imgAbs);
+      const ext = extname(imgReal).toLowerCase();
+      if (!IMAGE_EXTS.has(ext)) return sendJson(res, 403, { ok: false, error: `禁止读取非图片目标: ${ext || '(无扩展名)'}` });
       const headers = {
         'Content-Type': ASSET_MIME[ext] || 'application/octet-stream',
         'Cache-Control': 'no-cache',
@@ -364,7 +423,7 @@ export async function startServer(options = {}) {
       };
       if (ext === '.svg') headers['Content-Security-Policy'] = 'sandbox';
       res.writeHead(200, headers);
-      return res.end(readFileSync(imgAbs));
+      return res.end(readFileSync(imgReal));
     }
 
     if (method === 'GET' && p === '/api/page') {
@@ -375,18 +434,27 @@ export async function startServer(options = {}) {
       }
       const imgPath = join(bridge.paths.cacheDir, cacheKey, file);
       if (!existsSync(imgPath)) return sendJson(res, 404, { ok: false, error: '页面图片不存在' });
-      res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'private, max-age=3600' });
+      res.writeHead(200, {
+        'Content-Type': 'image/png',
+        'Cache-Control': 'no-cache',
+        'X-Content-Type-Options': 'nosniff',
+      });
       return res.end(readFileSync(imgPath));
     }
 
     if (method === 'POST' && p === '/api/export') {
-      const body = await readJson(req);
-      const abs = assertTextPath(body.path);
+      const body = await readJson(req, 10 * 1024 * 1024);
+      const abs = assertUserTextPath(body.path);
       if (typeof body.content === 'string' && body.saveBeforeExport) {
         if (body.baseHash && existsSync(abs)) {
           const diskContent = readFileSync(abs, 'utf8');
-          if (sha1Hex(diskContent) !== body.baseHash && diskContent !== body.content) {
-            return sendJson(res, 409, { ok: false, conflict: true, error: '导出前检测到磁盘文件已被外部更新' });
+          const diskHash = sha1Hex(diskContent);
+          if (diskHash !== body.baseHash && diskContent !== body.content) {
+            const dst = statSync(abs);
+            return sendJson(res, 409, {
+              ok: false, conflict: true, error: '导出前检测到磁盘文件已被外部更新',
+              path: abs, diskContent, diskHash, mtimeMs: dst.mtimeMs, size: dst.size,
+            });
           }
         }
         atomicWriteFileSync(abs, body.content, 'utf8');
@@ -436,8 +504,9 @@ export async function startServer(options = {}) {
     if (method === 'POST' && p === '/api/figure-tags') {
       const body = await readJson(req);
       const out = upsertFigureTag(bridge.paths.figureTagsPath, body || {});
-      broadcast('figure-tags-updated', { mdPath: body.mdPath || '', key: out.key, tag: out.tag, ts: Date.now() });
-      return sendJson(res, 200, { ok: true, ...out });
+      const tagsStamp = computeTagsStamp(bridge.paths.figureTagsPath, bridge.paths.blockTagsPath);
+      broadcast('figure-tags-updated', { mdPath: body.mdPath || '', key: out.key, tag: out.tag, tagsStamp, ts: Date.now() });
+      return sendJson(res, 200, { ok: true, tagsStamp, ...out });
     }
 
     if (method === 'GET' && p === '/api/block-tags') {
@@ -450,8 +519,9 @@ export async function startServer(options = {}) {
     if (method === 'POST' && p === '/api/block-tags') {
       const body = await readJson(req);
       const out = upsertBlockTag(bridge.paths.blockTagsPath, body || {});
-      broadcast('block-tags-updated', { mdPath: body.mdPath || '', key: out.key, anchor: out.tag ? out.tag.anchor : (body.anchor || ''), tag: out.tag, ts: Date.now() });
-      return sendJson(res, 200, { ok: true, ...out });
+      const tagsStamp = computeTagsStamp(bridge.paths.figureTagsPath, bridge.paths.blockTagsPath);
+      broadcast('block-tags-updated', { mdPath: body.mdPath || '', key: out.key, anchor: out.tag ? out.tag.anchor : (body.anchor || ''), tag: out.tag, tagsStamp, ts: Date.now() });
+      return sendJson(res, 200, { ok: true, tagsStamp, ...out });
     }
 
     if (method === 'POST' && p === '/api/state') {
@@ -463,8 +533,9 @@ export async function startServer(options = {}) {
 
   const server = createServer(async (req, res) => {
     try {
-      const url = new URL(req.url || '/', `http://${host}`);
+      const url = new URL(req.url || '/', 'http://127.0.0.1');
       const method = (req.method || 'GET').toUpperCase();
+      if (!isAllowedHost(req, Boolean(uiToken))) return sendJson(res, 403, { ok: false, error: 'Forbidden Host' });
 
       if (method === 'GET' && (url.pathname === '/health' || url.pathname === '/healthz')) {
         return sendJson(res, 200, { ok: true, bootId, mode, assetVersion: computeUiAssetVersion() });
@@ -509,7 +580,7 @@ export async function startServer(options = {}) {
         return res.end(readFileSync(targetReal));
       }
       if (url.pathname.startsWith('/api/')) {
-        if (!isAllowedOrigin(req)) return sendJson(res, 403, { ok: false, error: 'Forbidden Origin' });
+        if (!isAllowedOrigin(req, Boolean(uiToken))) return sendJson(res, 403, { ok: false, error: 'Forbidden Origin' });
         if (!verifyToken(req, url, uiToken)) return sendJson(res, 401, { ok: false, error: 'Unauthorized' });
         return await handleApi(req, res, url, method);
       }
@@ -544,10 +615,11 @@ export async function startServer(options = {}) {
     for (const r of sseClients) { try { r.end(); } catch {} }
     sseClients.clear();
     if (registerRuntime) clearRuntimeInfo(bridge.paths.runtimePath, process.pid, bootId);
+    if (typeof server.closeIdleConnections === 'function') server.closeIdleConnections();
     await new Promise((r) => server.close(r));
   }
 
-  return { server, host: connectHost, port: actualPort, url: baseUrl, token: uiToken, bootId, mode, bridge, broadcast, close };
+  return { server, host: connectHost, port: actualPort, url: baseUrl, token: uiToken, bootId, mode, bridge, broadcast, getInFlightSaves: () => inFlightSaves, close };
 }
 
 if (isEntrypoint(import.meta.url)) {

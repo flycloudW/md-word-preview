@@ -13,4 +13,7 @@ tests/_tmp*/
 tests/artifacts/
 state.json
 figure-tags.json
+block-tags.json
 runtime.json
+*.lock
+*.tmp

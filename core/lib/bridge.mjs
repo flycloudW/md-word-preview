@@ -1,17 +1,25 @@
 import { createHash } from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
-  copyFileSync, existsSync, mkdirSync, readdirSync,
-  readFileSync, rmSync, statSync, writeFileSync,
+  copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync,
+  readFileSync, rmSync, statSync,
 } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import {
   CORE_DIR, ENGINE_DIR, atomicWriteFileSync, detectCapabilities, detectPython,
   openFileWithSystem, resolveDataDir, resolveDataPaths,
 } from './env.mjs';
-import { cleanAssetRelPath } from './figure-tags.mjs';
+import { cleanAssetRelPath, withFileLock } from './figure-tags.mjs';
 
 const BUILTIN_IDS = new Set(['cn-thesis', 'cn-thesis-20pt', 'clean-report']);
+const ALLOWED_SPEC_KEYS = new Set([
+  'name', 'description',
+  'margin_top_cm', 'margin_bottom_cm', 'margin_left_cm', 'margin_right_cm',
+  'body_font_cn', 'body_font_en', 'body_size_pt',
+  'line_spacing_type', 'line_spacing_val', 'first_line_indent_chars',
+  'space_before_pt', 'space_after_pt',
+  'h1', 'h2', 'h3', 'three_line_table', 'table_size_pt', 'page_number', 'header_text',
+]);
 const SKIP_DIRS = new Set([
   '.git', 'node_modules', '__pycache__', '.venv', 'venv', '_envs',
   'cache', 'dist', 'build', '.next', '.idea', '.vscode',
@@ -83,7 +91,7 @@ export function normalizeRawPath(raw) {
   if (/^file:\/\//i.test(s)) {
     s = s.replace(/[#?].*$/, '');
     try { s = decodeURIComponent(s); } catch {}
-    s = s.replace(/^file:\/\/\/?/i, '');
+    s = s.replace(/^file:\/\/(?:localhost)?\/?/i, '');
     if (process.platform === 'win32') {
       if (/^\/[A-Za-z]:/.test(s)) s = s.slice(1);
       s = s.replace(/\//g, '\\');
@@ -94,6 +102,33 @@ export function normalizeRawPath(raw) {
     s = s.replace(/#L\d+(?:-L?\d+)?$/i, '').replace(/:\d+(?::\d+)?$/, '');
   }
   return s.trim();
+}
+
+export function extractMarkdownImageRefs(mdText) {
+  const refs = [];
+  const seen = new Set();
+  const text = String(mdText || '');
+  const mdRe = /!\[[^\]]*\]\((<[^>]+>|(?:[^()]|\([^)]*\))+?)(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)/g;
+  let m;
+  while ((m = mdRe.exec(text)) !== null) {
+    const rel = cleanAssetRelPath(m[1]);
+    if (rel && !/^https?:|^data:/i.test(rel) && !seen.has(rel)) { seen.add(rel); refs.push(rel); }
+  }
+  const htmlRe = /<img\b[^>]*?\bsrc=["']([^"']+)["']/gi;
+  while ((m = htmlRe.exec(text)) !== null) {
+    const rel = cleanAssetRelPath(m[1]);
+    if (rel && !/^https?:|^data:/i.test(rel) && !seen.has(rel)) { seen.add(rel); refs.push(rel); }
+  }
+  return refs;
+}
+
+export function resolveResourceCandidate(baseDir, rel) {
+  const dirs = [baseDir, join(baseDir, 'images'), join(baseDir, 'assets'), join(baseDir, 'figs')];
+  for (const d of dirs) {
+    const cand = resolve(d, rel);
+    if (existsSync(cand)) return cand;
+  }
+  return resolve(baseDir, rel);
 }
 
 export function createBridge({ dataDir = '', pythonOverride = '', renderBackend = '' } = {}) {
@@ -107,7 +142,7 @@ export function createBridge({ dataDir = '', pythonOverride = '', renderBackend 
     return cachedCaps;
   }
 
-  function runPython(scriptName, args = [], stdinData = '') {
+  function runPython(scriptName, args = [], stdinData = '', timeoutMs = 150000) {
     const py = detectPython(pythonOverride);
     if (!py.ok) {
       return Promise.reject(new Error('未检测到可用 Python 环境，可设置环境变量 MD_WORD_PREVIEW_PYTHON 指定路径'));
@@ -119,12 +154,28 @@ export function createBridge({ dataDir = '', pythonOverride = '', renderBackend 
         env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
         windowsHide: true,
       });
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try {
+          if (process.platform === 'win32' && child.pid) {
+            spawnSync('taskkill', ['/F', '/T', '/PID', String(child.pid)], { windowsHide: true, timeout: 4000 });
+          } else {
+            child.kill('SIGKILL');
+          }
+        } catch {}
+        rejectPromise(new Error(`Python 渲染进程 ${scriptName} 超时（>${Math.round(timeoutMs / 1000)}s），已强制终止`));
+      }, timeoutMs);
       const out = [];
       const err = [];
       child.stdout.on('data', (c) => out.push(c));
       child.stderr.on('data', (c) => err.push(c));
-      child.on('error', rejectPromise);
+      child.on('error', (e) => { if (!settled) { settled = true; clearTimeout(timer); rejectPromise(e); } });
       child.on('close', (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
         const stdout = Buffer.concat(out).toString('utf8').trim();
         const stderr = Buffer.concat(err).toString('utf8').trim();
         if (code !== 0) {
@@ -150,7 +201,7 @@ export function createBridge({ dataDir = '', pythonOverride = '', renderBackend 
     mkdirSync(paths.cacheDir, { recursive: true });
     for (const preset of BUILTIN_JSON_SPECS) {
       const jp = join(paths.presetsDir, `${preset.id}.json`);
-      if (!existsSync(jp)) writeFileSync(jp, JSON.stringify(preset, null, 2), 'utf8');
+      if (!existsSync(jp)) atomicWriteFileSync(jp, JSON.stringify(preset, null, 2), 'utf8');
     }
     const caps = getCapabilities(true);
     if (caps.python && caps.pandoc && caps.lxml) {
@@ -172,16 +223,28 @@ export function createBridge({ dataDir = '', pythonOverride = '', renderBackend 
     };
     try {
       if (!existsSync(paths.statePath)) return fallback;
-      return { ...fallback, ...JSON.parse(readFileSync(paths.statePath, 'utf8')) };
+      const parsed = JSON.parse(readFileSync(paths.statePath, 'utf8'));
+      const merged = { ...fallback, ...(parsed && typeof parsed === 'object' ? parsed : {}) };
+      if (!Array.isArray(merged.scanRoots)) merged.scanRoots = fallback.scanRoots;
+      return merged;
     } catch {
       return fallback;
     }
   }
 
   function saveState(patch) {
-    const next = { ...loadState(), ...patch };
-    atomicWriteFileSync(paths.statePath, JSON.stringify(next, null, 2), 'utf8');
-    return next;
+    const src = patch && typeof patch === 'object' ? patch : {};
+    const cleanPatch = {};
+    if (typeof src.lastFile === 'string') cleanPatch.lastFile = src.lastFile;
+    if (typeof src.lastPresetId === 'string') cleanPatch.lastPresetId = src.lastPresetId;
+    if (Array.isArray(src.scanRoots)) cleanPatch.scanRoots = src.scanRoots.filter((s) => typeof s === 'string' && s.trim()).slice(0, 12);
+    if (typeof src.autoRefresh === 'boolean') cleanPatch.autoRefresh = src.autoRefresh;
+    if (Number.isFinite(Number(src.dpi))) cleanPatch.dpi = Math.max(72, Math.min(600, Math.round(Number(src.dpi))));
+    return withFileLock(paths.statePath, () => {
+      const next = { ...loadState(), ...cleanPatch };
+      atomicWriteFileSync(paths.statePath, JSON.stringify(next, null, 2), 'utf8');
+      return next;
+    });
   }
 
   function listPresets() {
@@ -204,10 +267,15 @@ export function createBridge({ dataDir = '', pythonOverride = '', renderBackend 
   }
 
   async function saveSpecPreset(specInput) {
-    const rawId = String(specInput.id || '').trim();
-    const safeExisting = /^[a-zA-Z0-9_\u4e00-\u9fa5-]{1,64}$/.test(rawId) && !BUILTIN_IDS.has(rawId) ? rawId : '';
-    const id = safeExisting || slugifyId(specInput.name || '自定义格式');
-    const spec = { ...BASE_SPEC, ...specInput, id, kind: 'spec' };
+    const raw = specInput && typeof specInput === 'object' ? specInput : {};
+    const rawId = String(raw.id || '').trim();
+    const safeExisting = /^[a-zA-Z0-9_\u4e00-\u9fa5-]{1,64}$/.test(rawId) && !BUILTIN_IDS.has(rawId.toLowerCase()) ? rawId : '';
+    const id = safeExisting || slugifyId(raw.name || '自定义格式');
+    const filtered = {};
+    for (const k of ALLOWED_SPEC_KEYS) {
+      if (raw[k] !== undefined) filtered[k] = raw[k];
+    }
+    const spec = { ...BASE_SPEC, ...filtered, id, kind: 'spec' };
     const jsonPath = resolve(paths.presetsDir, `${id}.json`);
     const docxPath = resolve(paths.presetsDir, `${id}.docx`);
     const relJson = relative(paths.presetsDir, jsonPath);
@@ -233,7 +301,7 @@ export function createBridge({ dataDir = '', pythonOverride = '', renderBackend 
       if (buf.length < 100 || buf[0] !== 0x50 || buf[1] !== 0x4b) {
         throw new Error('上传的文件不是有效的 .docx 模板');
       }
-      writeFileSync(docxPath, buf);
+      atomicWriteFileSync(docxPath, buf, null);
     } else if (sourcePath) {
       const abs = resolve(sourcePath);
       if (!existsSync(abs) || extname(abs).toLowerCase() !== '.docx') {
@@ -250,13 +318,14 @@ export function createBridge({ dataDir = '', pythonOverride = '', renderBackend 
       kind: 'docx',
       sourcePath: sourcePath || '',
     };
-    writeFileSync(join(paths.presetsDir, `${id}.json`), JSON.stringify(meta, null, 2), 'utf8');
+    atomicWriteFileSync(join(paths.presetsDir, `${id}.json`), JSON.stringify(meta, null, 2), 'utf8');
     return { ...meta, builtin: false, hasDocx: true };
   }
 
   function deletePreset(id) {
-    if (!id || BUILTIN_IDS.has(id)) throw new Error('内置预设不可删除');
-    const safe = String(id).replace(/[^a-zA-Z0-9_\u4e00-\u9fa5-]/g, '');
+    const safe = String(id || '').replace(/[^a-zA-Z0-9_\u4e00-\u9fa5-]/g, '');
+    if (!safe) throw Object.assign(new Error('非法预设 ID'), { statusCode: 400 });
+    if (BUILTIN_IDS.has(safe.toLowerCase())) throw Object.assign(new Error('内置预设不可删除'), { statusCode: 400 });
     rmSync(join(paths.presetsDir, `${safe}.json`), { force: true });
     rmSync(join(paths.presetsDir, `${safe}.docx`), { force: true });
     return { ok: true, id: safe };
@@ -324,21 +393,16 @@ export function createBridge({ dataDir = '', pythonOverride = '', renderBackend 
     const presets = listPresets();
     const preset = presets.find((p) => p.id === presetId) || presets[0];
     if (!preset) throw new Error('未找到可用格式预设');
+    const safeDpi = Math.max(72, Math.min(600, Math.round(Number(dpi) || 150)));
 
     const refDocx = join(paths.presetsDir, `${preset.id}.docx`);
     const mdBuf = readFileSync(absMd);
     const mdText = mdBuf.toString('utf8');
     const baseDir = dirname(absMd);
     const imgParts = [];
-    const seenImg = new Set();
-    const imgRe = /!\[[^\]]*\]\(([^)]+)\)/g;
-    let im;
-    while ((im = imgRe.exec(mdText)) !== null) {
-      const rel = cleanAssetRelPath(im[1]);
-      if (!rel || /^https?:|^data:/i.test(rel) || seenImg.has(rel)) continue;
-      seenImg.add(rel);
+    for (const rel of extractMarkdownImageRefs(mdText)) {
       try {
-        const ist = statSync(resolve(baseDir, rel));
+        const ist = statSync(resolveResourceCandidate(baseDir, rel));
         imgParts.push(`${rel}:${Math.round(ist.mtimeMs)}:${ist.size}`);
       } catch {
         imgParts.push(`${rel}:0:0`);
@@ -354,7 +418,7 @@ export function createBridge({ dataDir = '', pythonOverride = '', renderBackend 
       .update(imgParts.join('\n'))
       .update(JSON.stringify(preset))
       .update(String(presetStat))
-      .update(String(dpi))
+      .update(String(safeDpi))
       .update(String(activeBackend))
       .digest('hex')
       .slice(0, 16);
@@ -376,12 +440,12 @@ export function createBridge({ dataDir = '', pythonOverride = '', renderBackend 
         reference_docx: existsSync(refDocx) ? refDocx : '',
         spec: preset,
         out_dir: outDir,
-        dpi,
+        dpi: safeDpi,
         backend: activeBackend,
       };
       const result = await runPython('render_word.py', [], JSON.stringify(payload));
       const enriched = { ...result, cacheKey, cached: false, preset };
-      writeFileSync(metaPath, JSON.stringify(enriched, null, 2), 'utf8');
+      atomicWriteFileSync(metaPath, JSON.stringify(enriched, null, 2), 'utf8');
       pruneCache(4);
       return enriched;
     });
@@ -394,22 +458,31 @@ export function createBridge({ dataDir = '', pythonOverride = '', renderBackend 
     const target = exportPath
       ? resolve(exportPath)
       : join(dirname(absMd), `${basename(absMd, extname(absMd))}.docx`);
+    if (extname(target).toLowerCase() !== '.docx') {
+      throw Object.assign(new Error('导出目标路径必须以 .docx 结尾'), { statusCode: 400 });
+    }
     const presets = listPresets();
     const preset = presets.find((p) => p.id === presetId) || presets[0];
+    if (!preset) throw new Error('未找到可用格式预设');
     const refDocx = join(paths.presetsDir, `${preset.id}.docx`);
-    const outDir = join(paths.cacheDir, 'last_export');
-    const payload = {
-      md_path: absMd,
-      reference_docx: existsSync(refDocx) ? refDocx : '',
-      spec: preset,
-      out_dir: outDir,
-      export_only: true,
-      export_path: target,
-      backend: preferredBackend,
-    };
-    const result = await runPython('render_word.py', [], JSON.stringify(payload));
-    const opened = openInWord ? openFileWithSystem(target) : false;
-    return { ok: true, docx_path: target, opened, timings_ms: result.timings_ms };
+    mkdirSync(paths.cacheDir, { recursive: true });
+    const outDir = mkdtempSync(join(paths.cacheDir, 'export_'));
+    try {
+      const payload = {
+        md_path: absMd,
+        reference_docx: existsSync(refDocx) ? refDocx : '',
+        spec: preset,
+        out_dir: outDir,
+        export_only: true,
+        export_path: target,
+        backend: preferredBackend,
+      };
+      const result = await runPython('render_word.py', [], JSON.stringify(payload));
+      const opened = openInWord ? openFileWithSystem(target) : false;
+      return { ok: true, docx_path: target, opened, timings_ms: result.timings_ms };
+    } finally {
+      try { rmSync(outDir, { recursive: true, force: true }); } catch {}
+    }
   }
 
   function resolveDroppedTarget({ raw = '', candidates = [], fileName = '', fileSize = 0, lastModified = 0 }) {

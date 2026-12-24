@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { atomicWriteFileSync, normalizeConnectHost } from './env.mjs';
+import { withFileLock } from './figure-tags.mjs';
 
 function isPidAlive(pid) {
   const n = Number(pid);
@@ -32,28 +33,50 @@ function writeRegistryMap(runtimePath, instances) {
     try { rmSync(runtimePath, { force: true }); } catch {}
     return;
   }
-  atomicWriteFileSync(runtimePath, JSON.stringify({ version: 2, instances: live }, null, 2), 'utf8');
+  const opts = process.platform === 'win32' ? {} : { mode: 0o600 };
+  atomicWriteFileSync(runtimePath, JSON.stringify({ version: 2, instances: live }, null, 2), 'utf8', opts);
 }
 
 export function writeRuntimeInfo(runtimePath, info) {
-  const map = readRegistryMap(runtimePath);
-  const key = info.bootId || `pid_${info.pid || process.pid}`;
-  map[key] = info;
-  writeRegistryMap(runtimePath, map);
+  withFileLock(runtimePath, () => {
+    const map = readRegistryMap(runtimePath);
+    const key = info.bootId || `pid_${info.pid || process.pid}`;
+    map[key] = info;
+    writeRegistryMap(runtimePath, map);
+  });
 }
 
 export function clearRuntimeInfo(runtimePath, pid = process.pid, bootId = '') {
   try {
-    const map = readRegistryMap(runtimePath);
-    let changed = false;
-    for (const [k, v] of Object.entries(map)) {
-      const match = bootId ? (k === bootId) : (v && Number(v.pid) === Number(pid));
-      if (match) {
-        delete map[k];
-        changed = true;
+    withFileLock(runtimePath, () => {
+      const map = readRegistryMap(runtimePath);
+      let changed = false;
+      for (const [k, v] of Object.entries(map)) {
+        const match = bootId ? (k === bootId) : (v && Number(v.pid) === Number(pid));
+        if (match) {
+          delete map[k];
+          changed = true;
+        }
       }
-    }
-    if (changed) writeRegistryMap(runtimePath, map);
+      if (changed) writeRegistryMap(runtimePath, map);
+    });
+  } catch {}
+}
+
+function pruneDeadKeys(runtimePath, deadKeys) {
+  if (!deadKeys.length) return;
+  try {
+    withFileLock(runtimePath, () => {
+      const fresh = readRegistryMap(runtimePath);
+      let changed = false;
+      for (const k of deadKeys) {
+        if (Object.prototype.hasOwnProperty.call(fresh, k)) {
+          delete fresh[k];
+          changed = true;
+        }
+      }
+      if (changed) writeRegistryMap(runtimePath, fresh);
+    });
   } catch {}
 }
 
@@ -86,19 +109,16 @@ export async function findActiveInstance(runtimePath, timeoutMs = 2500) {
   const map = readRegistryMap(runtimePath);
   const entries = Object.entries(map).sort((a, b) =>
     String(b[1]?.startedAt || '').localeCompare(String(a[1]?.startedAt || '')));
-  let pruned = false;
+  const deadKeys = [];
   for (const [k, info] of entries) {
     const res = await probeInstance(info, timeoutMs);
     if (res.status === 'alive') {
-      if (pruned) writeRegistryMap(runtimePath, map);
+      pruneDeadKeys(runtimePath, deadKeys);
       return res.instance;
     }
-    if (res.status === 'dead') {
-      delete map[k];
-      pruned = true;
-    }
+    if (res.status === 'dead') deadKeys.push(k);
   }
-  if (pruned) writeRegistryMap(runtimePath, map);
+  pruneDeadKeys(runtimePath, deadKeys);
   return null;
 }
 

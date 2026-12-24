@@ -68,6 +68,12 @@ html, body {
 }
 .topbar-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .primary-row { flex-wrap: nowrap; }
+@media (max-width: 460px) {
+  .primary-row { flex-wrap: wrap; gap: 6px; }
+  .primary-row .file-pill-wrap { flex: 1 1 100%; }
+  .primary-row .segmented { width: 100%; justify-content: space-between; }
+  .primary-row .seg-btn { flex: 1 1 auto; justify-content: center; padding: 0 6px; }
+}
 
 .file-pill-wrap { display: flex; align-items: center; gap: 4px; flex: 1; min-width: 0; }
 .file-pill {
@@ -359,12 +365,12 @@ html, body {
   line-height: var(--paper-line-height); color: #111111;
 }
 .paper-block {
-  position: relative; border-radius: 6px; padding: 1px 8px; margin: 0 -8px;
+  position: relative; border-radius: 6px; padding: 2px 6px; margin: 0;
   border: 1px solid transparent; transition: background .14s, border-color .14s; cursor: text;
 }
 .paper-block:hover { background: rgba(37, 99, 235, 0.045); border-color: rgba(37, 99, 235, 0.22); }
 .paper-block.editing {
-  background: #f8fbff; border-color: var(--accent); padding: 8px; margin: 8px -8px;
+  background: #f8fbff; border-color: var(--accent); padding: 8px; margin: 8px 0;
   box-shadow: 0 4px 18px rgba(37, 99, 235, 0.12); cursor: default;
 }
 .paper-block.sync-flash { animation: paperSyncFlash 1.8s ease-out; }
@@ -373,13 +379,14 @@ html, body {
   100% { background: transparent; border-color: transparent; }
 }
 .block-hover-tag {
-  position: absolute; top: -11px; right: 6px; z-index: 4;
+  position: absolute; top: 2px; right: 6px; z-index: 4;
   display: inline-flex; align-items: center; gap: 5px;
   padding: 1px 8px; border-radius: 99px;
   background: var(--accent); color: #fff; font-family: "Microsoft YaHei UI", sans-serif;
   font-size: 10.5px; line-height: 1.5; opacity: 0; pointer-events: none; transition: opacity .12s;
 }
-.paper-block:hover > .block-hover-tag { opacity: 0.96; pointer-events: auto; }
+.paper-block:hover > .block-hover-tag,
+.paper-block:focus-within > .block-hover-tag { opacity: 0.96; pointer-events: auto; }
 .paper-block.editing > .block-hover-tag { display: none; }
 .blk-tag-btn {
   border: none; border-radius: 99px; padding: 0 6px; margin-right: -4px;
@@ -421,8 +428,8 @@ html, body {
 .paper-math-row {
   display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%;
 }
-.paper-math-spacer { flex: 0 0 auto; min-width: 44px; }
-.paper-math-core { flex: 1 1 auto; text-align: center; min-width: 0; }
+.paper-math-spacer { flex: 0 1 44px; min-width: 0; }
+.paper-math-core { flex: 1 1 auto; text-align: center; min-width: 0; max-width: 100%; overflow-x: auto; overflow-y: hidden; }
 .paper-math-tag {
   flex: 0 0 auto; min-width: 44px; text-align: right;
   font-family: "Times New Roman", "SimSun", serif; font-size: var(--paper-body-size); color: #111;
@@ -535,12 +542,14 @@ html, body {
   border-bottom: 0.75px solid #222222; letter-spacing: 0.02em;
 }
 .paper-page-badge {
-  position: absolute; right: 18px; bottom: 38px; z-index: 25;
-  height: 30px; padding: 0 12px; border-radius: 99px;
+  position: absolute; right: 12px; bottom: 38px; z-index: 25;
+  max-width: calc(100% - 24px); min-height: 30px; height: auto;
+  padding: 3px 12px; border-radius: 16px;
   background: var(--glass); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
   border: 1px solid var(--border-strong); box-shadow: var(--shadow-float);
   color: var(--text); font-size: 12px; font-weight: 600;
-  display: inline-flex; align-items: center; gap: 4px; user-select: none;
+  display: inline-flex; align-items: center; justify-content: flex-end; flex-wrap: wrap;
+  gap: 4px; user-select: none;
 }
 .pb-warn-pill {
   color: #d97706; cursor: pointer; font-weight: 600;
@@ -548,12 +557,13 @@ html, body {
 .pb-warn-pill:hover { text-decoration: underline; }
 .paper-block.math-wide-warn {
   border-color: rgba(217, 119, 6, 0.45); background: rgba(254, 243, 199, 0.35);
+  margin-bottom: 8px;
 }
 .paper-block.math-wide-warn::before {
   content: "⚠ 公式偏宽，Word 中可能跨行";
-  position: absolute; top: -10px; left: 6px; padding: 1px 7px; border-radius: 99px;
+  position: absolute; top: auto; bottom: -10px; left: 6px; padding: 1px 7px; border-radius: 99px;
   background: #d97706; color: #fff; font-family: "Microsoft YaHei UI", sans-serif;
-  font-size: 10px; line-height: 1.5; pointer-events: none;
+  font-size: 10px; line-height: 1.5; pointer-events: none; z-index: 3;
 }
 
 .preview-caret {
@@ -654,7 +664,7 @@ html, body {
 }
 .fig-te-ta:focus { border-color: #2563eb; box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.14); }
 .fig-te-foot {
-  display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 7px;
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-top: 7px;
 }
 .fig-te-hint { font-size: 11px; color: #64748b; }
 .fig-te-acts { display: flex; gap: 5px; }

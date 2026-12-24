@@ -88,27 +88,32 @@ def _style_three_line_table(tbl, spec):
 def _polish_generated_docx(docx_path, spec):
     if not spec or spec.get("kind") == "docx":
         return
-    tmp_path = docx_path + ".tmp"
-    with zipfile.ZipFile(docx_path, "r") as zin, zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zout:
-        for item in zin.infolist():
-            data = zin.read(item.filename)
-            if item.filename == "word/document.xml":
-                root = etree.fromstring(data)
-                if spec.get("three_line_table", True):
-                    for tbl in root.findall(f".//{W}tbl"):
-                        _style_three_line_table(tbl, spec)
-                for p in root.findall(f".//{W}body/{W}p"):
-                    has_media = p.find(f".//{W}drawing") is not None or p.find(f".//{M}oMathPara") is not None
-                    if has_media:
-                        pPr = _ensure(p, "pPr")
-                        ind = _ensure(pPr, "ind")
-                        ind.set(f"{W}firstLine", "0")
-                        ind.set(f"{W}firstLineChars", "0")
-                        if p.find(f".//{W}drawing") is not None:
-                            _ensure(pPr, "jc").set(f"{W}val", "center")
-                data = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone="yes")
-            zout.writestr(item, data)
-    os.replace(tmp_path, docx_path)
+    tmp_path = f"{docx_path}.{os.getpid()}.tmp"
+    try:
+        with zipfile.ZipFile(docx_path, "r") as zin, zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                data = zin.read(item.filename)
+                if item.filename == "word/document.xml":
+                    root = etree.fromstring(data)
+                    if spec.get("three_line_table", True):
+                        for tbl in root.findall(f".//{W}tbl"):
+                            _style_three_line_table(tbl, spec)
+                    for p in root.findall(f".//{W}body/{W}p"):
+                        has_media = p.find(f".//{W}drawing") is not None or p.find(f".//{M}oMathPara") is not None
+                        if has_media:
+                            pPr = _ensure(p, "pPr")
+                            ind = _ensure(pPr, "ind")
+                            ind.set(f"{W}firstLine", "0")
+                            ind.set(f"{W}firstLineChars", "0")
+                            if p.find(f".//{W}drawing") is not None:
+                                _ensure(pPr, "jc").set(f"{W}val", "center")
+                    data = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone="yes")
+                zout.writestr(item, data)
+        os.replace(tmp_path, docx_path)
+    finally:
+        if os.path.exists(tmp_path):
+            try: os.remove(tmp_path)
+            except Exception: pass
 
 
 def _run_pandoc(md_path, reference_docx, out_docx):
@@ -157,6 +162,10 @@ def _docx_to_pdf_via_word(docx_path, pdf_path, spec):
         word = win32com.client.DispatchEx("Word.Application")
         word.Visible = False
         word.DisplayAlerts = 0
+        try:
+            word.AutomationSecurity = 3  # msoAutomationSecurityForceDisable
+        except Exception:
+            pass
         try:
             word.Options.ConfirmConversions = False
         except Exception:
@@ -225,7 +234,8 @@ def _pdf_to_pngs(pdf_path, out_dir, dpi=150):
 
     doc = fitz.open(pdf_path)
     pages = []
-    scale = float(dpi) / 72.0
+    safe_dpi = max(72.0, min(600.0, float(dpi or 150)))
+    scale = safe_dpi / 72.0
     mat = fitz.Matrix(scale, scale)
     try:
         for i, page in enumerate(doc):

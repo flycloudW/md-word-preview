@@ -1,8 +1,8 @@
 {
   "name": "md-word-preview",
   "displayName": "Word 论文预览 (MD Word Preview)",
-  "description": "跨平台 Markdown 仿 Word 纸面实时编辑与真文档排版侧栏（Temml Cambria Math 离线公式、图片修改标签、Word/LibreOffice 双后端、MCP 联动）。",
-  "version": "2.0.0",
+  "description": "跨平台 Markdown 仿 Word 纸面实时编辑与真文档排版侧栏（Temml Cambria Math 离线公式、插图与段落修改标签、Word/LibreOffice 双后端、MCP 联动）。",
+  "version": "2.1.0",
   "license": "LicenseRef-MITNC-1.0",
   "publisher": "md-word-preview",
   "engines": {
@@ -103,7 +103,7 @@
         "mdWordPreview.dataDir": {
           "type": "string",
           "default": "",
-          "description": "共享状态、图片修改标签与格式预设目录（留空默认 ~/.md-word-preview，与 MCP/其他 IDE 互通）"
+          "description": "共享状态、插图/段落修改标签与格式预设目录（留空默认 ~/.md-word-preview，与 MCP/其他 IDE 互通）"
         },
         "mdWordPreview.pythonPath": {
           "type": "string",

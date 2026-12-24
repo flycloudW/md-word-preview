@@ -53,7 +53,7 @@ md-word-preview/
 │   ├── lib/                   # bridge · env · figure-tags · block-tags · runtime-registry
 │   ├── engine/                # render_word.py (Word COM / LibreOffice) · format_builder.py
 │   └── public/                # 仿 Word 纸面编辑器 + 离线 vendor/temml & vendor/katex
-├── mcp/server.mjs             # 零依赖标准 stdio MCP (open_in_preview / figure_tags / block_tags)
+├── mcp/server.mjs             # 零依赖标准 stdio MCP (open_in_preview / list_figure_tags / update_figure_tag / list_block_tags / update_block_tag)
 ├── adapters/
 │   ├── vscode-ext/            # 1 个 .vsix 通吃 VS Code / Cursor / Windsurf / Trae
 │   ├── cli-app/               # 零 Electron 系统 Edge/Chrome --app 无边框伴侣窗
@@ -63,7 +63,7 @@ md-word-preview/
 ```
 
 ### 跨平台依赖说明
-- **纸面编辑模式（公式、分页、自动保存、图片标签、MCP 联动）**：仅需 **Node.js ≥ 18.17**（零 Python / Office 依赖，三平台开箱即用）。
+- **纸面编辑模式（公式、分页、自动保存、插图/段落标签、MCP 联动）**：仅需 **Node.js ≥ 18.17**（零 Python / Office 依赖，三平台开箱即用；从源码打包 `.vsix` 需 Python `zipfile`）。
 - **真文档分页预览 / `.docx` 导出（可选）**：Python 3.10+（`lxml`、`pymupdf`）+ `Pandoc`，以及 Windows 本机 Microsoft Word 或 macOS / Linux `LibreOffice`。
 
 ### 快速上手（按软件选对应薄壳）
@@ -83,7 +83,7 @@ md-word-preview/
    直接从 [GitHub Releases](https://github.com/flycloudW/md-word-preview/releases) 下载 `md-word-preview-*.vsix` 安装，或本地一行构建：
    ```bash
    npm run build:vsix
-   code --install-extension dist/md-word-preview-2.0.0.vsix
+   code --install-extension dist/md-word-preview-2.1.0.vsix
    # 或在 Cursor / Windsurf / Trae 扩展面板选择 "Install from VSIX..."
    ```
    安装后在活动栏打开 **Word 论文预览** 并拖入右侧 **Secondary Side Bar（辅助侧栏）** 常驻，支持自动跟随当前 `.md` 文件。
@@ -133,7 +133,7 @@ A local-first Markdown-to-Word live paper editor & sidebar companion for **VS Co
 - **Dual-Backend Real Document Preview & `.docx` Export**: Uses Microsoft Word COM on Windows and automatically falls back to `LibreOffice (soffice) + PyMuPDF` on macOS & Linux, with image-aware render cache invalidation.
 
 ### Requirements
-- **Paper Edit Mode (math, visual A4 pagination, auto-save, figure tags, MCP)**: **Node.js ≥ 18.17** only (zero npm runtime deps, zero Python/Office needed).
+- **Paper Edit Mode (math, visual A4 pagination, auto-save, figure & paragraph tags, MCP)**: **Node.js ≥ 18.17** only (zero npm runtime deps, zero Python/Office needed; building `.vsix` from source uses Python `zipfile`).
 - **Real Document Preview / `.docx` Export (optional)**: Python 3.10+ (`lxml`, `pymupdf`) + `Pandoc`, plus Microsoft Word (Windows) or `LibreOffice` (macOS / Linux).
 
 ### Quick Start
@@ -153,7 +153,7 @@ A local-first Markdown-to-Word live paper editor & sidebar companion for **VS Co
    Download prebuilt `md-word-preview-*.vsix` from [GitHub Releases](https://github.com/flycloudW/md-word-preview/releases), or build locally:
    ```bash
    npm run build:vsix
-   code --install-extension dist/md-word-preview-2.0.0.vsix
+   code --install-extension dist/md-word-preview-2.1.0.vsix
    ```
    Open **Word 论文预览** in the Activity Bar and drag it into the **Secondary Side Bar** (auto-follows active `.md` files).
 2. **OpenAI Codex (In-App Browser Side Pane + MCP)**:

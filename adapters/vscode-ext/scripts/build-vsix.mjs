@@ -31,6 +31,7 @@ function buildContentTypesXml() {
   <Default Extension=".woff" ContentType="font/woff"/>
   <Default Extension=".ttf" ContentType="font/ttf"/>
   <Default Extension=".txt" ContentType="text/plain"/>
+  <Override PartName="/extension/LICENSE" ContentType="text/plain"/>
 </Types>\n`;
 }
 
@@ -64,14 +65,14 @@ function buildVsixManifest(pkg) {
 </PackageManifest>\n`;
 }
 
-const SKIP_NAMES = new Set(['__pycache__', 'cache', 'node_modules', '.git', 'state.json', 'figure-tags.json', 'runtime.json']);
+const SKIP_NAMES = new Set(['__pycache__', 'cache', 'node_modules', '.git', 'state.json', 'figure-tags.json', 'block-tags.json', 'runtime.json']);
 
 function makeCopyFilter(baseDir) {
   return (srcPath) => {
     const rel = relative(baseDir, srcPath);
     if (!rel) return true;
     const parts = rel.split(/[\\/]/);
-    return !parts.some((p) => SKIP_NAMES.has(p)) && !srcPath.endsWith('.pyc');
+    return !parts.some((p) => SKIP_NAMES.has(p)) && !srcPath.endsWith('.pyc') && !srcPath.endsWith('.lock') && !srcPath.endsWith('.tmp');
   };
 }
 

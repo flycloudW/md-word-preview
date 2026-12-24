@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs';
+import { basename } from 'node:path';
 import { atomicWriteFileSync } from './env.mjs';
 import { assertTextPath, normPathKey, VALID_TAG_STATUSES, withFileLock } from './figure-tags.mjs';
 
@@ -25,12 +26,15 @@ export function makeBlockSnippet(raw, maxLen = 96) {
   return oneLine.length > maxLen ? `${oneLine.slice(0, maxLen)}…` : oneLine;
 }
 
-export function loadBlockTags(storePath) {
+export function loadBlockTags(storePath, { strict = false } = {}) {
   try {
     if (!existsSync(storePath)) return {};
     const parsed = JSON.parse(readFileSync(storePath, 'utf8'));
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
-  } catch {
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+    if (strict) throw new Error('block-tags.json 格式损坏');
+    return {};
+  } catch (err) {
+    if (strict) throw Object.assign(new Error(`读取 ${basename(storePath)} 失败，已中止写入以防覆盖: ${err.message}`), { statusCode: 500 });
     return {};
   }
 }
@@ -52,37 +56,45 @@ export function buildAnchorMapForFile(mdPath, allTags) {
 }
 
 export function upsertBlockTag(storePath, {
-  mdPath, anchor, rawText, occurrence = 0,
-  status = 'todo', note, blockType, startLine, endLine, snippet,
+  mdPath, anchor, prevAnchor, rawText, occurrence = 0,
+  status, note, blockType, startLine, endLine, snippet,
 }) {
-  const cleanStatus = String(status || 'none').trim().toLowerCase();
+  const rawStatus = status === undefined ? 'todo' : status;
+  const cleanStatus = typeof rawStatus === 'string' ? rawStatus.trim().toLowerCase() : '';
   if (!VALID_TAG_STATUSES.has(cleanStatus)) {
     throw Object.assign(new Error(`非法段落标签状态: ${status}（允许 todo / doing / done / none）`), { statusCode: 400 });
   }
   const baseAbs = assertTextPath(mdPath);
+  const cleanPrevAnchor = String(prevAnchor || '').trim();
   let cleanAnchor = String(anchor || '').trim();
   if (!cleanAnchor && rawText) cleanAnchor = computeBlockAnchor(rawText, occurrence);
   if (!cleanAnchor) {
     throw Object.assign(new Error('缺少段落锚点 anchor（或 rawText）'), { statusCode: 400 });
   }
-  const key = `${normPathKey(baseAbs)}::${cleanAnchor}`;
+  const mdKey = normPathKey(baseAbs);
+  const key = `${mdKey}::${cleanAnchor}`;
+  const prevKey = cleanPrevAnchor && cleanPrevAnchor !== cleanAnchor ? `${mdKey}::${cleanPrevAnchor}` : '';
   return withFileLock(storePath, () => {
-    const allTags = loadBlockTags(storePath);
+    const allTags = loadBlockTags(storePath, { strict: true });
     if (cleanStatus === 'none') {
       delete allTags[key];
+      if (prevKey) delete allTags[prevKey];
     } else {
-      const prev = allTags[key] && typeof allTags[key] === 'object' ? allTags[key] : {};
-      const nextSnippet = snippet !== undefined
+      const existingCur = allTags[key] && typeof allTags[key] === 'object' ? allTags[key] : null;
+      const existingPrev = prevKey && allTags[prevKey] && typeof allTags[prevKey] === 'object' ? allTags[prevKey] : null;
+      const prev = existingCur || existingPrev || {};
+      if (prevKey) delete allTags[prevKey];
+      const nextSnippet = (snippet !== undefined && snippet !== null)
         ? String(snippet).trim()
-        : (rawText ? makeBlockSnippet(rawText) : String(prev.snippet || ''));
+        : (String(prev.snippet || '') || (rawText ? makeBlockSnippet(rawText) : ''));
       allTags[key] = {
         status: cleanStatus,
-        note: note !== undefined ? String(note).trim() : String(prev.note || ''),
+        note: (note !== undefined && note !== null) ? String(note).trim() : String(prev.note || ''),
         mdPath: baseAbs,
         anchor: cleanAnchor,
-        blockType: blockType !== undefined ? String(blockType).trim() : String(prev.blockType || 'paragraph'),
-        startLine: Number.isInteger(startLine) ? startLine : (Number.isInteger(prev.startLine) ? prev.startLine : 0),
-        endLine: Number.isInteger(endLine) ? endLine : (Number.isInteger(prev.endLine) ? prev.endLine : 0),
+        blockType: (blockType !== undefined && blockType !== null) ? String(blockType).trim() : String(prev.blockType || 'paragraph'),
+        startLine: (Number.isInteger(startLine) && startLine > 0) ? startLine : (Number.isInteger(prev.startLine) && prev.startLine > 0 ? prev.startLine : 0),
+        endLine: (Number.isInteger(endLine) && endLine > 0) ? endLine : (Number.isInteger(prev.endLine) && prev.endLine > 0 ? prev.endLine : 0),
         snippet: nextSnippet,
         updatedAt: new Date().toISOString(),
       };

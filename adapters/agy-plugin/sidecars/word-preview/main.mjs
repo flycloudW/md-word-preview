@@ -1,9 +1,11 @@
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = dirname(__filename);
 
 function findCoreServer() {
   const envDir = String(process.env.MD_WORD_PREVIEW_CORE_DIR || '').trim();
@@ -35,10 +37,33 @@ const inst = await startServer({
 });
 console.log(`[md-word-preview-agy] listening on ${inst.url} (dataDir=${inst.bridge.paths.dataDir})`);
 
-const watched = [serverPath, join(coreDir, 'lib', 'bridge.mjs'), join(coreDir, 'lib', 'figure-tags.mjs')];
+const watched = [
+  __filename,
+  serverPath,
+  join(coreDir, 'lib', 'bridge.mjs'),
+  join(coreDir, 'lib', 'figure-tags.mjs'),
+  join(coreDir, 'lib', 'block-tags.mjs'),
+  join(coreDir, 'lib', 'env.mjs'),
+  join(coreDir, 'lib', 'runtime-registry.mjs'),
+];
 const stamp = () => createHash('sha1').update(watched.map((f) => {
   try { const st = statSync(f); return `${Math.round(st.mtimeMs)}:${st.size}`; } catch { return '0:0'; }
 }).join('|')).digest('hex');
+
+function syntaxOk() {
+  for (const f of watched) {
+    if (!existsSync(f)) continue;
+    const r = spawnSync(process.execPath, ['--check', f], { windowsHide: true, timeout: 4000 });
+    if (r.status !== 0) return false;
+  }
+  return true;
+}
+
+function gracefulExit() {
+  const force = setTimeout(() => process.exit(0), 2500);
+  force.unref();
+  inst.close().finally(() => process.exit(0));
+}
 
 const bootStamp = stamp();
 if (process.env.WORD_PREVIEW_NO_SELF_RESTART !== '1') {
@@ -49,13 +74,15 @@ if (process.env.WORD_PREVIEW_NO_SELF_RESTART !== '1') {
     if (cur === bootStamp) { pending = ''; stable = 0; return; }
     if (cur !== pending) { pending = cur; stable = 1; return; }
     if (++stable >= 2) {
+      if (inst.getInFlightSaves && inst.getInFlightSaves() > 0) return;
+      if (!syntaxOk()) { pending = ''; stable = 0; return; }
       clearInterval(t);
-      inst.close().finally(() => process.exit(0));
+      gracefulExit();
     }
   }, 1500);
   t.unref();
 }
 
 for (const sig of ['SIGINT', 'SIGTERM']) {
-  process.on(sig, () => inst.close().finally(() => process.exit(0)));
+  process.on(sig, gracefulExit);
 }

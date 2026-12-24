@@ -1,12 +1,12 @@
 {
   "name": "md-word-preview",
   "displayName": "Word 论文预览",
-  "version": "2.0.0",
-  "description": "跨平台 Markdown 仿 Word 纸面实时编辑与真文档排版侧栏（由共享 core 驱动，支持与 Codex / VS Code / Cursor 共享图片修改标签与 MCP 联动）。",
+  "version": "2.1.0",
+  "description": "跨平台 Markdown 仿 Word 纸面实时编辑与真文档排版侧栏（由共享 core 驱动，支持与 Codex / VS Code / Cursor 共享插图与段落修改标签及 MCP 联动）。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "在侧栏打开 Word 论文预览面板",
     "用通用中文硕博论文格式预览当前 Markdown 文档",
-    "读取当前章节的待修改插图清单"
+    "读取当前章节的待修改插图与段落清单"
   ]
 }

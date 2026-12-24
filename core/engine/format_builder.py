@@ -408,53 +408,157 @@ def _patch_document_xml(xml_bytes, spec):
 
 
 def _make_footer_xml(spec):
-    fn_en = spec.get("body_font_en", "Times New Roman")
-    return (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        f'<w:ftr xmlns:w="{W_NS}">'
-        '<w:p><w:pPr><w:jc w:val="center"/></w:pPr>'
-        f'<w:r><w:rPr><w:rFonts w:ascii="{fn_en}" w:hAnsi="{fn_en}"/><w:sz w:val="18"/></w:rPr>'
-        '<w:fldChar w:fldCharType="begin"/></w:r>'
-        f'<w:r><w:rPr><w:rFonts w:ascii="{fn_en}" w:hAnsi="{fn_en}"/><w:sz w:val="18"/></w:rPr>'
-        '<w:instrText xml:space="preserve"> PAGE </w:instrText></w:r>'
-        f'<w:r><w:rPr><w:rFonts w:ascii="{fn_en}" w:hAnsi="{fn_en}"/><w:sz w:val="18"/></w:rPr>'
-        '<w:fldChar w:fldCharType="separate"/></w:r>'
-        f'<w:r><w:rPr><w:rFonts w:ascii="{fn_en}" w:hAnsi="{fn_en}"/><w:sz w:val="18"/></w:rPr>'
-        '<w:t>1</w:t></w:r>'
-        '<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></w:ftr>'
-    ).encode("utf-8")
+    fn_en = str(spec.get("body_font_en") or "Times New Roman")
+    ftr = etree.Element(f"{W}ftr", nsmap={"w": W_NS})
+    p = etree.SubElement(ftr, f"{W}p")
+    pPr = etree.SubElement(p, f"{W}pPr")
+    etree.SubElement(pPr, f"{W}jc").set(f"{W}val", "center")
+
+    def add_run(fn):
+        r = etree.SubElement(p, f"{W}r")
+        rPr = etree.SubElement(r, f"{W}rPr")
+        rf = etree.SubElement(rPr, f"{W}rFonts")
+        rf.set(f"{W}ascii", fn_en)
+        rf.set(f"{W}hAnsi", fn_en)
+        etree.SubElement(rPr, f"{W}sz").set(f"{W}val", "18")
+        fn(r)
+
+    add_run(lambda r: etree.SubElement(r, f"{W}fldChar").set(f"{W}fldCharType", "begin"))
+    def _instr(r):
+        it = etree.SubElement(r, f"{W}instrText")
+        it.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+        it.text = " PAGE "
+    add_run(_instr)
+    add_run(lambda r: etree.SubElement(r, f"{W}fldChar").set(f"{W}fldCharType", "separate"))
+    def _txt(r):
+        t = etree.SubElement(r, f"{W}t")
+        t.text = "1"
+    add_run(_txt)
+    r_end = etree.SubElement(p, f"{W}r")
+    etree.SubElement(r_end, f"{W}fldChar").set(f"{W}fldCharType", "end")
+    return etree.tostring(ftr, xml_declaration=True, encoding="UTF-8", standalone="yes")
 
 
 def _make_header_xml(spec):
-    text = (spec.get("header_text") or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-    fn_cn = spec.get("body_font_cn", "SimSun")
-    fn_en = spec.get("body_font_en", "Times New Roman")
-    border = '<w:pBdr><w:bottom w:val="single" w:sz="4" w:space="1" w:color="444444"/></w:pBdr>' if text else ""
-    return (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        f'<w:hdr xmlns:w="{W_NS}">'
-        f'<w:p><w:pPr><w:jc w:val="center"/>{border}</w:pPr>'
-        f'<w:r><w:rPr><w:rFonts w:ascii="{fn_en}" w:hAnsi="{fn_en}" w:eastAsia="{fn_cn}"/>'
-        f'<w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t>{text}</w:t></w:r></w:p></w:hdr>'
-    ).encode("utf-8")
+    text = str(spec.get("header_text") or "")
+    fn_cn = str(spec.get("body_font_cn") or "SimSun")
+    fn_en = str(spec.get("body_font_en") or "Times New Roman")
+    hdr = etree.Element(f"{W}hdr", nsmap={"w": W_NS})
+    p = etree.SubElement(hdr, f"{W}p")
+    pPr = etree.SubElement(p, f"{W}pPr")
+    etree.SubElement(pPr, f"{W}jc").set(f"{W}val", "center")
+    if text:
+        pBdr = etree.SubElement(pPr, f"{W}pBdr")
+        b = etree.SubElement(pBdr, f"{W}bottom")
+        b.set(f"{W}val", "single"); b.set(f"{W}sz", "4"); b.set(f"{W}space", "1"); b.set(f"{W}color", "444444")
+    r = etree.SubElement(p, f"{W}r")
+    rPr = etree.SubElement(r, f"{W}rPr")
+    rf = etree.SubElement(rPr, f"{W}rFonts")
+    rf.set(f"{W}ascii", fn_en); rf.set(f"{W}hAnsi", fn_en); rf.set(f"{W}eastAsia", fn_cn)
+    etree.SubElement(rPr, f"{W}sz").set(f"{W}val", "18")
+    etree.SubElement(rPr, f"{W}szCs").set(f"{W}val", "18")
+    t = etree.SubElement(r, f"{W}t")
+    t.text = text
+    return etree.tostring(hdr, xml_declaration=True, encoding="UTF-8", standalone="yes")
+
+
+def _wire_hf_in_rels(rels_bytes, need_hdr, need_ftr):
+    R_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+    root = etree.fromstring(rels_bytes)
+    existing_ids = {el.get("Id") for el in root}
+    existing_targets = {el.get("Target"): el.get("Id") for el in root}
+    def ensure_rel(target, rel_type):
+        if target in existing_targets:
+            return existing_targets[target]
+        n = 100
+        while f"rId{n}" in existing_ids:
+            n += 1
+        rid = f"rId{n}"
+        existing_ids.add(rid)
+        el = etree.SubElement(root, f"{{{R_NS}}}Relationship")
+        el.set("Id", rid); el.set("Type", rel_type); el.set("Target", target)
+        return rid
+    hdr_rid = ensure_rel("header1.xml", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/header") if need_hdr else None
+    ftr_rid = ensure_rel("footer1.xml", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer") if need_ftr else None
+    return etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone="yes"), hdr_rid, ftr_rid
+
+
+def _wire_hf_in_content_types(ct_bytes, need_hdr, need_ftr):
+    CT_NS = "http://schemas.openxmlformats.org/package/2006/content-types"
+    root = etree.fromstring(ct_bytes)
+    existing = {el.get("PartName") for el in root}
+    def ensure_ov(part, ctype):
+        if part not in existing:
+            ov = etree.SubElement(root, f"{{{CT_NS}}}Override")
+            ov.set("PartName", part); ov.set("ContentType", ctype)
+    if need_hdr:
+        ensure_ov("/word/header1.xml", "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml")
+    if need_ftr:
+        ensure_ov("/word/footer1.xml", "application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml")
+    return etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone="yes")
+
+
+def _wire_hf_in_document(doc_bytes, hdr_rid, ftr_rid):
+    REL_ATTR = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+    root = etree.fromstring(doc_bytes)
+    body = root.find(f"{W}body")
+    if body is None:
+        return doc_bytes
+    sectPr = body.find(f"{W}sectPr")
+    if sectPr is None:
+        sectPr = etree.SubElement(body, f"{W}sectPr")
+    if hdr_rid and sectPr.find(f"{W}headerReference") is None:
+        hr = etree.Element(f"{W}headerReference")
+        hr.set(f"{W}type", "default"); hr.set(REL_ATTR, hdr_rid)
+        sectPr.insert(0, hr)
+    if ftr_rid and sectPr.find(f"{W}footerReference") is None:
+        fr = etree.Element(f"{W}footerReference")
+        fr.set(f"{W}type", "default"); fr.set(REL_ATTR, ftr_rid)
+        sectPr.insert(0, fr)
+    return etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone="yes")
 
 
 def build_reference_docx(spec, output_docx):
     base = subprocess.check_output(["pandoc", "--print-default-data-file", "reference.docx"])
-    os.makedirs(os.path.dirname(os.path.abspath(output_docx)), exist_ok=True)
-    with zipfile.ZipFile(io.BytesIO(base), "r") as zin, zipfile.ZipFile(output_docx, "w", zipfile.ZIP_DEFLATED) as zout:
-        names = set(zin.namelist())
-        for item in zin.infolist():
-            data = zin.read(item.filename)
-            if item.filename == "word/styles.xml":
-                data = _patch_styles_xml(data, spec)
-            elif item.filename == "word/document.xml":
-                data = _patch_document_xml(data, spec)
-            elif item.filename == "word/footer1.xml" and spec.get("page_number", True):
-                data = _make_footer_xml(spec)
-            elif item.filename == "word/header1.xml" and spec.get("header_text"):
-                data = _make_header_xml(spec)
-            zout.writestr(item, data)
+    out_abs = os.path.abspath(output_docx)
+    os.makedirs(os.path.dirname(out_abs), exist_ok=True)
+    need_ftr = bool(spec.get("page_number", True))
+    need_hdr = bool((spec.get("header_text") or "").strip())
+    tmp_docx = f"{out_abs}.{os.getpid()}.tmp"
+    try:
+        with zipfile.ZipFile(io.BytesIO(base), "r") as zin:
+            names = set(zin.namelist())
+            hdr_rid = ftr_rid = None
+            rels_data = None
+            if (need_hdr or need_ftr) and "word/_rels/document.xml.rels" in names:
+                rels_data, hdr_rid, ftr_rid = _wire_hf_in_rels(zin.read("word/_rels/document.xml.rels"), need_hdr, need_ftr)
+            with zipfile.ZipFile(tmp_docx, "w", zipfile.ZIP_DEFLATED) as zout:
+                for item in zin.infolist():
+                    data = zin.read(item.filename)
+                    if item.filename == "word/styles.xml":
+                        data = _patch_styles_xml(data, spec)
+                    elif item.filename == "word/document.xml":
+                        data = _patch_document_xml(data, spec)
+                        if hdr_rid or ftr_rid:
+                            data = _wire_hf_in_document(data, hdr_rid, ftr_rid)
+                    elif item.filename == "word/_rels/document.xml.rels" and rels_data is not None:
+                        data = rels_data
+                    elif item.filename == "[Content_Types].xml" and (need_hdr or need_ftr):
+                        data = _wire_hf_in_content_types(data, need_hdr, need_ftr)
+                    elif item.filename == "word/footer1.xml" and need_ftr:
+                        data = _make_footer_xml(spec)
+                    elif item.filename == "word/header1.xml" and need_hdr:
+                        data = _make_header_xml(spec)
+                    zout.writestr(item, data)
+                if need_ftr and "word/footer1.xml" not in names:
+                    zout.writestr("word/footer1.xml", _make_footer_xml(spec))
+                if need_hdr and "word/header1.xml" not in names:
+                    zout.writestr("word/header1.xml", _make_header_xml(spec))
+        os.replace(tmp_docx, out_abs)
+    finally:
+        if os.path.exists(tmp_docx):
+            try: os.remove(tmp_docx)
+            except Exception: pass
     return output_docx
 
 
@@ -465,8 +569,10 @@ def init_builtin_presets(presets_dir):
         json_path = os.path.join(presets_dir, f"{pid}.json")
         docx_path = os.path.join(presets_dir, f"{pid}.docx")
         if not os.path.exists(json_path):
-            with open(json_path, "w", encoding="utf-8") as f:
+            tmp_j = f"{json_path}.{os.getpid()}.tmp"
+            with open(tmp_j, "w", encoding="utf-8") as f:
                 json.dump(preset, f, ensure_ascii=False, indent=2)
+            os.replace(tmp_j, json_path)
         if not os.path.exists(docx_path):
             build_reference_docx(preset, docx_path)
 

@@ -1,15 +1,16 @@
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync } from 'node:fs';
-import { dirname, extname, relative, resolve } from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from 'node:fs';
+import { basename, dirname, extname, relative, resolve } from 'node:path';
 import { atomicWriteFileSync } from './env.mjs';
 
-export const ALLOWED_TEXT_EXTS = new Set(['.md', '.markdown', '.txt', '.json']);
+export const ALLOWED_TEXT_EXTS = new Set(['.md', '.markdown', '.txt']);
 export const VALID_TAG_STATUSES = new Set(['todo', 'doing', 'done', 'none']);
 
 export function assertTextPath(p) {
   const abs = resolve(String(p || ''));
   const ext = extname(abs).toLowerCase();
   if (!ALLOWED_TEXT_EXTS.has(ext)) {
-    throw Object.assign(new Error('仅允许读写 .md / .markdown / .txt / .json 文本文件'), { statusCode: 400 });
+    throw Object.assign(new Error('仅允许读写 .md / .markdown / .txt 文本文件'), { statusCode: 400 });
   }
   return abs;
 }
@@ -19,12 +20,15 @@ export function normPathKey(absPath) {
   return process.platform === 'linux' ? norm : norm.toLowerCase();
 }
 
-export function loadFigureTags(storePath) {
+export function loadFigureTags(storePath, { strict = false } = {}) {
   try {
     if (!existsSync(storePath)) return {};
     const parsed = JSON.parse(readFileSync(storePath, 'utf8'));
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
-  } catch {
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+    if (strict) throw new Error('figure-tags.json 格式损坏');
+    return {};
+  } catch (err) {
+    if (strict) throw Object.assign(new Error(`读取 ${basename(storePath)} 失败，已中止写入以防覆盖: ${err.message}`), { statusCode: 500 });
     return {};
   }
 }
@@ -36,6 +40,8 @@ export function saveFigureTags(storePath, tags) {
 export function cleanAssetRelPath(rawRel, { alreadyDecoded = false } = {}) {
   let s = String(rawRel || '').trim();
   if (!s) return '';
+  if (s.startsWith('<') && s.includes('>')) s = s.slice(1, s.indexOf('>')).trim();
+  else s = s.replace(/\s+(?:"[^"]*"|'[^']*')\s*$/, '').trim();
   const m = s.match(/^(.*?\.(?:png|jpe?g|gif|webp|svg|bmp))(?:[?#].*)?$/i);
   if (m) s = m[1];
   else if (!alreadyDecoded) s = s.split(/[?#]/)[0];
@@ -45,35 +51,69 @@ export function cleanAssetRelPath(rawRel, { alreadyDecoded = false } = {}) {
   return s.trim();
 }
 
+function isLockPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; }
+  catch (err) { return Boolean(err && err.code === 'EPERM'); }
+}
+
+function sleepSync(ms) {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.max(1, ms));
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {}
+  }
+}
+
 export function withFileLock(storePath, fn, timeoutMs = 4000) {
   mkdirSync(dirname(storePath), { recursive: true });
   const lockPath = `${storePath}.lock`;
+  const token = `${process.pid}:${randomBytes(6).toString('hex')}`;
   const deadline = Date.now() + timeoutMs;
-  let fd = -1;
-  while (fd < 0) {
+  let acquired = false;
+  while (!acquired) {
+    let fd = -1;
     try {
       fd = openSync(lockPath, 'wx');
+      writeSync(fd, JSON.stringify({ pid: process.pid, token, ts: Date.now() }));
+      closeSync(fd);
+      fd = -1;
+      acquired = true;
     } catch (err) {
-      if (!err || err.code !== 'EEXIST') throw err;
+      if (fd >= 0) { try { closeSync(fd); } catch {} }
+      const retryable = err && (err.code === 'EEXIST' || err.code === 'EPERM' || err.code === 'EACCES');
+      if (!retryable) throw err;
       try {
         const st = statSync(lockPath);
-        if (Date.now() - st.mtimeMs > 10000) {
-          try { unlinkSync(lockPath); } catch {}
+        const ageMs = Date.now() - st.mtimeMs;
+        let stale = ageMs > 15000;
+        if (!stale && ageMs > 300) {
+          try {
+            const info = JSON.parse(readFileSync(lockPath, 'utf8'));
+            if (info && info.pid && !isLockPidAlive(Number(info.pid))) stale = true;
+          } catch {}
+        }
+        if (stale) {
+          const stalePath = `${lockPath}.stale.${process.pid}.${randomBytes(3).toString('hex')}`;
+          try { renameSync(lockPath, stalePath); } catch {}
+          try { unlinkSync(stalePath); } catch {}
           continue;
         }
       } catch {}
       if (Date.now() >= deadline) {
-        throw Object.assign(new Error('等待 figure-tags.json 文件锁超时'), { statusCode: 503 });
+        throw Object.assign(new Error(`等待 ${basename(storePath)} 文件锁超时`), { statusCode: 503 });
       }
-      const until = Date.now() + 12 + Math.floor(Math.random() * 18);
-      while (Date.now() < until) {}
+      sleepSync(12 + Math.floor(Math.random() * 18));
     }
   }
   try {
     return fn();
   } finally {
-    try { closeSync(fd); } catch {}
-    try { unlinkSync(lockPath); } catch {}
+    try {
+      const cur = JSON.parse(readFileSync(lockPath, 'utf8'));
+      if (cur && cur.token === token) unlinkSync(lockPath);
+    } catch {}
   }
 }
 
@@ -101,26 +141,27 @@ export function buildRelMapForFile(mdPath, allTags) {
   return byRel;
 }
 
-export function upsertFigureTag(storePath, { mdPath, relSrc, status = 'todo', note, alt }) {
-  const cleanStatus = String(status || 'none').trim().toLowerCase();
+export function upsertFigureTag(storePath, { mdPath, relSrc, status, note, alt }) {
+  const rawStatus = status === undefined ? 'todo' : status;
+  const cleanStatus = typeof rawStatus === 'string' ? rawStatus.trim().toLowerCase() : '';
   if (!VALID_TAG_STATUSES.has(cleanStatus)) {
     throw Object.assign(new Error(`非法图片标签状态: ${status}（允许 todo / doing / done / none）`), { statusCode: 400 });
   }
   const { baseAbs, rel, absPath } = resolveFigureAbs(mdPath, relSrc);
   const key = normPathKey(absPath);
   return withFileLock(storePath, () => {
-    const allTags = loadFigureTags(storePath);
+    const allTags = loadFigureTags(storePath, { strict: true });
     if (cleanStatus === 'none') {
       delete allTags[key];
     } else {
       const prev = allTags[key] && typeof allTags[key] === 'object' ? allTags[key] : {};
       allTags[key] = {
         status: cleanStatus,
-        note: note !== undefined ? String(note).trim() : String(prev.note || ''),
+        note: (note !== undefined && note !== null) ? String(note).trim() : String(prev.note || ''),
         relSrc: rel,
         absPath,
         mdPath: baseAbs,
-        alt: alt !== undefined ? String(alt).trim() : String(prev.alt || ''),
+        alt: (alt !== undefined && alt !== null) ? String(alt).trim() : String(prev.alt || ''),
         updatedAt: new Date().toISOString(),
       };
     }

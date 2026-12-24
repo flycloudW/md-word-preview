@@ -24,6 +24,7 @@ export const TOOLS = [
       properties: {
         file_path: { type: 'string', description: 'Absolute or relative path to the Markdown (.md) file to open.' },
         launch_if_closed: { type: 'boolean', description: 'Launch the standalone frameless companion window if no sidebar instance is running (default: true).' },
+        no_external_window: { type: 'boolean', description: 'Start/reuse the local server without popping up an external browser window (ideal for Codex in-app browser sidebar).' },
       },
       required: ['file_path'],
     },
@@ -74,6 +75,7 @@ export const TOOLS = [
         md_path: { type: 'string', description: 'Path to the Markdown (.md) file containing the block.' },
         anchor: { type: 'string', description: 'Stable block anchor ID (from list_block_tags). Optional if raw_text is provided.' },
         raw_text: { type: 'string', description: 'Optional raw Markdown block text used to compute anchor when anchor is omitted.' },
+        occurrence: { type: 'integer', description: 'Optional 0-based occurrence index when multiple identical blocks exist and raw_text is used.' },
         status: { type: 'string', enum: ['todo', 'doing', 'done', 'none'], description: 'New tag status ("none" clears the tag).' },
         note: { type: 'string', description: 'Revision request or completion note.' },
         block_type: { type: 'string', description: 'Optional block type (paragraph, math, table, heading, list, etc.).' },
@@ -118,6 +120,7 @@ async function handleOpenInPreview(args) {
   }
   const paths = getDataPaths();
   const active = await findActiveInstance(paths.runtimePath);
+  const noExternalWin = process.env.MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW === '1' || Boolean(args && args.no_external_window);
   if (active) {
     const res = await callInstanceApi(active, '/api/open-file', {
       method: 'POST',
@@ -126,6 +129,13 @@ async function handleOpenInPreview(args) {
     const openUrl = new URL('/', active.baseUrl);
     if (active.token) openUrl.searchParams.set('token', active.token);
     openUrl.searchParams.set('file', abs);
+    const listeners = res.listeners ?? 0;
+    if (listeners === 0 && !(args && args.launch_if_closed === false) && !noExternalWin) {
+      const cliChild = spawn(process.execPath, [CLI_APP_ENTRY, '--file', abs, '--data-dir', paths.dataDir], {
+        detached: true, stdio: 'ignore', windowsHide: true,
+      });
+      cliChild.unref();
+    }
     return {
       ok: true,
       action: 'switched_live',
@@ -133,7 +143,7 @@ async function handleOpenInPreview(args) {
       url: openUrl.toString(),
       base_url: active.baseUrl,
       mode: active.mode,
-      listeners: res.listeners ?? 0,
+      listeners,
     };
   }
   if (args && args.launch_if_closed === false) {
@@ -144,7 +154,6 @@ async function handleOpenInPreview(args) {
       hint: '当前未检测到运行中的 md-word-preview 侧栏或伴侣窗，可设 launch_if_closed=true 自动拉起。',
     };
   }
-  const noExternalWin = process.env.MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW === '1' || Boolean(args && args.no_external_window);
   const cliArgs = [CLI_APP_ENTRY, '--file', abs, '--data-dir', paths.dataDir];
   if (noExternalWin) cliArgs.push('--no-browser');
   const child = spawn(process.execPath, cliArgs, {
@@ -207,7 +216,7 @@ async function handleUpdateFigureTag(args = {}) {
   const payload = {
     mdPath: mdAbs,
     relSrc,
-    status: args.status || 'todo',
+    status: args.status,
   };
   if (args.note !== undefined) payload.note = args.note;
   if (args.alt !== undefined) payload.alt = args.alt;
@@ -244,8 +253,9 @@ async function handleUpdateBlockTag(args = {}) {
     mdPath: mdAbs,
     anchor: args.anchor || '',
     rawText: args.raw_text || '',
-    status: args.status || 'todo',
+    status: args.status,
   };
+  if (Number.isInteger(args.occurrence)) payload.occurrence = args.occurrence;
   if (args.note !== undefined) payload.note = args.note;
   if (args.block_type !== undefined) payload.blockType = args.block_type;
   if (Number.isInteger(args.start_line)) payload.startLine = args.start_line;
@@ -296,7 +306,7 @@ async function handleRpcMessage(msg) {
       result: {
         protocolVersion: proto,
         capabilities: { tools: {} },
-        serverInfo: { name: 'md-word-preview-mcp', version: '2.0.0' },
+        serverInfo: { name: 'md-word-preview-mcp', version: '2.1.0' },
       },
     });
     return;
@@ -318,7 +328,10 @@ async function handleRpcMessage(msg) {
       writeMessage({
         jsonrpc: '2.0',
         id,
-        result: { content: [{ type: 'text', text: JSON.stringify(out, null, 2) }], isError: false },
+        result: {
+          content: [{ type: 'text', text: JSON.stringify(out, null, 2) }],
+          isError: Boolean(out && out.ok === false),
+        },
       });
     } catch (err) {
       writeMessage({
@@ -336,7 +349,10 @@ async function handleRpcMessage(msg) {
 
 function dispatchJson(rawText) {
   let msg;
-  try { msg = JSON.parse(rawText); } catch { return; }
+  try { msg = JSON.parse(rawText); } catch {
+    writeMessage({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+    return;
+  }
   handleRpcMessage(msg).catch((err) => {
     process.stderr.write(`[md-word-preview-mcp] rpc error: ${err && err.message ? err.message : err}\n`);
   });
@@ -348,6 +364,8 @@ function isHeaderPrefix(text, hasNewline) {
   const low = text.toLowerCase();
   return 'content-length:'.startsWith(low) || 'content-type:'.startsWith(low);
 }
+
+const MAX_STDIO_FRAME_BYTES = 16 * 1024 * 1024;
 
 function startStdioServer() {
   let buf = Buffer.alloc(0);
@@ -362,9 +380,12 @@ function startStdioServer() {
       const nl = buf.indexOf('\n');
       const lead = buf.slice(0, Math.min(buf.length, 64)).toString('utf8');
       if (isHeaderPrefix(lead, nl >= 0)) {
-        const sep = buf.indexOf('\r\n\r\n');
+        let sep = buf.indexOf('\r\n\r\n');
+        let sepLen = 4;
+        const lfSep = buf.indexOf('\n\n');
+        if (lfSep >= 0 && (sep < 0 || lfSep < sep)) { sep = lfSep; sepLen = 2; }
         if (sep < 0) {
-          if (isEof) buf = Buffer.alloc(0);
+          if (isEof || buf.length > 65536) buf = Buffer.alloc(0);
           return;
         }
         const hdr = buf.slice(0, sep).toString('utf8');
@@ -372,17 +393,23 @@ function startStdioServer() {
         if (m) {
           useContentLength = true;
           const len = Number.parseInt(m[1], 10);
-          const total = sep + 4 + len;
+          if (!Number.isFinite(len) || len < 0 || len > MAX_STDIO_FRAME_BYTES) {
+            buf = Buffer.alloc(0);
+            writeMessage({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Frame exceeds limit' } });
+            return;
+          }
+          const total = sep + sepLen + len;
           if (buf.length < total) return;
-          const body = buf.slice(sep + 4, total).toString('utf8');
+          const body = buf.slice(sep + sepLen, total).toString('utf8');
           buf = buf.slice(total);
           dispatchJson(body);
           continue;
         }
-        buf = buf.slice(sep + 4);
+        buf = buf.slice(sep + sepLen);
         continue;
       }
       if (nl < 0) {
+        if (buf.length > MAX_STDIO_FRAME_BYTES) { buf = Buffer.alloc(0); return; }
         if (isEof) {
           const tail = buf.toString('utf8').trim();
           buf = Buffer.alloc(0);

@@ -31,7 +31,10 @@
 
   async function api(url, opts = {}) {
     const reqOpts = { ...opts };
-    if (reqOpts.body && typeof reqOpts.body !== 'string') reqOpts.body = JSON.stringify(reqOpts.body);
+    if (reqOpts.body !== undefined) {
+      if (typeof reqOpts.body !== 'string') reqOpts.body = JSON.stringify(reqOpts.body);
+      reqOpts.headers = { 'Content-Type': 'application/json', ...(reqOpts.headers || {}) };
+    }
     const resp = await getFetcher()(url, reqOpts);
     const data = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
     if (!resp.ok || data.ok === false) {
@@ -71,12 +74,15 @@
     const base = String(baseText ?? '');
     const local = String(localText ?? '');
     const disk = String(diskText ?? '');
-    if (local === base || local === disk) return { ok: true, merged: disk, hadLocalChanges: false };
+    const bNorm = base.replace(/\r\n/g, '\n');
+    const lNorm = local.replace(/\r\n/g, '\n');
+    const dNorm = disk.replace(/\r\n/g, '\n');
+    if (lNorm === bNorm || lNorm === dNorm) return { ok: true, merged: disk, hadLocalChanges: false };
 
     const eol = disk.includes('\r\n') ? '\r\n' : '\n';
-    const bLines = base.replace(/\r\n/g, '\n').split('\n');
-    const lLines = local.replace(/\r\n/g, '\n').split('\n');
-    const dLines = disk.replace(/\r\n/g, '\n').split('\n');
+    const bLines = bNorm.split('\n');
+    const lLines = lNorm.split('\n');
+    const dLines = dNorm.split('\n');
 
     let p = 0;
     while (p < bLines.length && p < lLines.length && bLines[p] === lLines[p]) p++;
@@ -87,10 +93,24 @@
     const newSlice = lLines.slice(p, lLines.length - s);
 
     if (oldSlice.length > 0 && oldSlice.some((ln) => ln.trim().length > 0)) {
-      const idx = findUniqueLineSlice(dLines, oldSlice);
-      if (idx >= 0) {
-        const merged = [...dLines.slice(0, idx), ...newSlice, ...dLines.slice(idx + oldSlice.length)].join(eol);
-        return { ok: true, merged, hadLocalChanges: true };
+      if (findUniqueLineSlice(bLines, oldSlice) >= 0) {
+        const idx = findUniqueLineSlice(dLines, oldSlice);
+        if (idx >= 0) {
+          const merged = [...dLines.slice(0, idx), ...newSlice, ...dLines.slice(idx + oldSlice.length)].join(eol);
+          return { ok: true, merged, hadLocalChanges: true };
+        }
+      }
+      // Fallback with ±1 line context when oldSlice itself wasn't unique in base
+      const ctxStart = Math.max(0, p - 1);
+      const ctxEnd = Math.min(bLines.length, bLines.length - s + 1);
+      const ctxOld = bLines.slice(ctxStart, ctxEnd);
+      const ctxNew = [...bLines.slice(ctxStart, p), ...newSlice, ...bLines.slice(bLines.length - s, ctxEnd)];
+      if (findUniqueLineSlice(bLines, ctxOld) >= 0) {
+        const idx = findUniqueLineSlice(dLines, ctxOld);
+        if (idx >= 0) {
+          const merged = [...dLines.slice(0, idx), ...ctxNew, ...dLines.slice(idx + ctxOld.length)].join(eol);
+          return { ok: true, merged, hadLocalChanges: true };
+        }
       }
     } else if (oldSlice.length === 0 && newSlice.length > 0) {
       const ctxBefore = [];
@@ -104,7 +124,7 @@
         if (bLines[k].trim()) break;
       }
       const anchor = [...ctxBefore, ...ctxAfter];
-      if (anchor.length > 0 && anchor.some((ln) => ln.trim().length > 0)) {
+      if (anchor.length > 0 && anchor.some((ln) => ln.trim().length > 0) && findUniqueLineSlice(bLines, anchor) >= 0) {
         const idx = findUniqueLineSlice(dLines, anchor);
         if (idx >= 0) {
           const insAt = idx + ctxBefore.length;
@@ -203,16 +223,21 @@
 
   let autoSaveTimer = null;
   let activeSavePromise = null;
+  let queuedSavePromise = null;
   let saveQueued = false;
   let saveQueuedSilent = true;
+  let saveQueuedKeepEditing = true;
   let lastSavedContent = '';
+  let fileSessionSeq = 0;
 
   function draftKey(p) { return `wp_draft_v1::${String(p || '').toLowerCase()}`; }
 
   function saveShadowDraft(content) {
     if (!state.filePath) return;
     try {
-      localStorage.setItem(draftKey(state.filePath), JSON.stringify({ content, savedAt: Date.now() }));
+      localStorage.setItem(draftKey(state.filePath), JSON.stringify({
+        content, baseHash: state.contentHash || '', savedAt: Date.now(),
+      }));
     } catch {}
   }
 
@@ -243,19 +268,21 @@
   }
 
   function emergencyFlush() {
-    if (!state.filePath || !state.dirty) return;
+    if (!state.filePath || !state.dirty || activeSavePromise) return;
     const live = getLiveFullText();
     if (live === lastSavedContent) return;
     saveShadowDraft(live);
+    const body = JSON.stringify({
+      path: state.filePath,
+      content: live,
+      baseHash: state.contentHash || undefined,
+    });
+    if (body.length > 58000) return;
     try {
       getFetcher()('/api/file/save', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          path: state.filePath,
-          content: live,
-          baseHash: state.contentHash || undefined,
-        }),
+        body,
         keepalive: true,
       }).catch(() => {});
     } catch {}
@@ -268,20 +295,28 @@
     if (!p) return;
     if (openingFileTarget && isSameFilePath(openingFileTarget, p)) return;
     openingFileTarget = p;
+    const mySeq = ++fileSessionSeq;
+    conflictForceArmedUntil = 0;
     try {
       if (state.filePath && state.dirty && !isSameFilePath(state.filePath, p)) {
         await saveFile({ silent: true, keepEditing: false }).catch(() => {});
       }
       const data = await api(`/api/file?path=${encodeURIComponent(p)}`);
+      if (mySeq !== fileSessionSeq) return;
     let content = data.content;
     let recovered = false;
+    let recoveredNeedsManualSave = false;
     try {
       const rawDraft = localStorage.getItem(draftKey(data.path));
       if (rawDraft) {
         const d = JSON.parse(rawDraft);
         if (d && typeof d.content === 'string' && d.savedAt > data.mtimeMs + 100 && d.content !== data.content) {
-          content = d.content;
-          recovered = true;
+          if (!d.baseHash || d.baseHash === data.contentHash) {
+            content = d.content;
+            recovered = true;
+          } else {
+            recoveredNeedsManualSave = true;
+          }
         } else {
           clearShadowDraft(data.path);
         }
@@ -305,13 +340,16 @@
     $('pathInputBar').classList.add('hidden');
     if (paperEditor) {
       paperEditor.syncFromSource(content, { nextPath: data.path, preset: getActivePreset() });
-      loadFigureTagsForFile(data.path).catch(() => {});
-      loadBlockTagsForFile(data.path).catch(() => {});
+      loadFigureTagsForFile(data.path, mySeq).catch(() => {});
+      loadBlockTagsForFile(data.path, mySeq).catch(() => {});
     }
     updateMeta();
     if (recovered) {
       await saveFile({ silent: true, keepEditing: true }).catch(() => {});
       toast('已自动恢复上次未落盘改动并保存');
+    } else if (recoveredNeedsManualSave) {
+      clearShadowDraft(data.path);
+      toast('磁盘文件已被外部更新，已加载最新磁盘版本以防覆盖');
     }
     if (window.parent && window.parent !== window) {
       try { window.parent.postMessage({ type: 'mdwp:file-opened', path: data.path }, '*'); } catch {}
@@ -338,14 +376,28 @@
   async function saveFile({ silent = false, keepEditing = false, force = false } = {}) {
     if (!state.filePath) { if (!silent) toast('请先打开一个 Markdown 文件', true); return false; }
     clearTimeout(autoSaveTimer);
+    if (!keepEditing && paperEditor && paperEditor.isEditing()) {
+      paperEditor.commitActive(false, { skipAutoSave: true });
+    }
     if (activeSavePromise) {
       saveQueued = true;
       if (!silent) saveQueuedSilent = false;
-      await activeSavePromise.catch(() => {});
-      if (activeSavePromise) await activeSavePromise.catch(() => {});
-      return true;
+      if (!keepEditing) saveQueuedKeepEditing = false;
+      if (!queuedSavePromise) {
+        queuedSavePromise = activeSavePromise.catch(() => false).then(() => {
+          const nextSilent = saveQueuedSilent;
+          const nextKeep = saveQueuedKeepEditing;
+          saveQueued = false;
+          saveQueuedSilent = true;
+          saveQueuedKeepEditing = true;
+          queuedSavePromise = null;
+          return saveFile({ silent: nextSilent, keepEditing: nextKeep }).catch(() => false);
+        });
+      }
+      return queuedSavePromise;
     }
-    if (!keepEditing && paperEditor && paperEditor.isEditing()) paperEditor.commitActive(false);
+    const targetPath = state.filePath;
+    const mySeq = fileSessionSeq;
     const contentToSave = getLiveFullText();
     if (state.mode !== 'edit') $('mdEditor').value = contentToSave;
     const allowForce = force || (!silent && Date.now() < conflictForceArmedUntil);
@@ -358,7 +410,7 @@
           data = await api('/api/file/save', {
             method: 'POST',
             body: {
-              path: state.filePath,
+              path: targetPath,
               content: contentToSave,
               baseHash: (!allowForce && state.contentHash) ? state.contentHash : undefined,
               force: allowForce,
@@ -371,7 +423,7 @@
               finalContent = m.merged;
               data = await api('/api/file/save', {
                 method: 'POST',
-                body: { path: state.filePath, content: finalContent, baseHash: err.data.diskHash },
+                body: { path: targetPath, content: finalContent, baseHash: err.data.diskHash },
               });
               mergedExternal = true;
             } else {
@@ -384,6 +436,7 @@
             throw err;
           }
         }
+        if (mySeq !== fileSessionSeq || !isSameFilePath(targetPath, state.filePath)) return true;
         conflictForceArmedUntil = 0;
         state.mtimeMs = data.mtimeMs;
         state.contentHash = data.contentHash || state.contentHash;
@@ -393,16 +446,29 @@
           if (imgChanged && paperEditor) paperEditor.refreshImages();
         }
         lastSavedContent = finalContent;
+        const nowLive = getLiveFullText();
+        const typedDuringSave = nowLive !== contentToSave;
         if (mergedExternal) {
           state.eol = finalContent.includes('\r\n') ? '\r\n' : '\n';
-          $('mdEditor').value = finalContent;
+          let displayText = finalContent;
+          if (typedDuringSave) {
+            const re = tryThreeWayMerge(contentToSave, nowLive, finalContent);
+            if (re.ok) {
+              displayText = re.merged;
+              state.dirty = true;
+              scheduleAutoSave(400);
+            }
+          }
+          $('mdEditor').value = displayText;
           if (paperEditor) {
-            paperEditor.syncFromSource(finalContent, { nextPath: state.filePath, preset: getActivePreset(), highlightChanges: true });
+            paperEditor.syncFromSource(displayText, { nextPath: state.filePath, preset: getActivePreset(), highlightChanges: true });
           }
         }
-        if (mergedExternal || getLiveFullText() === finalContent) {
+        if (!typedDuringSave && getLiveFullText() === finalContent) {
           state.dirty = false;
           clearShadowDraft();
+        } else {
+          state.dirty = true;
         }
         updateMeta();
         if (mergedExternal) toast('已自动合并 AI 最新更新并保存您的修改');
@@ -410,12 +476,6 @@
         return true;
       } finally {
         activeSavePromise = null;
-        if (saveQueued) {
-          const nextSilent = saveQueuedSilent;
-          saveQueued = false;
-          saveQueuedSilent = true;
-          await saveFile({ silent: nextSilent, keepEditing: nextSilent }).catch(() => {});
-        }
       }
     };
     activeSavePromise = runSave();
@@ -506,7 +566,17 @@
       $('floatingBar').classList.remove('hidden');
       toast(`Word 渲染完成（共 ${res.page_count} 页，${tag}）`);
     } catch (err) {
-      $('pagesContainer').innerHTML = `<div class="welcome-card"><h3>渲染未成功</h3><p>${err.message}</p></div>`;
+      const box = $('pagesContainer');
+      box.innerHTML = '';
+      const card = document.createElement('div');
+      card.className = 'welcome-card';
+      const h3 = document.createElement('h3');
+      h3.textContent = '渲染未成功';
+      const p = document.createElement('p');
+      p.textContent = String(err && err.message ? err.message : err);
+      card.appendChild(h3);
+      card.appendChild(p);
+      box.appendChild(card);
       toast(`渲染失败: ${err.message}`, true);
     } finally {
       state.rendering = false;
@@ -542,12 +612,15 @@
   let lastConflictDiskHash = '';
 
   async function syncExternalChanges() {
-    if (syncingExternal || reloadScheduled || state.rendering || activeSavePromise) return;
+    if (syncingExternal || reloadScheduled || state.rendering || activeSavePromise || openingFileTarget) return;
     syncingExternal = true;
+    const mySeq = fileSessionSeq;
+    const targetPath = state.filePath;
     try {
-      const st = state.filePath
-        ? await api(`/api/file/stat?path=${encodeURIComponent(state.filePath)}`)
+      const st = targetPath
+        ? await api(`/api/file/stat?path=${encodeURIComponent(targetPath)}`)
         : await api('/health');
+      if (mySeq !== fileSessionSeq || !isSameFilePath(targetPath, state.filePath)) return;
 
       if ((state.bootId && st.bootId && st.bootId !== state.bootId) ||
           (state.assetVersion && st.assetVersion && st.assetVersion !== state.assetVersion)) {
@@ -563,10 +636,10 @@
 
       if (!state.autoRefresh || !state.filePath || !st.exists) return;
 
-      if (st.tagsStamp && state.tagsStamp && st.tagsStamp !== state.tagsStamp) {
+      if (st.tagsStamp !== undefined && st.tagsStamp !== state.tagsStamp) {
         state.tagsStamp = st.tagsStamp;
-        loadFigureTagsForFile(state.filePath).catch(() => {});
-        loadBlockTagsForFile(state.filePath).catch(() => {});
+        loadFigureTagsForFile(state.filePath, mySeq).catch(() => {});
+        loadBlockTagsForFile(state.filePath, mySeq).catch(() => {});
       }
 
       const mdChanged = Boolean(
@@ -575,7 +648,8 @@
       );
       if (mdChanged) {
         clearTimeout(autoSaveTimer);
-        const f = await api(`/api/file?path=${encodeURIComponent(state.filePath)}`);
+        const f = await api(`/api/file?path=${encodeURIComponent(targetPath)}`);
+        if (mySeq !== fileSessionSeq || !isSameFilePath(targetPath, state.filePath)) return;
         const hasLocal = state.dirty || (paperEditor && paperEditor.isEditing() && getLiveFullText() !== lastSavedContent);
         if (!hasLocal) {
           state.mtimeMs = f.mtimeMs;
@@ -591,8 +665,8 @@
             paperEditor.syncFromSource(f.content, { nextPath: state.filePath, preset: getActivePreset(), highlightChanges: true });
             paperEditor.refreshImages();
           }
-          loadFigureTagsForFile(state.filePath).catch(() => {});
-          loadBlockTagsForFile(state.filePath).catch(() => {});
+          loadFigureTagsForFile(state.filePath, mySeq).catch(() => {});
+          loadBlockTagsForFile(state.filePath, mySeq).catch(() => {});
           updateMeta();
           if (state.mode === 'preview') await renderPreview(false);
           else toast('已自动同步 AI / 外部最新修改');
@@ -605,8 +679,9 @@
             if (m.hadLocalChanges) {
               const saved = await api('/api/file/save', {
                 method: 'POST',
-                body: { path: state.filePath, content: m.merged, baseHash: f.contentHash },
+                body: { path: targetPath, content: m.merged, baseHash: f.contentHash },
               });
+              if (mySeq !== fileSessionSeq || !isSameFilePath(targetPath, state.filePath)) return;
               state.mtimeMs = saved.mtimeMs;
               state.contentHash = saved.contentHash || '';
               state.assetsStamp = saved.assetsStamp || state.assetsStamp;
@@ -615,7 +690,8 @@
             }
             lastSavedContent = m.merged;
             lastConflictDiskHash = '';
-            if (getLiveFullText() === live) {
+            const nowLive = getLiveFullText();
+            if (nowLive === live) {
               state.dirty = false;
               clearShadowDraft();
               $('mdEditor').value = m.merged;
@@ -623,21 +699,28 @@
                 paperEditor.syncFromSource(m.merged, { nextPath: state.filePath, preset: getActivePreset(), highlightChanges: true });
               }
             } else {
-              state.dirty = true;
-              scheduleAutoSave(500);
+              const re = tryThreeWayMerge(live, nowLive, m.merged);
+              const nextDisplay = re.ok ? re.merged : m.merged;
+              $('mdEditor').value = nextDisplay;
+              if (paperEditor) {
+                paperEditor.syncFromSource(nextDisplay, { nextPath: state.filePath, preset: getActivePreset(), highlightChanges: true });
+              }
+              state.dirty = re.ok;
+              if (re.ok) scheduleAutoSave(500);
             }
             updateMeta();
             toast(m.hadLocalChanges ? '已同步 AI 更新并自动保存您的修改' : '已自动同步 AI / 外部最新修改');
           } else if (lastConflictDiskHash !== f.contentHash) {
             lastConflictDiskHash = f.contentHash || '';
+            conflictForceArmedUntil = Date.now() + 6000;
             saveShadowDraft(live);
-            toast('AI 修改了您正在编辑的段落：草稿已保底保存，按 Ctrl+S 可保留您的版本', true);
+            toast('AI 修改了您正在编辑的段落：草稿已保底保存，6 秒内按 Ctrl+S 可保留您的版本', true);
           }
         }
         return;
       }
 
-      if (st.assetsStamp && state.assetsStamp && st.assetsStamp !== state.assetsStamp) {
+      if (st.assetsStamp !== undefined && st.assetsStamp !== state.assetsStamp) {
         state.assetsStamp = st.assetsStamp;
         if (paperEditor) paperEditor.refreshImages();
         if (state.mode === 'preview') await renderPreview(false);
@@ -675,7 +758,14 @@
       for (const f of top) {
         const el = document.createElement('div');
         el.className = 'recent-item';
-        el.innerHTML = `<div class="rname">${f.name}</div><div class="rpath">${f.path}</div>`;
+        const rn = document.createElement('div');
+        rn.className = 'rname';
+        rn.textContent = String(f.name || '');
+        const rp = document.createElement('div');
+        rp.className = 'rpath';
+        rp.textContent = String(f.path || '');
+        el.appendChild(rn);
+        el.appendChild(rp);
         el.onclick = () => openFile(f.path, false).catch((e) => toast(e.message, true));
         box.appendChild(el);
       }
@@ -701,7 +791,14 @@
         const div = document.createElement('div');
         div.className = 'file-item';
         const d = new Date(f.mtimeMs).toLocaleString('zh-CN', { hour12: false });
-        div.innerHTML = `<div class="fname">${f.name}</div><div class="fpath">${f.path} · ${d}</div>`;
+        const fn = document.createElement('div');
+        fn.className = 'fname';
+        fn.textContent = String(f.name || '');
+        const fp = document.createElement('div');
+        fp.className = 'fpath';
+        fp.textContent = `${f.path} · ${d}`;
+        div.appendChild(fn);
+        div.appendChild(fp);
         div.onclick = async () => {
           $('fileModal').classList.add('hidden');
           await openFile(f.path, false);
@@ -709,7 +806,14 @@
         list.appendChild(div);
       }
     } catch (err) {
-      list.innerHTML = `<div class="file-item"><div class="fpath">扫描失败: ${err.message}</div></div>`;
+      list.innerHTML = '';
+      const item = document.createElement('div');
+      item.className = 'file-item';
+      const fp = document.createElement('div');
+      fp.className = 'fpath';
+      fp.textContent = `扫描失败: ${err && err.message ? err.message : err}`;
+      item.appendChild(fp);
+      list.appendChild(item);
     }
   }
 
@@ -817,15 +921,18 @@
     });
 
     window.addEventListener('blur', () => {
-      if (state.dirty) saveFile({ silent: true, keepEditing: true }).catch(() => emergencyFlush());
+      if (state.dirty && !activeSavePromise) saveFile({ silent: true, keepEditing: true }).catch(() => emergencyFlush());
     });
     document.addEventListener('visibilitychange', () => {
-      if (document.hidden) emergencyFlush();
+      if (document.hidden && state.dirty && !activeSavePromise) {
+        saveFile({ silent: true, keepEditing: true }).catch(() => emergencyFlush());
+      }
     });
     window.addEventListener('pagehide', emergencyFlush);
     window.addEventListener('beforeunload', emergencyFlush);
 
     document.addEventListener('keydown', (e) => {
+      const inEditable = Boolean(e.target && e.target.closest && e.target.closest('input, textarea, [contenteditable="true"]'));
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
         e.preventDefault();
         saveFile().then((ok) => { if (ok && state.autoRefresh && state.mode === 'preview') renderPreview(false); });
@@ -841,11 +948,12 @@
       } else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && state.mode !== 'paper') {
         e.preventDefault();
         renderPreview(false);
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && state.mode === 'paper' && paperEditor && !paperEditor.isEditing()) {
+      } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'z' && !inEditable && state.mode === 'paper' && paperEditor && !paperEditor.isEditing()) {
         if (paperEditor.undo()) { e.preventDefault(); toast('已撤销上一次段落修改'); }
       } else if (e.key === 'Escape') {
         $('fileModal').classList.add('hidden');
         $('formatModal').classList.add('hidden');
+        if (paperEditor && paperEditor.closeTagEditors) paperEditor.closeTagEditors();
       }
     });
 
@@ -1099,9 +1207,8 @@
         }
 
         if (resolvedPath) {
-          setMode('edit');
           await openFile(resolvedPath, false);
-          $('mdEditor').focus();
+          if (state.mode === 'edit') $('mdEditor').focus();
         }
       } catch (err) {
         toast(`无法打开拖入内容: ${err.message}`, true);
@@ -1109,15 +1216,17 @@
     }, true);
   }
 
-  async function loadFigureTagsForFile(mdPath) {
+  async function loadFigureTagsForFile(mdPath, expectedSeq = fileSessionSeq) {
     if (!mdPath || !paperEditor) return;
     const res = await api(`/api/figure-tags?file=${encodeURIComponent(mdPath)}`);
+    if (expectedSeq !== fileSessionSeq || !isSameFilePath(mdPath, state.filePath)) return;
     paperEditor.setFigureTags(res.byRel || {});
   }
 
   async function saveFigureTagItem(payload) {
     try {
       const res = await api('/api/figure-tags', { method: 'POST', body: payload });
+      if (res && res.tagsStamp) state.tagsStamp = res.tagsStamp;
       toast(payload.status === 'none' ? '已清除图片标签' : '已保存图片修改标签（不改 .md）');
       return res.byRel || {};
     } catch (err) {
@@ -1126,15 +1235,17 @@
     }
   }
 
-  async function loadBlockTagsForFile(mdPath) {
+  async function loadBlockTagsForFile(mdPath, expectedSeq = fileSessionSeq) {
     if (!mdPath || !paperEditor) return;
     const res = await api(`/api/block-tags?file=${encodeURIComponent(mdPath)}`);
+    if (expectedSeq !== fileSessionSeq || !isSameFilePath(mdPath, state.filePath)) return;
     paperEditor.setBlockTags(res.byAnchor || {});
   }
 
   async function saveBlockTagItem(payload) {
     try {
       const res = await api('/api/block-tags', { method: 'POST', body: payload });
+      if (res && res.tagsStamp) state.tagsStamp = res.tagsStamp;
       toast(payload.status === 'none' ? '已清除段落标签' : '已保存段落修改标签（不改 .md）');
       return res.byAnchor || {};
     } catch (err) {

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,27 +18,55 @@ function makeFilter(baseDir) {
     const rel = relative(baseDir, src);
     if (!rel) return true;
     const parts = rel.split(/[\\/]/);
-    return !parts.some((p) => SKIP.has(p)) && !src.endsWith('.pyc');
+    return !parts.some((p) => SKIP.has(p)) && !src.endsWith('.pyc') && !src.endsWith('.lock') && !src.endsWith('.tmp');
   };
+}
+
+function mergeTagJsonFiles(src, dst) {
+  if (!existsSync(dst)) { copyFileSync(src, dst); return true; }
+  try {
+    const a = JSON.parse(readFileSync(src, 'utf8'));
+    const b = JSON.parse(readFileSync(dst, 'utf8'));
+    if (!a || typeof a !== 'object' || Array.isArray(a)) return false;
+    const merged = { ...(b && typeof b === 'object' && !Array.isArray(b) ? b : {}) };
+    let changed = false;
+    for (const [k, v] of Object.entries(a)) {
+      const prev = merged[k];
+      if (!prev || String(v && v.updatedAt || '') > String(prev && prev.updatedAt || '')) {
+        merged[k] = v;
+        changed = true;
+      }
+    }
+    if (changed) writeFileSync(dst, JSON.stringify(merged, null, 2), 'utf8');
+    return changed;
+  } catch {
+    return false;
+  }
 }
 
 function migrateLegacyData() {
   const oldSidecar = join(TARGET_PLUGIN, 'sidecars', 'word-preview');
   if (!existsSync(oldSidecar)) return;
   mkdirSync(join(DATA_DIR, 'presets'), { recursive: true });
-  for (const fname of ['state.json', 'figure-tags.json', 'block-tags.json']) {
+  const stateSrc = join(oldSidecar, 'state.json');
+  const stateDst = join(DATA_DIR, 'state.json');
+  if (existsSync(stateSrc) && !existsSync(stateDst)) {
+    copyFileSync(stateSrc, stateDst);
+    console.log(`[sync-to-agy] migrated state.json -> ${stateDst}`);
+  }
+  for (const fname of ['figure-tags.json', 'block-tags.json']) {
     const src = join(oldSidecar, fname);
     const dst = join(DATA_DIR, fname);
-    if (existsSync(src) && !existsSync(dst)) {
-      copyFileSync(src, dst);
-      console.log(`[sync-to-agy] migrated ${fname} -> ${dst}`);
+    if (existsSync(src) && mergeTagJsonFiles(src, dst)) {
+      console.log(`[sync-to-agy] migrated/merged ${fname} -> ${dst}`);
     }
   }
   const oldPresets = join(oldSidecar, 'presets');
   if (existsSync(oldPresets)) {
-    for (const f of readdirSync(oldPresets)) {
-      const dst = join(DATA_DIR, 'presets', f);
-      if (!existsSync(dst)) copyFileSync(join(oldPresets, f), dst);
+    for (const ent of readdirSync(oldPresets, { withFileTypes: true })) {
+      if (!ent.isFile()) continue;
+      const dst = join(DATA_DIR, 'presets', ent.name);
+      if (!existsSync(dst)) copyFileSync(join(oldPresets, ent.name), dst);
     }
   }
 }
@@ -54,17 +82,27 @@ if (!APPLY) {
 
 const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
 if (existsSync(TARGET_PLUGIN)) {
-  const backupDir = `${TARGET_PLUGIN}.bak-${stamp}`;
+  const backupDir = join(DATA_DIR, 'backups', `agy-plugin-${stamp}`);
+  mkdirSync(dirname(backupDir), { recursive: true });
   cpSync(TARGET_PLUGIN, backupDir, { recursive: true, filter: (p) => !p.includes(`${join('word-preview', 'cache')}`) });
-  console.log(`[sync-to-agy] backup created at: ${backupDir}`);
+  console.log(`[sync-to-agy] backup created outside plugins dir: ${backupDir}`);
   migrateLegacyData();
 }
 
 mkdirSync(TARGET_PLUGIN, { recursive: true });
 const targetSidecar = join(TARGET_PLUGIN, 'sidecars', 'word-preview');
-rmSync(targetSidecar, { recursive: true, force: true });
+try {
+  rmSync(targetSidecar, { recursive: true, force: true });
+} catch (err) {
+  console.error(`[sync-to-agy] 清理旧 sidecar 失败（请先关闭占用进程或重启 Antigravity 后重试）: ${err.message}`);
+  process.exit(1);
+}
 for (const rel of ['plugin.json', 'assets', 'skills', 'sidecars']) {
   cpSync(join(__dirname, rel), join(TARGET_PLUGIN, rel), { recursive: true, filter: makeFilter(__dirname) });
+}
+for (const doc of ['LICENSE', 'THIRD_PARTY_NOTICES.md']) {
+  const src = join(REPO_ROOT, doc);
+  if (existsSync(src)) copyFileSync(src, join(TARGET_PLUGIN, doc));
 }
 cpSync(CORE_SRC, join(targetSidecar, 'core'), { recursive: true, filter: makeFilter(CORE_SRC) });
 console.log('[sync-to-agy] Synced thin AGY adapter + shared core successfully.');

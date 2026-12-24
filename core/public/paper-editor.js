@@ -24,12 +24,20 @@
     return /^\s*(?:[-*+]\s+|\d+\.\s+)/.test(line || '');
   }
 
+  const IMAGE_LINE_RE = /^!\[([^\]]*)\]\((<[^>]+>|(?:[^()]|\([^)]*\))+?)(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)\s*$/;
+
+  function cleanImgSrcAttr(rawSrc) {
+    let s = String(rawSrc || '').trim();
+    if (s.startsWith('<') && s.endsWith('>')) s = s.slice(1, -1).trim();
+    return s;
+  }
+
   function isBlockBoundary(lines, i) {
     const t = (lines[i] || '').trim();
     if (!t) return true;
     if (/^#{1,6}\s+/.test(t)) return true;
     if (/^```/.test(t) || t.startsWith('$$')) return true;
-    if (/^!\[[^\]]*\]\([^)]+\)\s*$/.test(t)) return true;
+    if (IMAGE_LINE_RE.test(t)) return true;
     if (/^(?:---|\*\*\*|___)\s*$/.test(t)) return true;
     if (t.startsWith('>') || isListLine(lines[i])) return true;
     if (t.includes('|') && isTableSep(lines[i + 1])) return true;
@@ -47,14 +55,18 @@
 
       const start = i;
       if (/^```/.test(t)) {
-        i++;
-        while (i < rawLines.length && !/^```/.test(rawLines[i].trim())) i++;
-        if (i < rawLines.length) i++;
+        if (t.length >= 6 && t.slice(3).includes('```')) {
+          i++;
+        } else {
+          i++;
+          while (i < rawLines.length && !/^```/.test(rawLines[i].trim())) i++;
+          if (i < rawLines.length) i++;
+        }
         blocks.push({ startLine: start, endLine: i - 1, type: 'code', raw: rawLines.slice(start, i).join('\n') });
         continue;
       }
       if (t.startsWith('$$')) {
-        if (t.length > 4 && t.endsWith('$$')) {
+        if (t.length >= 4 && t.endsWith('$$')) {
           i++;
         } else {
           i++;
@@ -74,7 +86,7 @@
         blocks.push({ startLine: start, endLine: start, type: 'hr', raw: line });
         continue;
       }
-      if (/^!\[[^\]]*\]\([^)]+\)\s*$/.test(t)) {
+      if (IMAGE_LINE_RE.test(t)) {
         i++;
         blocks.push({ startLine: start, endLine: start, type: 'image', raw: line });
         continue;
@@ -240,7 +252,15 @@
     if (hasCaret && !caretEmitted) out += stash(CARET_HTML);
 
     let html = escHtml(out);
-    html = html.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a class="paper-link" href="$2" target="_blank" rel="noopener">$1</a>');
+    html = html.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (full, label, rawHref) => {
+      if (rawHref.includes('\u0000')) return full;
+      const href = rawHref.trim();
+      const probe = href.replace(/[\u0000-\u0020]+/g, '');
+      const hasCtrlInScheme = /^[^:/?#]*[\u0000-\u001f]/.test(href);
+      const safe = !hasCtrlInScheme && (/^(?:https?:|mailto:|#|\/|\.\.?\/)/i.test(probe) || !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(probe));
+      if (!safe) return label;
+      return `<a class="paper-link" href="${href}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+    });
     html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
     html = html.replace(/(?<!\*)\*([^*]+)\*(?!\*)/g, '<em>$1</em>');
     html = html.replace(/\[(\d+(?:\s*[-–,，]\s*\d+)*)\]/g, '<sup class="paper-cite">[$1]</sup>');
@@ -319,9 +339,9 @@
       return `<div class="paper-math-block">${renderKatex(inner, true)}</div>`;
     }
     if (block.type === 'image') {
-      const m = raw.trim().match(/^!\[([^\]]*)\]\(([^)]+)\)\s*$/);
+      const m = raw.trim().match(IMAGE_LINE_RE);
       const alt = m ? m[1] : '';
-      const src = m ? m[2].trim() : '';
+      const src = m ? cleanImgSrcAttr(m[2]) : '';
       return `<figure class="paper-figure"><img class="paper-img" data-rel-src="${escHtml(src)}" alt="${escHtml(alt)}" /><figcaption class="paper-img-alt">${escHtml(alt || src)}</figcaption></figure>`;
     }
     if (block.type === 'table') return renderTableHtml(raw, caretPos);
@@ -336,8 +356,8 @@
       return `<pre class="paper-pre"><code>${escHtml(code)}</code></pre>`;
     }
     if (block.type === 'blockquote') {
-      const inner = raw.split(/\r?\n/).map((l) => l.replace(/^\s*>\s?/, '')).join('<br/>');
-      return `<blockquote class="paper-quote">${renderInline(inner)}</blockquote>`;
+      const lines = raw.split(/\r?\n/).map((l) => renderInline(l.replace(/^\s*>\s?/, ''))).join('<br/>');
+      return `<blockquote class="paper-quote">${lines}</blockquote>`;
     }
     if (block.type === 'list') {
       const lines = raw.split(/\r?\n/);
@@ -437,9 +457,9 @@
       ta.addEventListener(ev, () => requestAnimationFrame(updateLivePreview));
     });
     ta.addEventListener('keydown', (e) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key === 'Enter') {
         e.preventDefault(); e.stopPropagation(); callbacks.onCommit(ta.value, false);
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 's') {
         e.preventDefault(); e.stopPropagation(); callbacks.onCommit(ta.value, true);
       } else if (e.key === 'Escape') {
         e.preventDefault(); e.stopPropagation(); callbacks.onCancel();
@@ -493,8 +513,8 @@
   };
 
   function parseImageMeta(raw) {
-    const m = String(raw || '').trim().match(/^!\[([^\]]*)\]\(([^)]+)\)\s*$/);
-    return { alt: m ? m[1].trim() : '', src: m ? m[2].trim() : '' };
+    const m = String(raw || '').trim().match(IMAGE_LINE_RE);
+    return { alt: m ? m[1].trim() : '', src: m ? cleanImgSrcAttr(m[2]) : '' };
   }
 
   function normRelKey(src) {
@@ -617,8 +637,8 @@
       if (aBtn.dataset.act === 'cancel') onClose();
       else if (aBtn.dataset.act === 'save') onSave(chosen, ta.value.trim());
     });
-    ta.addEventListener('keydown', (e) => {
-      if ((e.ctrlKey || e.metaKey) && (e.key === 'Enter' || e.key.toLowerCase() === 's')) {
+    box.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && (e.key === 'Enter' || e.key.toLowerCase() === 's')) {
         e.preventDefault(); e.stopPropagation(); onSave(chosen, ta.value.trim());
       } else if (e.key === 'Escape') {
         e.preventDefault(); e.stopPropagation(); onClose();
@@ -733,7 +753,7 @@
     }
 
     function paginatePaper() {
-      if (activeIdx >= 0) return;
+      if (activeIdx >= 0 || openTagIdx >= 0 || openBlockTagIdx >= 0) return;
       sheetEl.querySelectorAll('[data-visual-only="1"]').forEach((n) => n.remove());
       const nodes = Array.from(sheetEl.querySelectorAll('.paper-block'));
       if (!nodes.length) { totalPages = 1; pageTops = [0]; updatePageBadge(); return; }
@@ -744,15 +764,23 @@
       let curPage = 1;
       let accH = 0;
 
+      const contentHeightOf = (node) => {
+        let h = node.getBoundingClientRect().height;
+        node.querySelectorAll('[data-fig-ui="1"], [data-blk-ui="1"]:not(.blk-tag-btn)').forEach((ui) => {
+          h -= ui.getBoundingClientRect().height + 6;
+        });
+        return Math.max(16, h);
+      };
+
       for (let i = 0; i < nodes.length; i++) {
         const el = nodes[i];
         const blk = blocks[i];
         const nextEl = nodes[i + 1];
         const nextBlk = blocks[i + 1];
-        const h = el.getBoundingClientRect().height;
+        const h = contentHeightOf(el);
         let groupH = h;
-        if (blk && blk.type === 'heading' && nextEl) groupH = h + Math.min(nextEl.getBoundingClientRect().height, 84);
-        else if (blk && blk.type === 'image' && nextBlk && nextBlk.type === 'caption' && nextEl) groupH = h + nextEl.getBoundingClientRect().height;
+        if (blk && blk.type === 'heading' && nextEl) groupH = h + Math.min(contentHeightOf(nextEl), 84);
+        else if (blk && blk.type === 'image' && nextBlk && nextBlk.type === 'caption' && nextEl) groupH = h + contentHeightOf(nextEl);
 
         if (accH > 0 && accH + groupH > limitH) {
           const nextPage = curPage + 1;
@@ -793,18 +821,20 @@
     }
 
     async function hydrateImages(rootEl, forceBust = false) {
-      if (!filePath) return;
+      const targetFile = filePath;
+      if (!targetFile) return;
       const imgs = rootEl.querySelectorAll('img[data-rel-src]');
       for (const img of imgs) {
         img.addEventListener('load', () => schedulePaginate(60), { once: true });
         const rel = img.getAttribute('data-rel-src') || '';
         if (!rel || /^https?:|^data:/i.test(rel)) { img.src = rel; continue; }
-        const key = `${filePath}::${rel}`;
+        const key = `${targetFile}::${rel}`;
         if (!forceBust && imgCache.has(key)) { img.src = imgCache.get(key); continue; }
         try {
           const bust = forceBust ? `&_t=${Date.now()}` : '';
-          const url = `/api/asset?base=${encodeURIComponent(filePath)}&rel=${encodeURIComponent(rel)}${bust}`;
+          const url = `/api/asset?base=${encodeURIComponent(targetFile)}&rel=${encodeURIComponent(rel)}${bust}`;
           const blobUrl = await fetchBlobUrl(url);
+          if (filePath !== targetFile) { URL.revokeObjectURL(blobUrl); return; }
           if (imgCache.has(key)) URL.revokeObjectURL(imgCache.get(key));
           imgCache.set(key, blobUrl);
           img.src = blobUrl;
@@ -827,7 +857,44 @@
       return fullText;
     }
 
-    function applyNewText(nextText, { saveNow = false, reopenIdx = -1 } = {}) {
+    let lastMatchedBlockMap = new Map();
+
+    function syncMigratedBlockTag(prevIdx, nextText, isDelete) {
+      const entry = lastMatchedBlockMap.get(prevIdx);
+      const targetFile = filePath;
+      if (!entry || !onSaveBlockTag || !targetFile) return;
+      if (isDelete) {
+        delete blockTagsByAnchor[entry.anc];
+        onSaveBlockTag({ mdPath: targetFile, anchor: entry.anc, status: 'none', note: '' })
+          .then((u) => { if (filePath === targetFile && u && typeof u === 'object') { blockTagsByAnchor = u; refreshAllBlockTags(); } })
+          .catch(() => {});
+        return;
+      }
+      const nextBlks = parseBlocks(nextText).blocks;
+      const nextAncs = computeFileBlockAnchors(nextBlks);
+      const nb = nextBlks[prevIdx];
+      const nextAnc = nextAncs[prevIdx];
+      if (!nb || !nextAnc || nb.type === 'image') return;
+      if (nextAnc === entry.anc && (nb.startLine + 1) === entry.tag.startLine) return;
+      const migrated = {
+        ...entry.tag,
+        anchor: nextAnc,
+        blockType: nb.type,
+        startLine: nb.startLine + 1,
+        endLine: nb.endLine + 1,
+        snippet: makeBlockSnippet(nb.raw),
+      };
+      delete blockTagsByAnchor[entry.anc];
+      blockTagsByAnchor[nextAnc] = migrated;
+      onSaveBlockTag({
+        mdPath: targetFile, prevAnchor: entry.anc, anchor: nextAnc,
+        status: migrated.status, note: migrated.note,
+        blockType: migrated.blockType, startLine: migrated.startLine,
+        endLine: migrated.endLine, snippet: migrated.snippet,
+      }).then((u) => { if (filePath === targetFile && u && typeof u === 'object') { blockTagsByAnchor = u; refreshAllBlockTags(); } }).catch(() => {});
+    }
+
+    function applyNewText(nextText, { saveNow = false, reopenIdx = -1, skipAutoSave = false } = {}) {
       const changed = nextText !== fullText;
       if (changed) {
         pushUndo(fullText);
@@ -835,22 +902,27 @@
       }
       activeIdx = -1;
       activeTa = null;
+      openTagIdx = -1;
+      openBlockTagIdx = -1;
       renderAll();
-      if (changed && onTextChange) onTextChange(fullText, { immediateSave: !saveNow });
+      if (changed && onTextChange && !skipAutoSave) onTextChange(fullText, { immediateSave: !saveNow });
       if (reopenIdx >= 0 && reopenIdx < blocks.length) openBlockEditor(reopenIdx);
       if (saveNow && onSaveRequest) onSaveRequest();
     }
 
-    function commitActive(saveNow = false) {
+    function commitActive(saveNow = false, { skipAutoSave = false } = {}) {
       if (activeIdx < 0 || !activeTa || !blocks[activeIdx]) return false;
-      const blk = blocks[activeIdx];
+      const idx = activeIdx;
+      const blk = blocks[idx];
       const val = activeTa.value;
+      const isDel = !val.trim();
       const changed = val !== blk.raw;
-      const next = !val.trim()
+      const next = isDel
         ? deleteBlockText(fullText, blk)
         : (changed ? spliceBlockText(fullText, blk, val) : fullText);
-      applyNewText(next, { saveNow });
-      return changed || !val.trim();
+      if (isDel || changed) syncMigratedBlockTag(idx, next, isDel);
+      applyNewText(next, { saveNow, skipAutoSave });
+      return changed || isDel;
     }
 
     function openBlockEditor(idx) {
@@ -868,9 +940,12 @@
           if (onLiveInput) onLiveInput(getLiveContent());
         },
         onCommit: (val, saveNow) => {
-          const next = !val.trim()
+          const isDel = !val.trim();
+          const changed = val !== blk.raw;
+          const next = isDel
             ? deleteBlockText(fullText, blk)
-            : (val !== blk.raw ? spliceBlockText(fullText, blk, val) : fullText);
+            : (changed ? spliceBlockText(fullText, blk, val) : fullText);
+          if (isDel || changed) syncMigratedBlockTag(idx, next, isDel);
           applyNewText(next, { saveNow });
         },
         onCancel: () => {
@@ -882,13 +957,16 @@
         },
         onInsertAfter: (val) => {
           const base = val !== blk.raw ? spliceBlockText(fullText, blk, val) : fullText;
+          if (val !== blk.raw) syncMigratedBlockTag(idx, base, false);
           const reparsed = parseBlocks(base).blocks;
           const anchor = reparsed[idx] || blk;
           const inserted = insertAfterBlockText(base, anchor, '在此输入新段落…');
           applyNewText(inserted, { reopenIdx: idx + 1 });
         },
         onDelete: () => {
-          applyNewText(deleteBlockText(fullText, blk), { saveNow: false });
+          const next = deleteBlockText(fullText, blk);
+          syncMigratedBlockTag(idx, next, true);
+          applyNewText(next, { saveNow: false });
         },
       });
       activeTa = ta;
@@ -900,7 +978,21 @@
       return src ? (figureTagsByRel[normRelKey(src)] || null) : null;
     }
 
+    function captureOpenTagDraft(attr) {
+      const ed = sheetEl.querySelector(`[${attr}="1"].fig-tag-editor`);
+      if (!ed) return null;
+      const ta = ed.querySelector('.fig-te-ta');
+      const act = ed.querySelector('.fig-pill-btn.active');
+      const blkEl = ed.closest('.paper-block');
+      return {
+        idx: blkEl ? Number(blkEl.dataset.idx) : -1,
+        note: ta ? ta.value : '',
+        status: act ? act.dataset.st : '',
+      };
+    }
+
     function refreshAllFigureTags() {
+      const openDraft = captureOpenTagDraft('data-fig-ui');
       pendingFigItems = [];
       sheetEl.querySelectorAll('.paper-block.paper-type-image').forEach((el) => {
         const idx = Number(el.dataset.idx);
@@ -936,17 +1028,26 @@
         bar.addEventListener('click', async (e) => {
           const btn = e.target.closest('[data-fact]');
           if (!btn) return;
+          const targetFile = filePath;
+          let effIdx = idx;
+          if (activeIdx >= 0) {
+            const prevActive = activeIdx;
+            const prevCount = blocks.length;
+            commitActive(false);
+            if (effIdx > prevActive) effIdx += (blocks.length - prevCount);
+          }
           if (btn.dataset.fact === 'edit') {
-            openTagIdx = openTagIdx === idx ? -1 : idx;
+            openTagIdx = openTagIdx === effIdx ? -1 : effIdx;
             refreshAllFigureTags();
             schedulePaginate(40);
           } else if (btn.dataset.fact === 'copy' && onCopyPrompt) {
-            const promptTxt = formatRevisionPrompt([{ alt: (tag && tag.alt) || alt, relSrc: src, absPath: (tag && tag.absPath) || src, status: (tag && tag.status) || 'todo', note: (tag && tag.note) || '' }], [], filePath);
+            const promptTxt = formatRevisionPrompt([{ alt: (tag && tag.alt) || alt, relSrc: src, absPath: (tag && tag.absPath) || src, status: (tag && tag.status) || 'todo', note: (tag && tag.note) || '' }], [], targetFile);
             onCopyPrompt(promptTxt, 1);
           } else if (btn.dataset.fact === 'clear') {
             openTagIdx = -1;
             if (onSaveFigureTag) {
-              const updated = await onSaveFigureTag({ mdPath: filePath, relSrc: src, alt, status: 'none', note: '' });
+              const updated = await onSaveFigureTag({ mdPath: targetFile, relSrc: src, alt, status: 'none', note: '' });
+              if (filePath !== targetFile) return;
               if (updated && typeof updated === 'object') figureTagsByRel = updated;
             }
             refreshAllFigureTags();
@@ -956,12 +1057,17 @@
         el.appendChild(bar);
 
         if (openTagIdx === idx) {
-          const editorEl = buildFigureTagEditor(tag, {
+          const seedTag = (openDraft && openDraft.idx === idx)
+            ? { ...(tag || {}), status: openDraft.status || (tag && tag.status) || 'todo', note: openDraft.note }
+            : tag;
+          const editorEl = buildFigureTagEditor(seedTag, {
             onClose: () => { openTagIdx = -1; refreshAllFigureTags(); schedulePaginate(40); },
             onSave: async (status, note) => {
+              const targetFile = filePath;
               openTagIdx = -1;
               if (onSaveFigureTag) {
-                const updated = await onSaveFigureTag({ mdPath: filePath, relSrc: src, alt, status, note });
+                const updated = await onSaveFigureTag({ mdPath: targetFile, relSrc: src, alt, status, note });
+                if (filePath !== targetFile) return;
                 if (updated && typeof updated === 'object') figureTagsByRel = updated;
               }
               refreshAllFigureTags();
@@ -975,6 +1081,7 @@
     }
 
     function refreshAllBlockTags() {
+      const openDraft = captureOpenTagDraft('data-blk-ui');
       pendingBlockItems = [];
       const allByAnchor = blockTagsByAnchor || {};
       const matched = new Map();
@@ -983,25 +1090,35 @@
         if (!blk || blk.type === 'image') return;
         const anc = blockAnchors[idx];
         if (anc && allByAnchor[anc]) {
-          matched.set(idx, allByAnchor[anc]);
+          matched.set(idx, { anc, tag: allByAnchor[anc] });
           usedAnchors.add(anc);
         }
       });
-      // Pass 2 fallback: slight edit prefix match within same blockType
+      // Pass 2 fallback: match slightly edited blocks by prefix + closest line (never hijacking earlier untouched duplicates)
       for (const [anc, tag] of Object.entries(allByAnchor)) {
         if (usedAnchors.has(anc) || !tag || !tag.snippet) continue;
         const sig = String(tag.snippet).replace(/\s+/g, '').slice(0, 16);
         if (sig.length < 10) continue;
-        const hitIdx = blocks.findIndex((blk, i) => (
-          blk && blk.type !== 'image' && !matched.has(i) &&
-          (!tag.blockType || blk.type === tag.blockType) &&
-          makeBlockSnippet(blk.raw).replace(/\s+/g, '').startsWith(sig)
-        ));
-        if (hitIdx >= 0) {
-          matched.set(hitIdx, tag);
+        const cands = [];
+        blocks.forEach((blk, i) => {
+          if (!blk || blk.type === 'image' || matched.has(i)) return;
+          if (tag.blockType && blk.type !== tag.blockType) return;
+          const candNorm = makeBlockSnippet(blk.raw).replace(/\s+/g, '');
+          if (!candNorm.startsWith(sig)) return;
+          // If this anchor had #occ suffix and cand still equals the untagged base hash, don't hijack an untouched duplicate
+          const baseHex = anc.split('#')[0];
+          const candBase = (blockAnchors[i] || '').split('#')[0];
+          if (anc.includes('#') && candBase === baseHex) return;
+          const dist = tag.startLine ? Math.abs((blk.startLine + 1) - tag.startLine) : i;
+          cands.push({ i, dist });
+        });
+        cands.sort((a, b) => a.dist - b.dist);
+        if (cands.length) {
+          matched.set(cands[0].i, { anc, tag });
           usedAnchors.add(anc);
         }
       }
+      lastMatchedBlockMap = matched;
 
       sheetEl.querySelectorAll('.paper-block').forEach((el) => {
         const idx = Number(el.dataset.idx);
@@ -1009,7 +1126,9 @@
         if (!blk || blk.type === 'image' || el.classList.contains('editing')) return;
         el.querySelectorAll('[data-blk-ui="1"]:not(.blk-tag-btn)').forEach((n) => n.remove());
         const anchor = blockAnchors[idx] || computeBlockAnchor(blk.raw, 0);
-        const tag = matched.get(idx) || null;
+        const entry = matched.get(idx) || null;
+        const tag = entry ? entry.tag : null;
+        const storedAnchor = entry ? entry.anc : anchor;
         const meta = tag && FIG_STATUS_META[tag.status];
         el.classList.toggle('blk-has-todo', Boolean(tag && tag.status === 'todo'));
         el.classList.toggle('blk-has-doing', Boolean(tag && tag.status === 'doing'));
@@ -1022,7 +1141,7 @@
 
         if (tag && (tag.status === 'todo' || tag.status === 'doing')) {
           pendingBlockItems.push({
-            el, idx, anchor: tag.anchor || anchor, blockType: blk.type,
+            el, idx, anchor: storedAnchor, blockType: blk.type,
             startLine, endLine, snippet: tag.snippet || snippet,
             status: tag.status, note: tag.note || '',
           });
@@ -1044,22 +1163,31 @@
           bar.addEventListener('click', async (e) => {
             const btn = e.target.closest('[data-bact]');
             if (!btn) return;
+            const targetFile = filePath;
+            let effIdx = idx;
+            if (activeIdx >= 0) {
+              const prevActive = activeIdx;
+              const prevCount = blocks.length;
+              commitActive(false);
+              if (effIdx > prevActive) effIdx += (blocks.length - prevCount);
+            }
             if (btn.dataset.bact === 'edit') {
-              openBlockTagIdx = openBlockTagIdx === idx ? -1 : idx;
+              openBlockTagIdx = openBlockTagIdx === effIdx ? -1 : effIdx;
               refreshAllBlockTags();
               schedulePaginate(40);
             } else if (btn.dataset.bact === 'copy' && onCopyPrompt) {
               const promptTxt = formatRevisionPrompt([], [{
                 blockType: blk.type, startLine, endLine, snippet,
                 status: tag.status || 'todo', note: tag.note || '',
-              }], filePath);
+              }], targetFile);
               onCopyPrompt(promptTxt, 1);
             } else if (btn.dataset.bact === 'clear') {
               openBlockTagIdx = -1;
               if (onSaveBlockTag) {
                 const updated = await onSaveBlockTag({
-                  mdPath: filePath, anchor: tag.anchor || anchor, status: 'none', note: '',
+                  mdPath: targetFile, anchor: storedAnchor, status: 'none', note: '',
                 });
+                if (filePath !== targetFile) return;
                 if (updated && typeof updated === 'object') blockTagsByAnchor = updated;
               }
               refreshAllBlockTags();
@@ -1070,16 +1198,21 @@
         }
 
         if (openBlockTagIdx === idx) {
-          const editorEl = buildFigureTagEditor(tag, {
+          const seedTag = (openDraft && openDraft.idx === idx)
+            ? { ...(tag || {}), status: openDraft.status || (tag && tag.status) || 'todo', note: openDraft.note }
+            : tag;
+          const editorEl = buildFigureTagEditor(seedTag, {
             kind: 'block',
             onClose: () => { openBlockTagIdx = -1; refreshAllBlockTags(); schedulePaginate(40); },
             onSave: async (status, note) => {
+              const targetFile = filePath;
               openBlockTagIdx = -1;
               if (onSaveBlockTag) {
                 const updated = await onSaveBlockTag({
-                  mdPath: filePath, anchor: (tag && tag.anchor) || anchor,
+                  mdPath: targetFile, prevAnchor: storedAnchor, anchor,
                   status, note, blockType: blk.type, startLine, endLine, snippet,
                 });
+                if (filePath !== targetFile) return;
                 if (updated && typeof updated === 'object') blockTagsByAnchor = updated;
               }
               refreshAllBlockTags();
@@ -1159,7 +1292,7 @@
 
     if (pageBadgeEl) {
       pageBadgeEl.addEventListener('click', (e) => {
-        const allPending = [...pendingFigItems, ...pendingBlockItems];
+        const allPending = [...pendingFigItems, ...pendingBlockItems].sort((a, b) => a.idx - b.idx);
         if (e.target.closest('.pb-copy-btn') && allPending.length && onCopyPrompt) {
           onCopyPrompt(formatRevisionPrompt(pendingFigItems, pendingBlockItems, filePath), allPending.length);
           return;
@@ -1196,28 +1329,37 @@
       }
       const other = e.target.closest('.paper-block');
       const prevIdx = activeIdx;
+      const prevCount = blocks.length;
       const targetIdx = other ? Number(other.dataset.idx) : -1;
       commitActive(false);
       if (targetIdx >= 0 && targetIdx !== prevIdx) {
+        const delta = blocks.length - prevCount;
+        const adjIdx = targetIdx > prevIdx ? targetIdx + delta : targetIdx;
         e.preventDefault();
-        requestAnimationFrame(() => openBlockEditor(targetIdx));
+        if (adjIdx >= 0 && adjIdx < blocks.length) requestAnimationFrame(() => openBlockEditor(adjIdx));
       }
     });
 
     return {
       syncFromSource(nextText, { nextPath, preset, highlightChanges = false } = {}) {
-        if (nextPath && nextPath !== filePath) {
+        const switched = Boolean(nextPath && nextPath !== filePath);
+        if (switched) {
           clearImgCache();
           filePath = nextPath;
           undoStack.length = 0;
           figureTagsByRel = {};
           blockTagsByAnchor = {};
-          openTagIdx = -1;
-          openBlockTagIdx = -1;
         }
         if (preset) { currentPreset = preset; applyPresetStyle(sheetEl, preset); }
+        const normalizedNext = String(nextText || '');
+        if (!switched && !highlightChanges && activeIdx < 0 && normalizedNext === fullText && blocks.length > 0) {
+          return;
+        }
+        if (highlightChanges) undoStack.length = 0;
+        openTagIdx = -1;
+        openBlockTagIdx = -1;
         const prevRaws = highlightChanges ? blocks.map((b) => b.raw) : null;
-        fullText = String(nextText || '');
+        fullText = normalizedNext;
         activeIdx = -1;
         activeTa = null;
         const nextBlocks = parseBlocks(fullText).blocks;
@@ -1231,6 +1373,15 @@
       applyPreset(preset) { currentPreset = preset; applyPresetStyle(sheetEl, preset); schedulePaginate(40); },
       setFigureTags(byRel) { figureTagsByRel = byRel || {}; refreshAllFigureTags(); schedulePaginate(40); },
       setBlockTags(byAnchor) { blockTagsByAnchor = byAnchor || {}; refreshAllBlockTags(); schedulePaginate(40); },
+      closeTagEditors() {
+        if (openTagIdx < 0 && openBlockTagIdx < 0) return false;
+        openTagIdx = -1;
+        openBlockTagIdx = -1;
+        refreshAllFigureTags();
+        refreshAllBlockTags();
+        schedulePaginate(40);
+        return true;
+      },
       refreshImages() { clearImgCache(); hydrateImages(sheetEl, true); },
       getEditingBlockMeta() {
         if (activeIdx < 0 || !activeTa || !blocks[activeIdx]) return null;
@@ -1244,6 +1395,8 @@
         if (activeIdx >= 0 || !undoStack.length) return false;
         const prev = undoStack.pop();
         fullText = prev;
+        openTagIdx = -1;
+        openBlockTagIdx = -1;
         renderAll();
         if (onTextChange) onTextChange(fullText, { immediateSave: true });
         return true;

@@ -323,6 +323,7 @@ def verify_tags_mcp_and_editing(cdp: CDP, data_dir: Path, work_dir: Path, base_u
         mcp.close()
 
     # 3. 3-way merge auto-save + image hot-reload + 2-step delete
+    assert len(cdp.bad_http) == 0, f"Unexpected HTTP >=400 before conflict-merge test: {cdp.bad_http}"
     cdp.eval("document.querySelectorAll('.paper-block')[1].click()")
     wait_for(cdp, "Boolean(document.querySelector('.block-editor-ta'))")
     cdp.eval("(() => { const ta = document.querySelector('.block-editor-ta'); ta.value = '第一段用户本地编辑并含公式 $N=128$。'; ta.dispatchEvent(new Event('input', {bubbles:true})); })()")
@@ -336,6 +337,10 @@ def verify_tags_mcp_and_editing(cdp: CDP, data_dir: Path, work_dir: Path, base_u
     time.sleep(0.35)
     merged_txt = scratch_md.read_text(encoding="utf-8")
     assert "第一段用户本地编辑" in merged_txt and "第二段已被AI更新用于测试删除" in merged_txt, merged_txt
+    # At most one expected optimistic-concurrency 409 on /api/file/save if autoSave beat the 1.2s poll
+    non_expected = [x for x in cdp.bad_http if not (x[0] == 409 and x[1].endswith('/api/file/save'))]
+    assert len(non_expected) == 0 and len(cdp.bad_http) <= 1, f"Unexpected HTTP errors during merge: {cdp.bad_http}"
+    cdp.bad_http.clear()
 
     src_before = cdp.eval("document.querySelector('.paper-img').src")
     fig_img.write_bytes(PNG_1X1)
