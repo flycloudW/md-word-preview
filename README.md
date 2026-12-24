@@ -46,6 +46,17 @@ md-word-preview/
 
 ### 快速上手（按软件选对应薄壳）
 
+0. **最省事：复制下面这段话，让你的 AI 一键自动配置（推荐）**
+   直接发给您正在用的 AI Agent（Codex / Antigravity / Cursor / Windsurf / Trae），它会自动克隆、自检并按您当前的软件装好侧栏与 MCP：
+   ```text
+   请帮我把 https://github.com/flycloudW/md-word-preview 克隆到本地合适目录，并根据我当前使用的 IDE / Agent 自动完成一站式配置：
+   1. 检查 Node.js (>=18.17) 并运行 `npm run test:composite` 验证环境正常；
+   2. 若我用 VS Code / Cursor / Windsurf / Trae：运行 `npm run build:vsix` 并安装生成的 `dist/md-word-preview-*.vsix`；
+   3. 若我用 OpenAI Codex：在 `~/.codex/config.toml` 注册 `mcp/server.mjs`（加环境变量 `MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW=1`，使界面直接嵌在 Codex 内置浏览器侧栏）并复制 `adapters/codex-skill/SKILL.md` 到 `~/.codex/skills/md-word-preview/SKILL.md`；
+   4. 若我用 Antigravity：运行 `node adapters/agy-plugin/sync-to-agy.mjs --apply` 安装原生右侧栏插件；
+   5. 全部配好后给我验证结果，并告诉我怎么打开第一个 `.md` 文件。
+   ```
+
 1. **VS Code / Cursor / Windsurf / Trae（单文件 `.vsix`）**：
    ```bash
    npm run build:vsix
@@ -103,6 +114,18 @@ A local-first Markdown-to-Word live paper editor & sidebar companion for **VS Co
 - **Real Document Preview / `.docx` Export (optional)**: Python 3.10+ (`lxml`, `pymupdf`) + `Pandoc`, plus Microsoft Word (Windows) or `LibreOffice` (macOS / Linux).
 
 ### Quick Start
+
+0. **Easiest Way: One-Prompt Setup by Your AI Agent (Recommended)**
+   Paste this prompt into your AI Agent (Codex / Antigravity / Cursor / Windsurf / Trae) to clone, verify, and install the right adapter + MCP automatically:
+   ```text
+   Clone https://github.com/flycloudW/md-word-preview to a clean local folder and configure it automatically for my current IDE / Agent:
+   1. Verify Node.js (>=18.17) and run `npm run test:composite` to confirm the environment works;
+   2. If I'm using VS Code / Cursor / Windsurf / Trae: run `npm run build:vsix` and install the generated `dist/md-word-preview-*.vsix`;
+   3. If I'm using OpenAI Codex: register `mcp/server.mjs` in `~/.codex/config.toml` (with `MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW=1` so it opens inside Codex's built-in browser sidebar) and copy `adapters/codex-skill/SKILL.md` to `~/.codex/skills/md-word-preview/SKILL.md`;
+   4. If I'm using Antigravity: run `node adapters/agy-plugin/sync-to-agy.mjs --apply` to install the native side-pane plugin;
+   5. Verify the setup and tell me how to open my first Markdown file.
+   ```
+
 1. **VS Code / Cursor / Windsurf / Trae (`.vsix`)**:
    ```bash
    npm run build:vsix
