@@ -510,15 +510,19 @@ def verify_docx_support(cdp: CDP, work_dir: Path, base_url: str):
     wait_for(cdp, "document.getElementById('fileNameLabel').textContent === 'thesis_e2e.docx' && !document.getElementById('docxFormatBar').classList.contains('hidden')")
     wait_for(cdp, "Boolean(document.querySelector('.paper-img')) && document.querySelector('.paper-img').complete && document.querySelector('.paper-img').naturalWidth > 0")
 
-    docx_audit = cdp.eval("""(() => ({
-      mathMml: document.querySelectorAll('.paper-type-math math').length,
-      protectedChips: document.querySelectorAll('.docx-protected-chip').length,
-      tables: document.querySelectorAll('.paper-table').length,
-      imgW: document.querySelector('.paper-img') ? document.querySelector('.paper-img').naturalWidth : 0,
-      lockChecked: Boolean(document.getElementById('chkDocxLockSpec') && document.getElementById('chkDocxLockSpec').checked),
-    }))()""")
+    docx_audit = cdp.eval("""(() => {
+      const m = document.querySelector('.paper-type-math math');
+      return {
+        mathMml: document.querySelectorAll('.paper-type-math math').length,
+        mathFont: m ? getComputedStyle(m).fontFamily : '',
+        protectedChips: document.querySelectorAll('.docx-protected-chip').length,
+        tables: document.querySelectorAll('.paper-table').length,
+        imgW: document.querySelector('.paper-img') ? document.querySelector('.paper-img').naturalWidth : 0,
+        lockChecked: Boolean(document.getElementById('chkDocxLockSpec') && document.getElementById('chkDocxLockSpec').checked),
+      };
+    })()""")
     print("DOCX_AUDIT:", json.dumps(docx_audit, ensure_ascii=False))
-    assert docx_audit["mathMml"] >= 1 and docx_audit["protectedChips"] >= 1 and docx_audit["tables"] == 1 and docx_audit["imgW"] > 0 and docx_audit["lockChecked"], docx_audit
+    assert docx_audit["mathMml"] >= 1 and "Cambria Math" in docx_audit["mathFont"] and docx_audit["protectedChips"] >= 1 and docx_audit["tables"] == 1 and docx_audit["imgW"] > 0 and docx_audit["lockChecked"], docx_audit
 
     # Tag embedded Word figure -> verify zero .docx mutation!
     cdp.eval("document.querySelector('.fig-add-btn').click()")

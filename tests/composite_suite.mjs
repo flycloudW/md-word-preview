@@ -914,6 +914,97 @@ async function testSubagentProposalQueueAndDropResolution(root) {
   console.log('PASS [10] Parallel subagent proposal queue + R2 reject/accept-all + 409 guard + ADE/BFS drop resolution');
 }
 
+async function testWordCompatAndFormatParserRegressions(root) {
+  const py = detectPython();
+  if (!py.ok) {
+    console.log('SKIP [11] Word compat regressions (Python unavailable)');
+    return;
+  }
+  const dataDir = join(root, 'compat_data');
+  const workDir = join(root, 'compat_work');
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(workDir, { recursive: true });
+  const compatDocx = join(workDir, 'compat_tpl.docx');
+
+  // Synthesize a clean .docx exercising: custom styleId="a" (10.5pt) vs default="1" styleId="a1" (12pt exact 20pt),
+  // header1="摘 要" / header2="目 录" / header3="示例大学硕士学位论文", 1x3 borderless OMML equation table "(2-1)",
+  // "式中，" paragraph, H2 heading, and 1 real data table.
+  const buildPy = [
+    'import sys, zipfile',
+    'W="http://schemas.openxmlformats.org/wordprocessingml/2006/main"',
+    'M="http://schemas.openxmlformats.org/officeDocument/2006/math"',
+    'ct="""<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>"""',
+    'rels="""<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"""',
+    'styles=f"""<?xml version="1.0" encoding="UTF-8"?><w:styles xmlns:w="{W}"><w:style w:type="paragraph" w:customStyle="1" w:styleId="a"><w:name w:val="参考文献"/><w:pPr><w:spacing w:line="400" w:lineRule="auto"/></w:pPr><w:rPr><w:rFonts w:eastAsia="SimSun" w:ascii="Times New Roman"/><w:sz w:val="21"/></w:rPr></w:style><w:style w:type="paragraph" w:default="1" w:styleId="a1"><w:name w:val="正文"/><w:pPr><w:spacing w:line="400" w:lineRule="exact"/></w:pPr><w:rPr><w:rFonts w:eastAsia="SimSun" w:ascii="Times New Roman"/><w:sz w:val="24"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:rPr><w:sz w:val="28"/></w:rPr></w:style></w:styles>"""',
+    'doc=f"""<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{W}" xmlns:m="{M}"><w:body><w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>2.1 数学模型</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p/></w:tc><w:tc><w:p><m:oMathPara><m:oMath><m:r><m:t>E=mc^2</m:t></m:r></m:oMath></m:oMathPara></w:p></w:tc><w:tc><w:p><w:r><w:t>(2-1)</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p><w:r><w:t>式中，E 表示总能量。</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>指标</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>数值</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:t>精度</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>0.99</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:sectPr><w:pgMar w:top="1417" w:bottom="1417" w:left="1701" w:right="1701"/></w:sectPr></w:body></w:document>"""',
+    'h1=f"""<?xml version="1.0" encoding="UTF-8"?><w:hdr xmlns:w="{W}"><w:p><w:r><w:t>摘 要</w:t></w:r></w:p></w:hdr>"""',
+    'h2=f"""<?xml version="1.0" encoding="UTF-8"?><w:hdr xmlns:w="{W}"><w:p><w:r><w:t>目 录</w:t></w:r></w:p></w:hdr>"""',
+    'h3=f"""<?xml version="1.0" encoding="UTF-8"?><w:hdr xmlns:w="{W}"><w:p><w:r><w:t>示例大学硕士学位论文</w:t></w:r></w:p></w:hdr>"""',
+    'with zipfile.ZipFile(sys.argv[1], "w") as z:\n  z.writestr("[Content_Types].xml", ct); z.writestr("_rels/.rels", rels); z.writestr("word/styles.xml", styles); z.writestr("word/document.xml", doc); z.writestr("word/header1.xml", h1); z.writestr("word/header2.xml", h2); z.writestr("word/header3.xml", h3)',
+  ].join('\n');
+  const mk = spawnSync(py.command, [...py.prefixArgs, '-c', buildPy, compatDocx], { encoding: 'utf8', windowsHide: true });
+  assert.equal(mk.status, 0, mk.stderr);
+
+  const srv = await startServer({ port: 0, dataDir, token: 'compat_tok_555', registerRuntime: false });
+  const hdr = { 'X-Sidecar-Token': srv.token, 'Content-Type': 'application/json' };
+  try {
+    // 1. Multi-header extraction skips 摘要/目录 + 1x3 equation table parsed as protected math with tag "(2-1)"
+    const rOpen = await (await fetch(`${srv.url}/api/file?path=${encodeURIComponent(compatDocx)}`, { headers: hdr })).json();
+    assert.equal(rOpen.ok, true, JSON.stringify(rOpen));
+    assert.equal(rOpen.docx.headerText, '示例大学硕士学位论文', `Wrong header: ${rOpen.docx.headerText}`);
+    const eqTbl = rOpen.docx.blocks.find((b) => b.type === 'math' && b.tag === '(2-1)');
+    assert.ok(eqTbl && eqTbl.editable === false && eqTbl.mathml.includes('<math'), JSON.stringify(rOpen.docx.blocks));
+
+    // 2. extract_spec ignores custom styleId="a" (10.5pt) and reads default="1" styleId="a1" (12pt exact 20pt)
+    const rExt = await (await fetch(`${srv.url}/api/docx/extract-spec`, { method: 'POST', headers: hdr, body: JSON.stringify({ path: compatDocx }) })).json();
+    assert.equal(rExt.ok, true);
+    assert.equal(rExt.spec.body_size_pt, 12, `Mistook custom styleId="a" as body: ${JSON.stringify(rExt.spec)}`);
+    assert.equal(rExt.spec.line_spacing_type, 'exact');
+    assert.equal(rExt.spec.line_spacing_val, 20);
+
+    // 3. apply_spec skips 1x3 equation table (only formats 1 real table), keeps "式中，" zero-indent & H2 exact 20pt
+    const rApp = await (await fetch(`${srv.url}/api/docx/apply-spec`, { method: 'POST', headers: hdr, body: JSON.stringify({ path: compatDocx, presetId: 'cn-thesis-20pt' }) })).json();
+    assert.equal(rApp.ok, true);
+    assert.equal(rApp.formattedTables, 1, `Equation table should not receive three-line borders: ${rApp.formattedTables}`);
+    const verifyPy = [
+      'import sys, zipfile; from lxml import etree',
+      'W="{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"; M="{http://schemas.openxmlformats.org/officeDocument/2006/math}"',
+      'r=etree.fromstring(zipfile.ZipFile(sys.argv[1]).read("word/document.xml"))',
+      'tbls=r.findall(f".//{W}body/{W}tbl"); eq_t=[t for t in tbls if t.find(f".//{M}oMath") is not None][0]',
+      'assert eq_t.find(f"{W}tblPr/{W}tblBorders") is None, "Equation table must stay borderless!"',
+      'ps=r.findall(f".//{W}body/{W}p")',
+      'h2_sp=ps[0].find(f"{W}pPr/{W}spacing"); assert h2_sp is not None and h2_sp.get(f"{W}lineRule")=="exact" and h2_sp.get(f"{W}line")=="400"',
+      'shizhong_ind=ps[1].find(f"{W}pPr/{W}ind"); assert shizhong_ind is not None and shizhong_ind.get(f"{W}firstLineChars")=="0"',
+    ].join('\n');
+    const vc = spawnSync(py.command, [...py.prefixArgs, '-c', verifyPy, compatDocx], { encoding: 'utf8', windowsHide: true });
+    assert.equal(vc.status, 0, vc.stderr || vc.stdout);
+
+    // 4. format_builder mm/毫米 & "上下左右 30 mm" priority over "左右"
+    const p1 = await (await fetch(`${srv.url}/api/presets/parse`, {
+      method: 'POST', headers: hdr, body: JSON.stringify({ text: '页边距：上下左右 30 mm\n正文：小四宋体，固定值20磅' }),
+    })).json();
+    assert.equal(p1.spec.margin_top_cm, 3);
+    assert.equal(p1.spec.margin_bottom_cm, 3);
+    assert.equal(p1.spec.margin_left_cm, 3);
+    assert.equal(p1.spec.margin_right_cm, 3);
+    const p2 = await (await fetch(`${srv.url}/api/presets/parse`, {
+      method: 'POST', headers: hdr, body: JSON.stringify({ text: '页边距：上 25 毫米，下 20 mm，左右 30 毫米' }),
+    })).json();
+    assert.equal(p2.spec.margin_top_cm, 2.5);
+    assert.equal(p2.spec.margin_bottom_cm, 2);
+    assert.equal(p2.spec.margin_left_cm, 3);
+    assert.equal(p2.spec.margin_right_cm, 3);
+
+    // 5. sync-to-agy.mjs copies core before sidecars (Windows hot-restart safe, no upfront rmSync(targetSidecar))
+    const syncSrc = readFileSync(join(REPO, 'adapters', 'agy-plugin', 'sync-to-agy.mjs'), 'utf8');
+    assert.ok(!syncSrc.includes('rmSync(targetSidecar'), 'sync-to-agy must not rmSync(targetSidecar) upfront on Windows');
+    assert.ok(syncSrc.indexOf('cpSync(CORE_SRC') < syncSrc.indexOf("['plugin.json', 'assets', 'skills', 'sidecars']"), 'core must be synced before main.mjs');
+  } finally {
+    await srv.close();
+  }
+  console.log('PASS [11] Word compat (styleId=a / multi-header / 1x3 eq-table / 式中 zero-indent / H2 exact) + mm margins + Windows-safe sync');
+}
+
 async function main() {
   const root = mkdtempSync(join(tmpdir(), 'mdwp-composite-'));
   try {
@@ -927,6 +1018,7 @@ async function main() {
     await testDocxSurgicalEditingAndFormatLock(root);
     await testLatexTemplateImportAndExport(root);
     await testSubagentProposalQueueAndDropResolution(root);
+    await testWordCompatAndFormatParserRegressions(root);
     console.log('ALL_COMPOSITE_SUITE_PASSED!');
   } finally {
     rmSync(root, { recursive: true, force: true });
