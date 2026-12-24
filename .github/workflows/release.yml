@@ -69,6 +69,7 @@ jobs:
             - **OpenAI Codex / 独立伴侣窗**：直接克隆仓库按 README 快速开始或复制「AI 一键自动配置提示词」即可接入内置浏览器侧栏与标准 MCP。
 
             ### 核心亮点 / Highlights
+            - **原生支持 Markdown（`.md`）与 LaTeX（`.tex`）双格式**：`.tex` 零编译等待直出 `equation/align/cases` 自动编号公式、无扩展名 `\includegraphics`、`booktabs` 三线表与摘要，支持 `XeLaTeX/pdfLaTeX` 真 PDF 或 `Pandoc` 一键导出 `.docx`
             - 离线 `Temml 0.14.1` (原生 MathML / `Cambria Math`) + `KaTeX 0.16.22` 自动兜底
             - 纯视觉 A4 分页 + 无损行级块编辑 + 4 层自动保存 + 两步安全删除
             - AI 协同修改防覆盖（`baseHash` 409 校验 + 整行锚定三方合并 + 插图原位热刷新）

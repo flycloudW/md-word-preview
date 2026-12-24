@@ -8,9 +8,9 @@
 [![Node.js >= 18.17](https://img.shields.io/badge/Node.js-%3E%3D18.17-339933.svg)](https://nodejs.org/)
 [![Cross-Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-blue.svg)](#跨平台依赖说明)
 
-> **跨平台、多 ADE 通用的本地 Markdown 仿 Word 实时论文侧栏编辑器**（1 个共享核心 + 3 个薄壳 + 零依赖标准 MCP）
+> **跨平台、多 ADE 通用的本地 Markdown & LaTeX（`.tex`）仿 Word 实时论文侧栏编辑器**（1 个共享核心 + 3 个薄壳 + 零依赖标准 MCP）
 >
-> **Cross-platform, multi-ADE Markdown-to-Word live paper editor & sidebar companion** (1 shared core + 3 thin adapters + zero-dep stdio MCP)
+> **Cross-platform, multi-ADE Markdown & LaTeX (`.tex`) live paper editor & sidebar companion** (1 shared core + 3 thin adapters + zero-dep stdio MCP)
 
 ### 效果预览 / Preview
 
@@ -32,6 +32,12 @@
   <sub><b>外挂插图 + 段落修改标签（绝不污染源码）</b>：左侧 <code>.md</code> 保持纯净，右侧原地给图片与任意段落标注待改备注、一键删除、右下角统一汇总并通过 MCP 同步给 AI<br /><b>Out-of-band figure &amp; paragraph tags (zero <code>.md</code> pollution)</b>: Clean Markdown on the left; figure/paragraph revision banners, one-click delete &amp; MCP sync on the right</sub>
 </p>
 
+<p align="center">
+  <img src="./docs/screenshots/04-ide-sidebar-latex.png" alt="Native LaTeX (.tex) lossless editing and instant MathML preview inside IDE sidebar" width="100%" />
+  <br />
+  <sub><b>原生 LaTeX（<code>.tex</code>）无损编辑与秒级预览</b>：零编译等待直出 <code>equation / align / cases</code> 自动编号公式、摘要、三线表与无扩展名 <code>\includegraphics</code>，支持 XeLaTeX/pdfLaTeX 真 PDF 或 Pandoc 一键导出 <code>.docx</code><br /><b>Native LaTeX (<code>.tex</code>) side-by-side editing</b>: Zero-compile-wait MathML rendering for <code>equation/align/cases</code>, abstract, booktabs tables &amp; extensionless figures, with XeLaTeX/pdfLaTeX PDF or Pandoc <code>.docx</code> export</sub>
+</p>
+
 ---
 
 ## 简体中文
@@ -43,7 +49,8 @@
 - **纯视觉 A4 分页 + 无损行级块编辑**：奇偶页眉、底部页码、偏宽公式检测、实时排版蓝线光标、4 层自动保存与两步安全删除（绝不向 `.md` 写入分页符或脏标记）。
 - **AI 协同防覆盖自动同步**：其他 Agent 修改 `.md` 或原位重画插图后 1.2s 内热刷新；若您同时在编辑其他段落，自动触发 `baseHash` 409 校验 + 整行锚定三方合并并自动保存，保留原始 CRLF/LF 换行符。
 - **外挂插图与段落修改标签（不污染 `.md`）**：既可给插图打标，也可悬停任意正文/公式/三线表点击 `🏷 标记待改`，原地标注 `待修改 / 修改中 / 已定稿`、一键删除或复制统一改稿清单，独立存于 `~/.md-word-preview/figure-tags.json` 与 `block-tags.json`（带跨进程文件锁），多 IDE 与 MCP 实时同步。
-- **跨平台真文档分页预览与 `.docx` 导出**：Windows 优先本机 Microsoft Word COM，macOS / Linux 自动回退 `LibreOffice (soffice) + PyMuPDF`，插图变更自动失效渲染缓存。
+- **原生支持 Markdown（`.md`）与 LaTeX（`.tex`）双格式**：`.tex` 走独立无损行级解析器（`tex-parser.js`），原生识别 `\section`、`equation/align/gather` 自动编号、`figure`（支持无扩展名 `\includegraphics` 自动寻图）、`tabular` 三线表、`abstract`、`itemize/enumerate` 与 `\cite/\eqref`，零编译等待直出离线 `Cambria Math` 公式，且与插图/段落外挂标签、MCP 完全互通。
+- **跨平台真文档分页预览与 `.docx` 导出**：`.md` 在 Windows 优先本机 Microsoft Word COM、macOS / Linux 自动回退 `LibreOffice (soffice) + PyMuPDF`；`.tex` 支持本机 `XeLaTeX / pdfLaTeX`（强制 `-no-shell-escape` 安全编译）真 PDF 预览，无 TeX 套件时自动回退 `Pandoc (-f latex -t docx)` 并支持一键把 `.tex` 导出为排版好的 `.docx`。
 
 ### 架构总览
 ```text
@@ -113,7 +120,7 @@ md-word-preview/
 
 ### 常用环境变量与本地测试
 - `MD_WORD_PREVIEW_DATA_DIR`：共享数据目录（默认 `~/.md-word-preview`）
-- `MD_WORD_PREVIEW_PYTHON` / `MD_WORD_PREVIEW_RENDER_BACKEND`（`auto`/`word`/`libreoffice`） / `MD_WORD_PREVIEW_SOFFICE`
+- `MD_WORD_PREVIEW_PYTHON` / `MD_WORD_PREVIEW_RENDER_BACKEND`（`auto`/`word`/`libreoffice`） / `MD_WORD_PREVIEW_SOFFICE` / `MD_WORD_PREVIEW_TEX_ENGINE`（`auto`/`xelatex`/`pdflatex`/`pandoc`）
 - 测试命令：`npm run test:check` · `npm run build:vsix` · `npm run test:composite` · `python tests/e2e_cdp.py`
 
 ### 开源许可
@@ -130,7 +137,8 @@ A local-first Markdown-to-Word live paper editor & sidebar companion for **VS Co
 - **Visual-Only A4 Pagination & Lossless Block Editing**: Odd/even running headers, page numbers, wide-equation warnings, live preview caret, 4-layer auto-save, and safe 2-step delete — never modifies `.md` with layout markup.
 - **Conflict-Safe AI Co-Editing**: Auto-reloads external `.md` edits and in-place figure redraws within 1.2s; when you are actively editing another paragraph, `baseHash` 409 concurrency protection triggers whole-line 3-way merge & auto-save while preserving original CRLF/LF endings.
 - **Out-of-Band Figure & Paragraph Modification Tags**: Annotate figures or hover any paragraph/equation/table to tag (`todo / doing / done`), one-click delete, or copy a unified AI revision prompt — stored in shared `~/.md-word-preview/figure-tags.json` & `block-tags.json` (with cross-process file locking) and synced live via SSE & MCP.
-- **Dual-Backend Real Document Preview & `.docx` Export**: Uses Microsoft Word COM on Windows and automatically falls back to `LibreOffice (soffice) + PyMuPDF` on macOS & Linux, with image-aware render cache invalidation.
+- **Native Markdown (`.md`) & LaTeX (`.tex`) Editing**: Lossless line-level LaTeX block editor (`tex-parser.js`) supporting `\section`, auto-numbered `equation`/`align`/`gather`, extensionless `\includegraphics`, `booktabs` tables, `abstract`, lists, `\cite`/`\eqref`, and full out-of-band figure/paragraph tag + MCP parity with zero compile wait.
+- **Multi-Backend Real Document Preview & `.docx` Export**: Uses Microsoft Word COM on Windows and `LibreOffice + PyMuPDF` on macOS/Linux; for `.tex`, compiles native PDF safely via `XeLaTeX`/`pdfLaTeX` (`-no-shell-escape`) when installed or automatically falls back to `Pandoc (-f latex -t docx)` — enabling one-click `.tex` → `.docx` export.
 
 ### Requirements
 - **Paper Edit Mode (math, visual A4 pagination, auto-save, figure & paragraph tags, MCP)**: **Node.js ≥ 18.17** only (zero npm runtime deps, zero Python/Office needed; building `.vsix` from source uses Python `zipfile`).

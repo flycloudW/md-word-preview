@@ -422,6 +422,63 @@ async function testSecurityHardeningAndBlockTags(root) {
   console.log('PASS [5] Security (CSRF/builder_script/builtin/dataDir) + block-tag lock 25/25 + OOXML header/footer');
 }
 
+async function testLatexSupport(root) {
+  const dataDir = join(root, 'tex_data');
+  const workDir = join(root, 'tex_work');
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(workDir, { recursive: true });
+  const texPath = join(workDir, 'paper_demo.tex');
+  const figSrc = join(REPO, 'tests', 'fixtures', 'sample_fig.svg');
+  writeFileSync(texPath, readFileSync(join(REPO, 'tests', 'fixtures', 'sample_paper.tex'), 'utf8'), 'utf8');
+  writeFileSync(join(workDir, 'sample_fig.svg'), readFileSync(figSrc));
+
+  const srv = await startServer({ port: 0, dataDir, token: 'tex_tok_999', registerRuntime: false });
+  try {
+    // 1. Scanner discovers .tex files
+    const scanned = srv.bridge.scanMarkdownFiles([workDir]);
+    assert.ok(scanned.some((f) => f.name === 'paper_demo.tex'), 'scanMarkdownFiles missed .tex');
+
+    // 2. /api/file reads .tex and computes assetsStamp for extensionless \includegraphics{sample_fig}
+    const rFile = await fetch(`${srv.url}/api/file?path=${encodeURIComponent(texPath)}`, {
+      headers: { 'X-Sidecar-Token': srv.token },
+    });
+    const fJson = await rFile.json();
+    assert.equal(rFile.status, 200, JSON.stringify(fJson));
+    assert.notEqual(fJson.assetsStamp, 'none', 'assetsStamp missed extensionless \\includegraphics{sample_fig}');
+
+    // 3. /api/asset resolves extensionless sample_fig -> sample_fig.svg with sandbox CSP
+    const rAsset = await fetch(`${srv.url}/api/asset?base=${encodeURIComponent(texPath)}&rel=sample_fig`, {
+      headers: { 'X-Sidecar-Token': srv.token },
+    });
+    assert.equal(rAsset.status, 200, 'Extensionless LaTeX asset failed to resolve');
+    assert.equal(rAsset.headers.get('content-security-policy'), 'sandbox');
+
+    // 4. Out-of-band figure tag + block tag on .tex without mutating .tex
+    const sha0 = readFileSync(texPath, 'utf8');
+    const rFig = await fetch(`${srv.url}/api/figure-tags`, {
+      method: 'POST',
+      headers: { 'X-Sidecar-Token': srv.token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mdPath: texPath, relSrc: 'sample_fig', status: 'todo', note: '调整 TeX 图宽', alt: 'Arch' }),
+    });
+    const figJson = await rFig.json();
+    assert.equal(rFig.status, 200, JSON.stringify(figJson));
+    assert.ok(figJson.byRel['sample_fig'] && figJson.byRel['sample_fig.svg'], 'Extensionless & full keys must both map');
+
+    const rBlk = await fetch(`${srv.url}/api/block-tags`, {
+      method: 'POST',
+      headers: { 'X-Sidecar-Token': srv.token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mdPath: texPath, rawText: 'Table~\\ref{tab:backends} summarizes the trade-off.', status: 'doing', note: '补充实验结论' }),
+    });
+    const blkJson = await rBlk.json();
+    assert.equal(rBlk.status, 200, JSON.stringify(blkJson));
+    assert.equal(Object.keys(blkJson.byAnchor).length, 1);
+    assert.equal(readFileSync(texPath, 'utf8'), sha0, 'Tagging mutated .tex source!');
+  } finally {
+    await srv.close();
+  }
+  console.log('PASS [6] Native LaTeX (.tex) scan + extensionless \\includegraphics + out-of-band figure/block tags');
+}
+
 async function main() {
   const root = mkdtempSync(join(tmpdir(), 'mdwp-composite-'));
   try {
@@ -430,6 +487,7 @@ async function main() {
     await testCliAppCleanReuse(root);
     await testUnpackedVsixMockHost(root);
     await testSecurityHardeningAndBlockTags(root);
+    await testLatexSupport(root);
     console.log('ALL_COMPOSITE_SUITE_PASSED!');
   } finally {
     rmSync(root, { recursive: true, force: true });

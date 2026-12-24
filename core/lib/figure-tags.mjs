@@ -3,14 +3,14 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, s
 import { basename, dirname, extname, relative, resolve } from 'node:path';
 import { atomicWriteFileSync } from './env.mjs';
 
-export const ALLOWED_TEXT_EXTS = new Set(['.md', '.markdown', '.txt']);
+export const ALLOWED_TEXT_EXTS = new Set(['.md', '.markdown', '.txt', '.tex']);
 export const VALID_TAG_STATUSES = new Set(['todo', 'doing', 'done', 'none']);
 
 export function assertTextPath(p) {
   const abs = resolve(String(p || ''));
   const ext = extname(abs).toLowerCase();
   if (!ALLOWED_TEXT_EXTS.has(ext)) {
-    throw Object.assign(new Error('仅允许读写 .md / .markdown / .txt 文本文件'), { statusCode: 400 });
+    throw Object.assign(new Error('仅允许读写 .md / .markdown / .tex / .txt 文本文件'), { statusCode: 400 });
   }
   return abs;
 }
@@ -20,10 +20,27 @@ export function normPathKey(absPath) {
   return process.platform === 'linux' ? norm : norm.toLowerCase();
 }
 
+export function readFileRetrySync(filePath, encoding = 'utf8', attempts = 4) {
+  let lastErr = null;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return readFileSync(filePath, encoding);
+    } catch (err) {
+      lastErr = err;
+      if (err && (err.code === 'EBUSY' || err.code === 'EPERM' || err.code === 'EACCES') && i < attempts - 1) {
+        sleepSync(15 * (i + 1));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
+}
+
 export function loadFigureTags(storePath, { strict = false } = {}) {
   try {
     if (!existsSync(storePath)) return {};
-    const parsed = JSON.parse(readFileSync(storePath, 'utf8'));
+    const parsed = JSON.parse(readFileRetrySync(storePath, 'utf8'));
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
     if (strict) throw new Error('figure-tags.json 格式损坏');
     return {};
@@ -66,7 +83,7 @@ function sleepSync(ms) {
   }
 }
 
-export function withFileLock(storePath, fn, timeoutMs = 4000) {
+export function withFileLock(storePath, fn, timeoutMs = 10000) {
   mkdirSync(dirname(storePath), { recursive: true });
   const lockPath = `${storePath}.lock`;
   const token = `${process.pid}:${randomBytes(6).toString('hex')}`;
@@ -117,11 +134,25 @@ export function withFileLock(storePath, fn, timeoutMs = 4000) {
   }
 }
 
+const PROBE_FIG_EXTS = ['', '.png', '.svg', '.jpg', '.jpeg', '.webp', '.gif', '.bmp'];
+
 export function resolveFigureAbs(mdPath, relSrc, { alreadyDecoded = false } = {}) {
   const baseAbs = assertTextPath(mdPath);
   const rel = cleanAssetRelPath(relSrc, { alreadyDecoded });
   if (!rel) throw Object.assign(new Error('缺少图片路径'), { statusCode: 400 });
-  return { baseAbs, rel: rel.replace(/\\/g, '/'), absPath: resolve(dirname(baseAbs), rel) };
+  const baseDir = dirname(baseAbs);
+  const hasExt = /\.(?:png|jpe?g|gif|webp|svg|bmp)$/i.test(rel);
+  let absPath = resolve(baseDir, rel);
+  if (!hasExt && !existsSync(absPath)) {
+    const searchDirs = [baseDir, resolve(baseDir, 'images'), resolve(baseDir, 'assets'), resolve(baseDir, 'figs'), resolve(baseDir, 'figures')];
+    outer: for (const d of searchDirs) {
+      for (const ext of PROBE_FIG_EXTS) {
+        const cand = resolve(d, `${rel}${ext}`);
+        if (existsSync(cand)) { absPath = cand; break outer; }
+      }
+    }
+  }
+  return { baseAbs, rel: rel.replace(/\\/g, '/'), absPath };
 }
 
 export function buildRelMapForFile(mdPath, allTags) {
@@ -132,7 +163,10 @@ export function buildRelMapForFile(mdPath, allTags) {
   for (const [key, item] of Object.entries(allTags || {})) {
     if (!item || !item.absPath) continue;
     const relPosix = relative(baseDir, item.absPath).replace(/\\/g, '/');
-    byRel[relPosix.toLowerCase()] = { ...item, key };
+    const relLow = relPosix.toLowerCase();
+    byRel[relLow] = { ...item, key };
+    const noExt = relLow.replace(/\.(?:png|jpe?g|gif|webp|svg|bmp)$/i, '');
+    if (noExt && noExt !== relLow && !byRel[noExt]) byRel[noExt] = { ...item, key };
     if (item.relSrc && item.mdPath && normPathKey(item.mdPath) === mdKey) {
       const storedRel = String(item.relSrc).replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
       byRel[storedRel] = { ...item, key };

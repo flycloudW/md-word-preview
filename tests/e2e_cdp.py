@@ -380,6 +380,89 @@ def verify_real_word_render(base_url: str, work_dir: Path):
     print(f"REAL_RENDER_PASSED: backend={data['render_backend']} pages={data['page_count']} ms={data['timings_ms']['total']}")
 
 
+def verify_tex_support(cdp: CDP, work_dir: Path, base_url: str):
+    sample_tex_src = REPO_ROOT / "tests" / "fixtures" / "sample_paper.tex"
+    sample_fig_src = REPO_ROOT / "tests" / "fixtures" / "sample_fig.svg"
+    tex_copy = work_dir / "paper_e2e.tex"
+    shutil.copy2(sample_tex_src, tex_copy)
+    shutil.copy2(sample_fig_src, work_dir / "sample_fig.svg")
+    tex_sha0 = hashlib.sha256(tex_copy.read_bytes()).hexdigest()
+
+    cdp.eval(f"""(() => {{
+      const bar = document.getElementById('pathInputBar');
+      if (bar.classList.contains('hidden')) document.getElementById('btnTogglePathEdit').click();
+      document.getElementById('filePathInput').value = {json.dumps(str(tex_copy))};
+      document.getElementById('btnOpenPath').click();
+    }})()""")
+    wait_for(cdp, "document.getElementById('fileNameLabel').textContent === 'paper_e2e.tex' && document.querySelectorAll('.paper-block.paper-type-math math').length >= 3")
+    wait_for(cdp, "Boolean(document.querySelector('.paper-img')) && document.querySelector('.paper-img').complete && document.querySelector('.paper-img').naturalWidth > 0")
+
+    tex_audit = cdp.eval("""(() => ({
+      mathBlocks: document.querySelectorAll('.paper-block.paper-type-math math').length,
+      mathTags: Array.from(document.querySelectorAll('.paper-math-tag')).map(e => e.textContent.trim()),
+      inlineMml: document.querySelectorAll('.paper-math-inline math').length,
+      mathErr: document.querySelectorAll('.tml-error, .katex-error, .math-fallback').length,
+      tables: document.querySelectorAll('.paper-table').length,
+      lists: document.querySelectorAll('.paper-list li').length,
+      imgW: document.querySelector('.paper-img') ? document.querySelector('.paper-img').naturalWidth : 0,
+    }))()""")
+    print("TEX_AUDIT:", json.dumps(tex_audit, ensure_ascii=False))
+    assert tex_audit["mathBlocks"] >= 3 and tex_audit["mathErr"] == 0, tex_audit
+    assert "(1)" in tex_audit["mathTags"] and "(2)" in tex_audit["mathTags"], tex_audit
+    assert tex_audit["inlineMml"] >= 8 and tex_audit["tables"] == 1 and tex_audit["lists"] == 3 and tex_audit["imgW"] > 0, tex_audit
+
+    # Tag figure & closing paragraph in .tex -> verify zero .tex mutation!
+    cdp.eval("document.querySelector('.fig-add-btn').click()")
+    wait_for(cdp, "Boolean(document.querySelector('[data-fig-ui=\"1\"] .fig-te-ta'))")
+    cdp.eval("""(() => {
+      document.querySelector('[data-fig-ui="1"] .fig-te-ta').value = 'TeX 插图配色微调';
+      document.querySelector('[data-fig-ui="1"] [data-act="save"]').click();
+    })()""")
+    wait_for(cdp, "Boolean(document.querySelector('.paper-type-image .fig-tag-banner.st-todo'))")
+
+    cdp.eval("""(() => {
+      const ps = Array.from(document.querySelectorAll('.paper-block.paper-type-paragraph'));
+      ps[ps.length - 1].querySelector('.blk-tag-btn').click();
+    })()""")
+    wait_for(cdp, "Boolean(document.querySelector('[data-blk-ui=\"1\"] .fig-te-ta'))")
+    cdp.eval("""(() => {
+      document.querySelector('[data-blk-ui="1"] .fig-te-ta').value = 'TeX 段落润色';
+      document.querySelector('[data-blk-ui="1"] [data-act="save"]').click();
+    })()""")
+    wait_for(cdp, "Boolean(document.querySelector('.blk-tag-banner.st-todo'))")
+    assert hashlib.sha256(tex_copy.read_bytes()).hexdigest() == tex_sha0, "Tagging mutated .tex file!"
+    assert "1 图 / 1 段待改" in cdp.eval("document.getElementById('paperPageBadge').textContent")
+
+    # Lossless in-place edit of closing paragraph -> verify preamble & table untouched
+    cdp.eval("""(() => {
+      const ps = Array.from(document.querySelectorAll('.paper-block.paper-type-paragraph'));
+      ps[ps.length - 1].click();
+    })()""")
+    wait_for(cdp, "Boolean(document.querySelector('.block-editor-ta'))")
+    cdp.eval("""(() => {
+      const ta = document.querySelector('.block-editor-ta');
+      ta.value = ta.value + ' Verified lossless TeX edit.';
+      document.querySelector('.block-editor-bar [data-act="save"]').click();
+    })()""")
+    wait_for(cdp, "document.body.innerText.includes('Verified lossless TeX edit.') && document.querySelectorAll('.paper-block.editing').length === 0")
+    time.sleep(0.35)
+    disk_tex = tex_copy.read_text(encoding="utf-8")
+    assert "Verified lossless TeX edit." in disk_tex and "\\documentclass[12pt,a4paper]{article}" in disk_tex and "\\toprule" in disk_tex
+
+    # Real .tex -> .docx export via /api/export (Pandoc -f latex -t docx)
+    out_docx = work_dir / "paper_e2e_export.docx"
+    req = urllib.request.Request(
+        f"{base_url}/api/export",
+        data=json.dumps({"path": str(tex_copy), "presetId": "cn-thesis", "exportPath": str(out_docx)}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        exp = json.loads(resp.read().decode("utf-8"))
+    assert exp["ok"] and out_docx.exists() and out_docx.read_bytes()[:2] == b"PK", exp
+    print(f"TEX_E2E_PASSED: export_docx={out_docx.stat().st_size}B")
+
+
 def main():
     assert SAMPLE_MD.exists(), f"Missing sample fixture: {SAMPLE_MD}"
     assert EDGE_BIN.exists(), f"Missing browser binary: {EDGE_BIN}"
@@ -402,6 +485,7 @@ def main():
 
         audit_sample_math(cdp)
         verify_tags_mcp_and_editing(cdp, data_dir, work_dir, base_url)
+        verify_tex_support(cdp, work_dir, base_url)
         verify_real_word_render(base_url, work_dir)
 
         assert len(cdp.errors) == 0, f"Console/JS errors: {cdp.errors}"

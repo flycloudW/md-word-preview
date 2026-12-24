@@ -94,10 +94,22 @@ export function detectSoffice() {
   return '';
 }
 
+export function detectTexEngine() {
+  const envTex = String(process.env.MD_WORD_PREVIEW_TEX_ENGINE || '').trim();
+  const candidates = (envTex && envTex !== 'auto' && envTex !== 'pandoc')
+    ? [envTex]
+    : ['xelatex', 'lualatex', 'pdflatex'];
+  for (const c of candidates) {
+    if (probeCommandOk(c, ['--version'])) return c;
+  }
+  return '';
+}
+
 export function detectCapabilities(pythonOverride = '') {
   const py = detectPython(pythonOverride);
   const pandoc = probeCommandOk('pandoc', ['--version']);
   const soffice = detectSoffice();
+  const texEngine = detectTexEngine();
   let wordCom = false;
   let pymupdf = false;
   let lxml = false;
@@ -137,8 +149,9 @@ export function detectCapabilities(pythonOverride = '') {
     wordCom,
     libreoffice: Boolean(soffice),
     sofficePath: soffice,
+    texEngine,
     preferredRenderBackend,
-    canRealRender: Boolean(py.ok && pandoc && pymupdf && preferredRenderBackend !== 'none'),
+    canRealRender: Boolean(py.ok && pymupdf && ((pandoc && preferredRenderBackend !== 'none') || texEngine)),
   };
 }
 

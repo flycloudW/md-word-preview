@@ -1191,7 +1191,7 @@
           });
           resolvedPath = res.path || '';
         } catch (resolveErr) {
-          if (file && /\.(md|markdown|txt)$/i.test(file.name)) {
+          if (file && /\.(md|markdown|tex|txt)$/i.test(file.name)) {
             const txt = await file.text();
             state.filePath = '';
             state.dirty = true;

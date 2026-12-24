@@ -118,19 +118,27 @@ def _polish_generated_docx(docx_path, spec):
 
 def _run_pandoc(md_path, reference_docx, out_docx):
     md_dir = os.path.dirname(os.path.abspath(md_path))
-    res_paths = [md_dir, os.path.join(md_dir, "images"), os.path.join(md_dir, "assets"), os.path.join(md_dir, "figs")]
+    is_tex = Path(md_path).suffix.lower() == ".tex"
+    res_paths = [
+        md_dir,
+        os.path.join(md_dir, "images"),
+        os.path.join(md_dir, "assets"),
+        os.path.join(md_dir, "figs"),
+        os.path.join(md_dir, "figures"),
+    ]
     resource_arg = os.pathsep.join([p for p in res_paths if os.path.isdir(p)] or [md_dir])
+    from_fmt = "latex" if is_tex else "markdown+tex_math_dollars+tex_math_single_backslash+pipe_tables+grid_tables+fenced_code_blocks+footnotes+raw_tex"
     cmd = [
         "pandoc",
         os.path.abspath(md_path),
-        "-f", "markdown+tex_math_dollars+tex_math_single_backslash+pipe_tables+grid_tables+fenced_code_blocks+footnotes+raw_tex",
+        "-f", from_fmt,
         "-t", "docx",
         "--resource-path", resource_arg,
         "-o", os.path.abspath(out_docx),
     ]
     if reference_docx and os.path.isfile(reference_docx):
         cmd.extend(["--reference-doc", os.path.abspath(reference_docx)])
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90)
     if proc.returncode != 0:
         raise RuntimeError(f"Pandoc 转换失败: {proc.stderr.strip() or proc.stdout.strip()}")
 
@@ -323,6 +331,49 @@ def _convert_docx_to_pdf(docx_path, pdf_path, spec, out_dir, backend="auto"):
     return "libreoffice"
 
 
+def _find_tex_engine():
+    pref = os.environ.get("MD_WORD_PREVIEW_TEX_ENGINE", "auto").strip().lower()
+    if pref == "pandoc":
+        return ""
+    candidates = [pref] if pref and pref != "auto" else ["xelatex", "lualatex", "pdflatex"]
+    for c in candidates:
+        found = shutil.which(c)
+        if found:
+            return found
+    return ""
+
+
+def _compile_tex_to_pdf(tex_path, pdf_path):
+    engine = _find_tex_engine()
+    if not engine:
+        return ""
+    tex_abs = os.path.abspath(tex_path)
+    tex_dir = os.path.dirname(tex_abs)
+    raw = Path(tex_abs).read_text(encoding="utf-8", errors="ignore")
+    if "\\documentclass" not in raw:
+        return ""
+    work = tempfile.mkdtemp(prefix="mdwp_tex_")
+    try:
+        cmd = [
+            engine,
+            "-no-shell-escape",
+            "-interaction=nonstopmode",
+            "-halt-on-error",
+            f"-output-directory={work}",
+            tex_abs,
+        ]
+        proc = subprocess.run(cmd, cwd=tex_dir, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90)
+        built_pdf = os.path.join(work, Path(tex_abs).stem + ".pdf")
+        if proc.returncode != 0 or not os.path.isfile(built_pdf):
+            return ""
+        shutil.copy2(built_pdf, pdf_path)
+        return Path(engine).stem.lower()
+    except Exception:
+        return ""
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def render_markdown(payload):
     t0 = time.time()
     md_path = payload["md_path"]
@@ -335,11 +386,32 @@ def render_markdown(payload):
     backend = payload.get("backend") or "auto"
 
     if not os.path.isfile(md_path):
-        raise FileNotFoundError(f"Markdown 文件不存在: {md_path}")
+        raise FileNotFoundError(f"文档不存在: {md_path}")
 
     os.makedirs(out_dir, exist_ok=True)
     out_docx = os.path.join(out_dir, "preview.docx")
     out_pdf = os.path.join(out_dir, "preview.pdf")
+    is_tex = Path(md_path).suffix.lower() == ".tex"
+
+    if is_tex and not export_only and not export_path and backend in ("auto", "tex", "xelatex", "pdflatex", "lualatex"):
+        tex_backend = _compile_tex_to_pdf(md_path, out_pdf)
+        if tex_backend:
+            t_pdf = time.time()
+            pages = _pdf_to_pngs(out_pdf, out_dir, dpi=dpi)
+            return {
+                "ok": True,
+                "md_path": os.path.abspath(md_path),
+                "docx_path": "",
+                "pdf_path": os.path.abspath(out_pdf),
+                "render_backend": tex_backend,
+                "page_count": len(pages),
+                "pages": pages,
+                "timings_ms": {
+                    "pandoc": 0,
+                    "word_pdf": int((t_pdf - t0) * 1000),
+                    "total": int((time.time() - t0) * 1000),
+                },
+            }
 
     if spec.get("builder_script"):
         _run_custom_builder(md_path, out_docx, spec)

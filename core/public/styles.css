@@ -677,3 +677,29 @@ html, body {
   color: #b91c1c; font-size: 11px; font-weight: 600; cursor: pointer;
 }
 .pb-copy-btn:hover { background: #fee2e2; }
+
+
+/* LaTeX (.tex) 专用柔和样式 */
+.tex-meta-chip {
+  display: flex; align-items: center; gap: 6px; padding: 3px 8px; margin: 2px 0;
+  border-radius: 5px; background: #f8fafc; border: 1px dashed #cbd5e1;
+  font-family: "Cascadia Mono", Consolas, "Microsoft YaHei UI", monospace;
+  font-size: 11px; color: #64748b; line-height: 1.4;
+}
+.tex-meta-badge {
+  flex: 0 0 auto; padding: 0 5px; border-radius: 4px; background: #e0e7ff;
+  color: #3730a3; font-weight: 700; font-size: 10px;
+}
+.tex-meta-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tex-title-block { text-align: center; margin: 6px 0 12px; }
+.tex-author {
+  font-size: 13.5px; color: #334155; margin-top: -6px; margin-bottom: 6px;
+  font-family: var(--paper-font-body);
+}
+.tex-abs-title {
+  font-weight: 700; font-size: 13.5px; color: #0f172a; margin-bottom: 4px;
+  font-family: var(--paper-font-h2);
+}
+.tex-ref {
+  color: #1d4ed8; font-weight: 500;
+}

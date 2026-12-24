@@ -13,6 +13,7 @@ const STATIC_FILES = {
   '/': { file: 'index.html', type: 'text/html; charset=utf-8' },
   '/index.html': { file: 'index.html', type: 'text/html; charset=utf-8' },
   '/styles.css': { file: 'styles.css', type: 'text/css; charset=utf-8' },
+  '/tex-parser.js': { file: 'tex-parser.js', type: 'application/javascript; charset=utf-8' },
   '/paper-editor.js': { file: 'paper-editor.js', type: 'application/javascript; charset=utf-8' },
   '/app.js': { file: 'app.js', type: 'application/javascript; charset=utf-8' },
 };
@@ -24,7 +25,7 @@ const ASSET_MIME = {
   '.css': 'text/css; charset=utf-8', '.woff2': 'font/woff2', '.woff': 'font/woff', '.ttf': 'font/ttf',
 };
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.bmp']);
-const WATCHED_UI_FILES = ['index.html', 'styles.css', 'paper-editor.js', 'app.js'].map((f) => join(PUBLIC_DIR, f));
+const WATCHED_UI_FILES = ['index.html', 'styles.css', 'tex-parser.js', 'paper-editor.js', 'app.js'].map((f) => join(PUBLIC_DIR, f));
 
 function sha1Hex(data) {
   return createHash('sha1').update(data).digest('hex');
@@ -145,7 +146,7 @@ export function parseCliArgs(argv = process.argv.slice(2)) {
     else if (a === '--python') opts.python = next();
     else if (a === '--backend') opts.renderBackend = next();
     else if (a === '--no-registry') opts.registerRuntime = false;
-    else if (!a.startsWith('-') && !opts.file && /\.(md|markdown|txt)$/i.test(a)) opts.file = a;
+    else if (!a.startsWith('-') && !opts.file && /\.(md|markdown|tex|txt)$/i.test(a)) opts.file = a;
   }
   return opts;
 }

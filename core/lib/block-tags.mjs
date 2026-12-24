@@ -1,7 +1,7 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { basename } from 'node:path';
 import { atomicWriteFileSync } from './env.mjs';
-import { assertTextPath, normPathKey, VALID_TAG_STATUSES, withFileLock } from './figure-tags.mjs';
+import { assertTextPath, normPathKey, readFileRetrySync, VALID_TAG_STATUSES, withFileLock } from './figure-tags.mjs';
 
 export function normalizeBlockRaw(raw) {
   return String(raw || '').replace(/\r\n/g, '\n').trim().replace(/[ \t]+/g, ' ');
@@ -29,7 +29,7 @@ export function makeBlockSnippet(raw, maxLen = 96) {
 export function loadBlockTags(storePath, { strict = false } = {}) {
   try {
     if (!existsSync(storePath)) return {};
-    const parsed = JSON.parse(readFileSync(storePath, 'utf8'));
+    const parsed = JSON.parse(readFileRetrySync(storePath, 'utf8'));
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
     if (strict) throw new Error('block-tags.json 格式损坏');
     return {};

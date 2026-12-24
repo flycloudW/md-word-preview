@@ -9,8 +9,33 @@
     blockquote: '引用',
     code: '代码块',
     hr: '分隔线',
+    texmeta: 'TeX 指令',
     paragraph: '正文',
   };
+
+  function isTexPath(p) {
+    return Boolean(window.TexParser && window.TexParser.isTexFile(p));
+  }
+
+  function parseDocBlocks(text, isTex) {
+    return isTex && window.TexParser ? window.TexParser.parseTexBlocks(text) : parseBlocks(text);
+  }
+
+  function parseDocImageMeta(raw, isTex) {
+    return isTex && window.TexParser ? window.TexParser.parseTexImageMeta(raw) : parseImageMeta(raw);
+  }
+
+  function renderDocBlockHtml(blk, isTex, caretPos = -1, autoEqNum = 0) {
+    if (isTex && window.TexParser) {
+      return window.TexParser.renderTexBlockHtml(
+        blk,
+        { escHtml, renderKatex, caretHtml: CARET_HTML },
+        caretPos,
+        autoEqNum,
+      );
+    }
+    return renderBlockHtml(blk, caretPos);
+  }
 
   function detectEol(text) {
     return text.includes('\r\n') ? '\r\n' : '\n';
@@ -196,6 +221,8 @@
     return `<code class="math-fallback">${escHtml(clean)}</code>`;
   }
 
+  const CARET_HTML = '<span class="preview-caret" aria-hidden="true"></span>';
+
   function renderInline(text, caretPos = -1) {
     const src = String(text || '');
     const hasCaret = Number.isInteger(caretPos) && caretPos >= 0 && caretPos <= src.length;
@@ -205,7 +232,6 @@
       tokens.push(html);
       return `\u0000T${idx}\u0000`;
     };
-    const CARET_HTML = '<span class="preview-caret" aria-hidden="true"></span>';
     let caretEmitted = false;
     let out = '';
 
@@ -409,7 +435,7 @@
     ta.style.height = `${Math.max(44, ta.scrollHeight + 4)}px`;
   }
 
-  function buildEditorBox(block, callbacks) {
+  function buildEditorBox(block, callbacks, { isTex = false, autoEqNum = 0 } = {}) {
     const wrap = document.createElement('div');
     wrap.className = 'block-editor-box';
 
@@ -426,7 +452,8 @@
       </div>`;
 
     const ta = document.createElement('textarea');
-    ta.className = `block-editor-ta${block.type === 'math' || block.type === 'table' || block.type === 'code' ? ' mono' : ''}`;
+    const useMono = block.type === 'math' || block.type === 'table' || block.type === 'code' || block.type === 'texmeta' || (isTex && block.type === 'image');
+    ta.className = `block-editor-ta${useMono ? ' mono' : ''}`;
     ta.spellcheck = false;
     ta.value = block.raw;
 
@@ -436,6 +463,7 @@
     function updateLivePreview() {
       const val = ta.value;
       const shouldShow = block.type === 'math' || block.type === 'table' || block.type === 'caption'
+        || (isTex && block.type !== 'texmeta' && block.type !== 'code')
         || /\$[^$\n]+\$|\*\*[^*]+\*\*|\[\d+(?:\s*[-–,，]\s*\d+)*\]/.test(val);
       if (!shouldShow) { livePreview.classList.add('hidden'); return; }
       livePreview.classList.remove('hidden');
@@ -445,7 +473,7 @@
       const posHint = pos >= 0
         ? (block.type === 'math' ? ` · 光标在第 ${lineNo} 行` : ` · 光标位置已蓝线标出`)
         : '';
-      livePreview.innerHTML = `<div class="live-preview-label">实时排版预览${posHint}</div>${renderBlockHtml(fake, pos)}`;
+      livePreview.innerHTML = `<div class="live-preview-label">实时排版预览${posHint}</div>${renderDocBlockHtml(fake, isTex, pos, autoEqNum)}`;
     }
 
     ta.addEventListener('input', () => {
@@ -659,6 +687,7 @@
     let chapterHeaderText = '';
     let blocks = [];
     let blockAnchors = [];
+    let eqNums = [];
     let activeIdx = -1;
     let activeTa = null;
     let pageTops = [0];
@@ -870,7 +899,7 @@
           .catch(() => {});
         return;
       }
-      const nextBlks = parseBlocks(nextText).blocks;
+      const nextBlks = parseDocBlocks(nextText, isTexPath(filePath)).blocks;
       const nextAncs = computeFileBlockAnchors(nextBlks);
       const nb = nextBlks[prevIdx];
       const nextAnc = nextAncs[prevIdx];
@@ -935,6 +964,7 @@
       activeIdx = idx;
       node.classList.add('editing');
       node.innerHTML = '';
+      const isTex = isTexPath(filePath);
       const { wrap, ta } = buildEditorBox(blk, {
         onLiveInput: () => {
           if (onLiveInput) onLiveInput(getLiveContent());
@@ -958,7 +988,7 @@
         onInsertAfter: (val) => {
           const base = val !== blk.raw ? spliceBlockText(fullText, blk, val) : fullText;
           if (val !== blk.raw) syncMigratedBlockTag(idx, base, false);
-          const reparsed = parseBlocks(base).blocks;
+          const reparsed = parseDocBlocks(base, isTex).blocks;
           const anchor = reparsed[idx] || blk;
           const inserted = insertAfterBlockText(base, anchor, '在此输入新段落…');
           applyNewText(inserted, { reopenIdx: idx + 1 });
@@ -968,13 +998,13 @@
           syncMigratedBlockTag(idx, next, true);
           applyNewText(next, { saveNow: false });
         },
-      });
+      }, { isTex, autoEqNum: eqNums[idx] || 0 });
       activeTa = ta;
       node.appendChild(wrap);
     }
 
     function getTagForImageBlock(blk) {
-      const { src } = parseImageMeta(blk.raw);
+      const { src } = parseDocImageMeta(blk.raw, isTexPath(filePath));
       return src ? (figureTagsByRel[normRelKey(src)] || null) : null;
     }
 
@@ -999,7 +1029,7 @@
         const blk = blocks[idx];
         if (!blk || el.classList.contains('editing')) return;
         el.querySelectorAll('[data-fig-ui="1"]').forEach((n) => n.remove());
-        const { alt, src } = parseImageMeta(blk.raw);
+        const { alt, src } = parseDocImageMeta(blk.raw, isTexPath(filePath));
         if (!src) return;
         const tag = figureTagsByRel[normRelKey(src)] || null;
         const meta = tag && FIG_STATUS_META[tag.status];
@@ -1227,12 +1257,23 @@
 
     function renderAll(changedSet = null) {
       const scrollTop = container.scrollTop;
-      blocks = parseBlocks(fullText).blocks;
+      const isTex = isTexPath(filePath);
+      blocks = parseDocBlocks(fullText, isTex).blocks;
       blockAnchors = computeFileBlockAnchors(blocks);
+      let eqSeq = 0;
+      eqNums = blocks.map((b) => {
+        if (!isTex || b.type !== 'math') return 0;
+        const m = String(b.raw || '').trim().match(/^\\begin\{([a-zA-Z*]+)\}/);
+        return (m && !m[1].endsWith('*')) ? (++eqSeq) : 0;
+      });
       sheetEl.innerHTML = '';
       if (headerEl) {
-        const h1 = blocks.find((b) => b.type === 'heading' && /^#\s+/.test(b.raw));
-        chapterHeaderText = h1 ? h1.raw.replace(/^#\s+/, '').trim() : '';
+        if (isTex && window.TexParser) {
+          chapterHeaderText = window.TexParser.extractTexHeader(blocks);
+        } else {
+          const h1 = blocks.find((b) => b.type === 'heading' && /^#\s+/.test(b.raw));
+          chapterHeaderText = h1 ? h1.raw.replace(/^#\s+/, '').trim() : '';
+        }
         headerEl.textContent = chapterHeaderText;
       }
       if (!blocks.length) {
@@ -1252,10 +1293,10 @@
         el.className = `paper-block paper-type-${blk.type}`;
         if (changedSet && changedSet.has(idx)) el.classList.add('sync-flash');
         el.dataset.idx = String(idx);
-        const tagBtnHtml = blk.type !== 'image'
-          ? `<button type="button" class="blk-tag-btn" data-blk-ui="1" title="给此段落/块添加待修改标签（不改 .md）">🏷 标记待改</button>`
+        const tagBtnHtml = (blk.type !== 'image' && blk.type !== 'texmeta')
+          ? `<button type="button" class="blk-tag-btn" data-blk-ui="1" title="给此段落/块添加待修改标签（不改原文件）">🏷 标记待改</button>`
           : '';
-        el.innerHTML = `<span class="block-hover-tag"><span>${TYPE_LABELS[blk.type] || '段落'} · 点击编辑</span>${tagBtnHtml}</span>${renderBlockHtml(blk)}`;
+        el.innerHTML = `<span class="block-hover-tag"><span>${TYPE_LABELS[blk.type] || '段落'} · 点击编辑</span>${tagBtnHtml}</span>${renderDocBlockHtml(blk, isTex, -1, eqNums[idx] || 0)}`;
         const trig = el.querySelector('.blk-tag-btn');
         if (trig) {
           trig.addEventListener('mousedown', (e) => e.stopPropagation());
@@ -1362,7 +1403,7 @@
         fullText = normalizedNext;
         activeIdx = -1;
         activeTa = null;
-        const nextBlocks = parseBlocks(fullText).blocks;
+        const nextBlocks = parseDocBlocks(fullText, isTexPath(filePath)).blocks;
         let changed = null;
         if (prevRaws) {
           changed = new Set();

@@ -1,7 +1,7 @@
 {
   "name": "md-word-preview",
   "version": "2.1.0",
-  "description": "Cross-platform Markdown-to-Word live paper editor & multi-ADE sidebar companion (1 core + 3 thin adapters + standard MCP)",
+  "description": "Cross-platform Markdown & LaTeX (.tex) live paper editor & multi-ADE sidebar companion (1 core + 3 thin adapters + standard MCP)",
   "license": "LicenseRef-MITNC-1.0",
   "type": "module",
   "engines": {
@@ -17,7 +17,7 @@
     "app": "node ./adapters/cli-app/index.mjs",
     "mcp": "node ./mcp/server.mjs",
     "build:vsix": "node ./adapters/vscode-ext/scripts/build-vsix.mjs",
-    "test:check": "node --check ./core/server.mjs && node --check ./core/lib/env.mjs && node --check ./core/lib/bridge.mjs && node --check ./core/lib/figure-tags.mjs && node --check ./core/lib/block-tags.mjs && node --check ./core/lib/runtime-registry.mjs && node --check ./core/public/paper-editor.js && node --check ./core/public/app.js && node --check ./mcp/server.mjs && node --check ./adapters/cli-app/index.mjs && node --check ./adapters/vscode-ext/src/extension.js && node --check ./adapters/agy-plugin/sidecars/word-preview/main.mjs && node --check ./adapters/agy-plugin/sync-to-agy.mjs",
+    "test:check": "node --check ./core/server.mjs && node --check ./core/lib/env.mjs && node --check ./core/lib/bridge.mjs && node --check ./core/lib/figure-tags.mjs && node --check ./core/lib/block-tags.mjs && node --check ./core/lib/runtime-registry.mjs && node --check ./core/public/tex-parser.js && node --check ./core/public/paper-editor.js && node --check ./core/public/app.js && node --check ./mcp/server.mjs && node --check ./adapters/cli-app/index.mjs && node --check ./adapters/vscode-ext/src/extension.js && node --check ./adapters/agy-plugin/sidecars/word-preview/main.mjs && node --check ./adapters/agy-plugin/sync-to-agy.mjs",
     "test:composite": "node ./tests/composite_suite.mjs"
   }
 }

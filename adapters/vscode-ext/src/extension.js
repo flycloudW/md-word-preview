@@ -139,7 +139,7 @@ function getActiveMarkdownPath() {
   const ed = vscode.window.activeTextEditor;
   if (!ed || !ed.document || ed.document.isUntitled) return '';
   const fsPath = ed.document.uri.fsPath || '';
-  return /\.(md|markdown)$/i.test(fsPath) ? fsPath : '';
+  return /\.(md|markdown|tex)$/i.test(fsPath) ? fsPath : '';
 }
 
 async function notifyCoreOpenFile(filePath) {

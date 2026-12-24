@@ -1,0 +1,74 @@
+\documentclass[12pt,a4paper]{article}
+\usepackage{amsmath,amssymb,graphicx,booktabs}
+\title{A Generic LaTeX Paper Editing and Live Rendering Demo}
+\author{Open-Source Contributor}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This standalone sample demonstrates lossless in-place \textbf{LaTeX (\texttt{.tex})} paper editing inside the \emph{md-word-preview} sidebar, featuring offline \texttt{Temml} MathML rendering, out-of-band figure and paragraph revision tags, and dual PDF/\texttt{.docx} export without polluting source files.
+\end{abstract}
+
+\section{Discrete Linear State-Space Formulation}
+
+Consider a discrete-time linear dynamical system with state vector $\mathbf{x}_k \in \mathbb{R}^n$, control input $\mathbf{u}_k \in \mathbb{R}^m$, and observation $\mathbf{z}_k \in \mathbb{R}^p$ \cite{kalman1960}. The system dynamics are written in \eqref{eq:state_space}:
+
+\begin{equation}
+\label{eq:state_space}
+\begin{cases}
+\mathbf{x}_k = \mathbf{F}_k \mathbf{x}_{k-1} + \mathbf{B}_k \mathbf{u}_k + \mathbf{w}_k \\
+\mathbf{z}_k = \mathbf{H}_k \mathbf{x}_k + \mathbf{v}_k \\
+\mathbf{w}_k \sim \mathcal{N}(\mathbf{0}, \mathbf{Q}_k), \quad \mathbf{v}_k \sim \mathcal{N}(\mathbf{0}, \mathbf{R}_k)
+\end{cases}
+\end{equation}
+
+The prior covariance prediction and optimal Kalman gain follow the standard recursive updates in \eqref{eq:kalman_gain}:
+
+\begin{align}
+\label{eq:kalman_gain}
+\mathbf{P}_{k|k-1} &= \mathbf{F}_k \mathbf{P}_{k-1|k-1} \mathbf{F}_k^\top + \mathbf{Q}_k \\
+\mathbf{K}_k &= \mathbf{P}_{k|k-1} \mathbf{H}_k^\top \left( \mathbf{H}_k \mathbf{P}_{k|k-1} \mathbf{H}_k^\top + \mathbf{R}_k \right)^{-1}
+\end{align}
+
+\section{Attention, Figures, and Three-Line Tables}
+
+For query $\mathbf{Q} \in \mathbb{R}^{L \times d_k}$, key $\mathbf{K} \in \mathbb{R}^{L \times d_k}$, and value $\mathbf{V} \in \mathbb{R}^{L \times d_v}$, scaled dot-product attention \cite{vaswani2017} is given by:
+
+\[
+\operatorname{Attention}(\mathbf{Q}, \mathbf{K}, \mathbf{V}) = \operatorname{softmax}\!\left(\frac{\mathbf{Q}\mathbf{K}^\top}{\sqrt{d_k}}\right)\mathbf{V}
+\]
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.92\linewidth]{sample_fig}
+  \caption{Cross-platform local-first architecture for Markdown and LaTeX side-by-side editing.}
+  \label{fig:arch}
+\end{figure}
+
+As illustrated in Fig.~\ref{fig:arch}, the shared core parses both \texttt{.md} and \texttt{.tex} cleanly:
+
+\begin{itemize}
+  \item \textbf{Zero Compile Wait}: Offline MathML equations update on every keystroke.
+  \item \textbf{Out-of-Band Review Tags}: Figure and paragraph revision notes stay in shared JSON, never inside \texttt{.tex}.
+  \item \textbf{Flexible Export}: Compile via \texttt{XeLaTeX}/\texttt{pdfLaTeX} or convert directly to formatted \texttt{.docx} via Pandoc.
+\end{itemize}
+
+\begin{table}[htbp]
+  \centering
+  \caption{Comparison of Real-Time Paper Preview and Export Backends}
+  \label{tab:backends}
+  \begin{tabular}{lccc}
+    \toprule
+    Backend & Latency (ms) & Math Fidelity & Extra Dependency \\
+    \midrule
+    Offline Temml (MathML) & $< 5$ & Native Cambria / STIX & None \\
+    XeLaTeX / pdfLaTeX & $1200 \sim 3500$ & Native TeX PDF & TeX Live / MiKTeX \\
+    Pandoc $\to$ Word / LO & $1500 \sim 4000$ & Editable \texttt{.docx} & Pandoc + Office \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Table~\ref{tab:backends} summarizes the trade-off between instant paper-mode iteration and publication-grade document export.
+
+\end{document}

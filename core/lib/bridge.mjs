@@ -119,14 +119,25 @@ export function extractMarkdownImageRefs(mdText) {
     const rel = cleanAssetRelPath(m[1]);
     if (rel && !/^https?:|^data:/i.test(rel) && !seen.has(rel)) { seen.add(rel); refs.push(rel); }
   }
+  const texRe = /\\includegraphics(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}/g;
+  while ((m = texRe.exec(text)) !== null) {
+    const rel = cleanAssetRelPath(m[1]);
+    if (rel && !/^https?:|^data:/i.test(rel) && !seen.has(rel)) { seen.add(rel); refs.push(rel); }
+  }
   return refs;
 }
 
+const PROBE_IMG_EXTS = ['', '.png', '.svg', '.jpg', '.jpeg', '.webp', '.gif', '.bmp'];
+
 export function resolveResourceCandidate(baseDir, rel) {
-  const dirs = [baseDir, join(baseDir, 'images'), join(baseDir, 'assets'), join(baseDir, 'figs')];
+  const dirs = [baseDir, join(baseDir, 'images'), join(baseDir, 'assets'), join(baseDir, 'figs'), join(baseDir, 'figures')];
+  const hasExt = /\.(?:png|jpe?g|gif|webp|svg|bmp)$/i.test(String(rel || ''));
+  const exts = hasExt ? [''] : PROBE_IMG_EXTS;
   for (const d of dirs) {
-    const cand = resolve(d, rel);
-    if (existsSync(cand)) return cand;
+    for (const ext of exts) {
+      const cand = resolve(d, `${rel}${ext}`);
+      if (existsSync(cand)) return cand;
+    }
   }
   return resolve(baseDir, rel);
 }
@@ -355,7 +366,7 @@ export function createBridge({ dataDir = '', pythonOverride = '', renderBackend 
           if (depth < 4 && !SKIP_DIRS.has(ent.name) && !ent.name.startsWith('.')) {
             queue.push({ dir: full, depth: depth + 1 });
           }
-        } else if (ent.isFile() && /\.(md|markdown)$/i.test(ent.name)) {
+        } else if (ent.isFile() && /\.(md|markdown|tex)$/i.test(ent.name)) {
           const key = process.platform === 'linux' ? full : full.toLowerCase();
           if (seen.has(key)) continue;
           seen.add(key);

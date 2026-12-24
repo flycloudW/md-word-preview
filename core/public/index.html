@@ -87,15 +87,15 @@
     <main class="workspace">
       <section id="welcomeView" class="pane-view active welcome-view">
         <div class="welcome-card">
-          <div class="welcome-badge">跨平台 Markdown 论文排版侧栏</div>
+          <div class="welcome-badge">跨平台 Markdown / LaTeX 论文排版侧栏</div>
           <h2>所见即所得纸面编辑，一键真文档排版</h2>
-          <p>直接把 IDE、Agent 对话里的 .md 链接或本地文件<b>拖到这里</b>即可立刻编辑，支持离线 Cambria Math 公式、图片待改标注与 Word / LibreOffice 真实分页。</p>
+          <p>直接把 IDE、Agent 对话里的 <code>.md</code> / <code>.tex</code> 文件<b>拖到这里</b>即可立刻编辑，支持离线 Cambria Math 公式、插图与段落待改标注、以及 Word / LibreOffice / XeLaTeX 真实分页。</p>
           <div class="welcome-actions">
-            <button id="btnWelcomePick" class="btn btn-primary">选择 Markdown 文件</button>
+            <button id="btnWelcomePick" class="btn btn-primary">选择 Markdown / LaTeX 文件</button>
             <button id="btnWelcomeImport" class="btn btn-soft">导入论文格式要求</button>
           </div>
           <div id="recentSection" class="recent-section hidden">
-            <div class="recent-title">最近修改的 Markdown</div>
+            <div class="recent-title">最近修改的论文文档</div>
             <div id="recentList" class="recent-list"></div>
           </div>
         </div>
@@ -108,9 +108,9 @@
             <div id="paperSheet" class="paper-sheet"></div>
           </article>
         </div>
-        <div id="paperPageBadge" class="paper-page-badge hidden" title="纯视觉估算页码，不写入源码；切「真 Word 预览」可核对最终精确页数">第 1 / 1 页</div>
+        <div id="paperPageBadge" class="paper-page-badge hidden" title="纯视觉估算页码，不写入源码；切「真文档预览」可核对最终精确页数">第 1 / 1 页</div>
         <footer class="editor-foot">
-          <span id="paperHintFoot" class="foot-path">点击任意段落/公式/表格原地编辑 · Ctrl+S 保存 · 改完实时同步原 .md</span>
+          <span id="paperHintFoot" class="foot-path">点击任意段落/公式/表格原地编辑 · Ctrl+S 保存 · 改完实时同步原文件</span>
           <span id="paperMetaText" class="foot-meta"></span>
         </footer>
       </section>
@@ -261,6 +261,7 @@
 
   <script src="/vendor/temml/temml.min.js"></script>
   <script src="/vendor/katex/katex.min.js"></script>
+  <script src="/tex-parser.js"></script>
   <script src="/paper-editor.js"></script>
   <script src="/app.js"></script>
 </body>
