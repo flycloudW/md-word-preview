@@ -6,7 +6,7 @@ import { delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep }
 import { listBlockTags, upsertBlockTag } from './lib/block-tags.mjs';
 import { createBridge, extractMarkdownImageRefs, resolveResourceCandidate } from './lib/bridge.mjs';
 import { PUBLIC_DIR, atomicWriteFileSync, isEntrypoint, normalizeConnectHost } from './lib/env.mjs';
-import { assertTextPath, cleanAssetRelPath, listFigureTags, upsertFigureTag } from './lib/figure-tags.mjs';
+import { assertDocPath, assertTextPath, cleanAssetRelPath, isDocxPath, listFigureTags, upsertFigureTag } from './lib/figure-tags.mjs';
 import { createHistoryStore } from './lib/history.mjs';
 import { clearRuntimeInfo, writeRuntimeInfo } from './lib/runtime-registry.mjs';
 
@@ -148,7 +148,7 @@ export function parseCliArgs(argv = process.argv.slice(2)) {
     else if (a === '--python') opts.python = next();
     else if (a === '--backend') opts.renderBackend = next();
     else if (a === '--no-registry') opts.registerRuntime = false;
-    else if (!a.startsWith('-') && !opts.file && /\.(md|markdown|tex|txt)$/i.test(a)) opts.file = a;
+    else if (!a.startsWith('-') && !opts.file && /\.(md|markdown|tex|txt|docx)$/i.test(a)) opts.file = a;
   }
   return opts;
 }
@@ -220,7 +220,36 @@ export async function startServer(options = {}) {
   const initialFile = options.file ? resolve(String(options.file)) : '';
   const registerRuntime = options.registerRuntime !== false;
   const bootId = sha1Hex(`${process.pid}:${Date.now()}:${Math.random()}`).slice(0, 12);
-  let inFlightSaves = 0;
+  const inFlightMap = new Map();
+  const docMutexMap = new Map();
+  const fileLockKey = (p) => (process.platform === 'linux' ? resolve(String(p)) : resolve(String(p)).toLowerCase());
+  const getInFlightFor = (p) => inFlightMap.get(fileLockKey(p)) || 0;
+  const getTotalInFlight = () => { let s = 0; for (const v of inFlightMap.values()) s += v; return s; };
+  async function withDocMutex(absPath, fn) {
+    const k = fileLockKey(absPath);
+    const prev = docMutexMap.get(k) || Promise.resolve();
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    docMutexMap.set(k, prev.then(() => gate));
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (docMutexMap.get(k) === gate) docMutexMap.delete(k);
+    }
+  }
+  async function withInFlight(absPath, fn) {
+    const k = fileLockKey(absPath);
+    inFlightMap.set(k, (inFlightMap.get(k) || 0) + 1);
+    try {
+      return await fn();
+    } finally {
+      const n = (inFlightMap.get(k) || 1) - 1;
+      if (n <= 0) inFlightMap.delete(k);
+      else inFlightMap.set(k, n);
+    }
+  }
 
   const bridge = createBridge({
     dataDir: options.dataDir,
@@ -230,15 +259,33 @@ export async function startServer(options = {}) {
   await bridge.ensureInit();
   const history = createHistoryStore(bridge.paths.historyDir);
   const dataDirReal = (() => { try { return realpathSync(bridge.paths.dataDir); } catch { return resolve(bridge.paths.dataDir); } })();
-  function assertUserTextPath(p) {
-    const abs = assertTextPath(p);
-    const cmp = (() => { try { return existsSync(abs) ? realpathSync(abs) : abs; } catch { return abs; } })();
+  function resolveRealWithParent(absPath) {
+    let cur = resolve(String(absPath));
+    const tail = [];
+    while (!existsSync(cur)) {
+      const parent = dirname(cur);
+      if (parent === cur) break;
+      tail.unshift(cur.slice(parent.length).replace(/^[\\/]+/, ''));
+      cur = parent;
+    }
+    let realBase = cur;
+    try { realBase = realpathSync(cur); } catch {}
+    return tail.length ? resolve(realBase, ...tail) : realBase;
+  }
+  function assertOutsideDataDir(absPath) {
+    const cmp = resolveRealWithParent(absPath);
     const rel = relative(dataDirReal, cmp);
     const isOutside = rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel);
     if (!rel || !isOutside) {
       throw Object.assign(new Error('禁止通过文档接口访问插件内部数据目录'), { statusCode: 403 });
     }
-    return abs;
+    return resolve(absPath);
+  }
+  function assertUserTextPath(p) {
+    return assertOutsideDataDir(assertTextPath(p));
+  }
+  function assertUserDocPath(p) {
+    return assertOutsideDataDir(assertDocPath(p));
   }
   if (initialFile && existsSync(initialFile)) {
     bridge.saveState({ lastFile: initialFile });
@@ -292,7 +339,7 @@ export async function startServer(options = {}) {
 
     if (method === 'POST' && p === '/api/open-file') {
       const body = await readJson(req);
-      const abs = assertUserTextPath(body.path);
+      const abs = assertUserDocPath(body.path);
       if (!existsSync(abs)) return sendJson(res, 404, { ok: false, error: `文件不存在: ${abs}` });
       bridge.saveState({ lastFile: abs });
       broadcast('open-file', { path: abs, source: body.source || 'api', ts: Date.now() });
@@ -313,15 +360,34 @@ export async function startServer(options = {}) {
     }
 
     if (method === 'GET' && p === '/api/file') {
-      const abs = assertUserTextPath(url.searchParams.get('path'));
+      const abs = assertUserDocPath(url.searchParams.get('path'));
       if (!existsSync(abs)) return sendJson(res, 404, { ok: false, error: `文件不存在: ${abs}` });
+      if (isDocxPath(abs)) {
+        return await withDocMutex(abs, async () => {
+          const parsed = await bridge.runPython('docx_bridge.py', ['parse', abs]);
+          const rawBuf = readFileSync(abs);
+          const bufHash = sha1Hex(rawBuf);
+          const safeBuf = bufHash === parsed.fileHash ? rawBuf : null;
+          if (safeBuf) history.onFileObserved(abs, parsed.plainText || '', bufHash, { inFlightSaves: getInFlightFor(abs), rawBuffer: safeBuf });
+          bridge.saveState({ lastFile: abs });
+          return sendJson(res, 200, {
+            ok: true, docKind: 'docx', path: abs, content: parsed.plainText || '', docx: parsed,
+            mtimeMs: parsed.mtimeMs, size: parsed.size, contentHash: parsed.fileHash,
+            historyCount: history.getHistoryCount(abs),
+            assetsStamp: `docx:${parsed.fileHash.slice(0, 12)}`,
+            tagsStamp: computeTagsStamp(bridge.paths.figureTagsPath, bridge.paths.blockTagsPath),
+            assetVersion: computeUiAssetVersion(), bootId,
+          });
+        });
+      }
       const content = readFileSync(abs, 'utf8');
       const st = statSync(abs);
       const contentHash = sha1Hex(content);
-      history.onFileObserved(abs, content, contentHash, { inFlightSaves });
+      history.onFileObserved(abs, content, contentHash, { inFlightSaves: getInFlightFor(abs) });
       bridge.saveState({ lastFile: abs });
       return sendJson(res, 200, {
-        ok: true, path: abs, content, mtimeMs: st.mtimeMs, size: st.size,
+        ok: true, docKind: extname(abs).toLowerCase() === '.tex' ? 'tex' : 'md',
+        path: abs, content, mtimeMs: st.mtimeMs, size: st.size,
         contentHash,
         historyCount: history.getHistoryCount(abs),
         assetsStamp: computeAssetsStamp(abs, content),
@@ -332,14 +398,37 @@ export async function startServer(options = {}) {
     }
 
     if (method === 'GET' && p === '/api/file/stat') {
-      const abs = assertUserTextPath(url.searchParams.get('path'));
+      const abs = assertUserDocPath(url.searchParams.get('path'));
       if (!existsSync(abs)) {
         return sendJson(res, 404, { ok: false, exists: false, bootId, assetVersion: computeUiAssetVersion() });
+      }
+      if (isDocxPath(abs)) {
+        return await withDocMutex(abs, async () => {
+          const rawBuf = readFileSync(abs);
+          const st = statSync(abs);
+          const contentHash = sha1Hex(rawBuf);
+          if (contentHash !== history.getLastObservedHash(abs) && getInFlightFor(abs) === 0) {
+            try {
+              const ex = await bridge.runPython('docx_bridge.py', ['extract-text', abs]);
+              if (ex.fileHash === contentHash) {
+                history.onFileObserved(abs, ex.plainText || '', contentHash, { inFlightSaves: 0, rawBuffer: rawBuf });
+              }
+            } catch {}
+          }
+          return sendJson(res, 200, {
+            ok: true, exists: true, docKind: 'docx', mtimeMs: st.mtimeMs, size: st.size,
+            contentHash,
+            historyCount: history.getHistoryCount(abs),
+            assetsStamp: `docx:${contentHash.slice(0, 12)}`,
+            tagsStamp: computeTagsStamp(bridge.paths.figureTagsPath, bridge.paths.blockTagsPath),
+            assetVersion: computeUiAssetVersion(), bootId,
+          });
+        });
       }
       const content = readFileSync(abs, 'utf8');
       const st = statSync(abs);
       const contentHash = sha1Hex(content);
-      history.onFileObserved(abs, content, contentHash, { inFlightSaves });
+      history.onFileObserved(abs, content, contentHash, { inFlightSaves: getInFlightFor(abs) });
       return sendJson(res, 200, {
         ok: true, exists: true, mtimeMs: st.mtimeMs, size: st.size,
         contentHash,
@@ -363,8 +452,7 @@ export async function startServer(options = {}) {
         return sendJson(res, 400, { ok: false, error: '缺少字符串类型的 content 字段' });
       }
       const nextContent = body.content;
-      inFlightSaves++;
-      try {
+      return await withInFlight(abs, async () => {
         const prevDiskContent = existsSync(abs) ? readFileSync(abs, 'utf8') : null;
         if (body.baseHash && !body.force) {
           if (prevDiskContent === null) {
@@ -392,15 +480,130 @@ export async function startServer(options = {}) {
           historyCount: history.getHistoryCount(abs),
           assetsStamp: computeAssetsStamp(abs, nextContent),
         });
-      } finally {
-        inFlightSaves = Math.max(0, inFlightSaves - 1);
+      });
+    }
+
+    if (method === 'POST' && p === '/api/docx/patch') {
+      const body = await readJson(req, 10 * 1024 * 1024);
+      const abs = assertUserDocPath(body.path);
+      if (!isDocxPath(abs)) return sendJson(res, 400, { ok: false, error: '该接口仅用于 .docx 文档' });
+      if (!existsSync(abs)) return sendJson(res, 404, { ok: false, error: `Word 文档不存在: ${abs}` });
+      return await withDocMutex(abs, () => withInFlight(abs, async () => {
+        const prevBuf = readFileSync(abs);
+        const prevHash = sha1Hex(prevBuf);
+        const prevText = (await bridge.runPython('docx_bridge.py', ['extract-text', abs])).plainText || '';
+        if (body.baseHash && !body.force && prevHash !== body.baseHash) {
+          history.onFileObserved(abs, prevText, prevHash, { inFlightSaves: 0, rawBuffer: prevBuf });
+          return sendJson(res, 409, {
+            ok: false, conflict: true, error: '磁盘 .docx 已被外部或 AI 更新',
+            path: abs, diskHash: prevHash, historyCount: history.getHistoryCount(abs),
+          });
+        }
+        const presets = bridge.listPresets();
+        const preset = body.presetId ? presets.find((x) => x.id === body.presetId) : null;
+        const patched = await bridge.runPython('docx_bridge.py', ['patch', abs], JSON.stringify({
+          expectedHash: body.force ? '' : (body.baseHash || prevHash),
+          op: body.op || 'update',
+          bodyIndex: body.bodyIndex,
+          text: body.text,
+          rows: body.rows,
+          role: body.role || '',
+          spec: preset || body.spec || null,
+          enforceSpec: Boolean(body.enforceSpec),
+        }));
+        if (patched && patched.conflict) {
+          return sendJson(res, 409, { ok: false, ...patched });
+        }
+        const nextBuf = readFileSync(abs);
+        const nextHash = sha1Hex(nextBuf);
+        const saveSrc = body.source === 'ai_edit' ? 'ai_edit' : 'user_save';
+        history.onUserSave(abs, prevText, patched.plainText || '', nextHash, { prevBuffer: prevBuf, nextBuffer: nextBuf, source: saveSrc });
+        bridge.saveState({ lastFile: abs });
+        const hc = history.getHistoryCount(abs);
+        broadcast('docx-updated', { path: abs, contentHash: nextHash, historyCount: hc, ts: Date.now() });
+        return sendJson(res, 200, {
+          ok: true, docKind: 'docx', path: abs, content: patched.plainText || '', docx: patched,
+          contentHash: nextHash, mtimeMs: patched.mtimeMs, size: patched.size,
+          historyCount: hc, assetsStamp: `docx:${nextHash.slice(0, 12)}`,
+        });
+      }));
+    }
+
+    if (method === 'POST' && p === '/api/docx/apply-spec') {
+      const body = await readJson(req);
+      const abs = assertUserDocPath(body.path);
+      if (!isDocxPath(abs) || !existsSync(abs)) return sendJson(res, 404, { ok: false, error: `Word 文档不存在: ${abs}` });
+      const presets = bridge.listPresets();
+      const preset = body.spec || presets.find((x) => x.id === (body.presetId || bridge.loadState().lastPresetId)) || presets[0];
+      if (!preset) return sendJson(res, 400, { ok: false, error: '未找到可用的学校/论文格式规范' });
+      return await withDocMutex(abs, () => withInFlight(abs, async () => {
+        const prevBuf = readFileSync(abs);
+        const prevHash = sha1Hex(prevBuf);
+        const prevText = (await bridge.runPython('docx_bridge.py', ['extract-text', abs])).plainText || '';
+        if (body.baseHash && prevHash !== body.baseHash) {
+          history.onFileObserved(abs, prevText, prevHash, { inFlightSaves: 0, rawBuffer: prevBuf });
+          return sendJson(res, 409, {
+            ok: false, conflict: true, error: '磁盘 .docx 已被外部或 AI 更新，请刷新后重试套用格式',
+            path: abs, diskHash: prevHash, historyCount: history.getHistoryCount(abs),
+          });
+        }
+        history.createSnapshot(abs, {
+          source: 'format_backup',
+          note: `套用规范「${preset.name || preset.id}」前自动备份`,
+          rawBuffer: prevBuf,
+          textMirror: prevText,
+        });
+        const applied = await bridge.runPython('docx_bridge.py', ['apply-spec', abs], JSON.stringify({ spec: preset, expectedHash: prevHash }));
+        if (applied && applied.conflict) return sendJson(res, 409, { ok: false, ...applied });
+        const nextBuf = readFileSync(abs);
+        const nextHash = sha1Hex(nextBuf);
+        history.onUserSave(abs, prevText, applied.plainText || '', nextHash, { prevBuffer: prevBuf, nextBuffer: nextBuf, source: body.source === 'ai_edit' ? 'ai_edit' : 'user_save' });
+        const hc = history.getHistoryCount(abs);
+        broadcast('docx-updated', { path: abs, contentHash: nextHash, historyCount: hc, ts: Date.now() });
+        return sendJson(res, 200, {
+          ok: true, docKind: 'docx', path: abs, content: applied.plainText || '', docx: applied,
+          contentHash: nextHash, mtimeMs: applied.mtimeMs, size: applied.size,
+          historyCount: hc, presetName: preset.name || preset.id,
+          assetsStamp: `docx:${nextHash.slice(0, 12)}`,
+          formattedParagraphs: applied.formattedParagraphs || 0,
+          formattedTables: applied.formattedTables || 0,
+        });
+      }));
+    }
+
+    if (method === 'POST' && p === '/api/docx/extract-spec') {
+      const body = await readJson(req);
+      const abs = assertUserDocPath(body.path);
+      if (!isDocxPath(abs) || !existsSync(abs)) return sendJson(res, 404, { ok: false, error: `Word 文档不存在: ${abs}` });
+      const extracted = await bridge.runPython('docx_bridge.py', ['extract-spec', abs]);
+      if (body.saveAsPreset && extracted && extracted.spec) {
+        const specToSave = { ...extracted.spec, name: body.name || extracted.spec.name };
+        const saved = await bridge.saveSpecPreset(specToSave);
+        bridge.saveState({ lastPresetId: saved.id });
+        return sendJson(res, 200, { ok: true, ...extracted, preset: saved, presets: bridge.listPresets() });
       }
+      return sendJson(res, 200, { ok: true, ...extracted });
+    }
+
+    if (method === 'GET' && p === '/api/docx/asset') {
+      const baseAbs = assertUserDocPath(url.searchParams.get('base'));
+      if (!isDocxPath(baseAbs) || !existsSync(baseAbs)) return sendJson(res, 404, { ok: false, error: 'Word 文档不存在' });
+      const rel = String(url.searchParams.get('rel') || '').trim();
+      const media = await bridge.runPython('docx_bridge.py', ['read-media', baseAbs, rel]);
+      const headers = {
+        'Content-Type': media.mime || 'application/octet-stream',
+        'Cache-Control': 'no-cache',
+        'X-Content-Type-Options': 'nosniff',
+      };
+      if (media.ext === '.svg') headers['Content-Security-Policy'] = 'sandbox';
+      res.writeHead(200, headers);
+      return res.end(Buffer.from(media.base64, 'base64'));
     }
 
     if (method === 'POST' && p === '/api/render') {
       const body = await readJson(req, 10 * 1024 * 1024);
-      const abs = assertUserTextPath(body.path);
-      if (typeof body.content === 'string' && body.saveBeforeRender) {
+      const abs = assertUserDocPath(body.path);
+      if (!isDocxPath(abs) && typeof body.content === 'string' && body.saveBeforeRender) {
         const prevDisk = existsSync(abs) ? readFileSync(abs, 'utf8') : null;
         if (body.baseHash && prevDisk !== null) {
           const diskHash = sha1Hex(prevDisk);
@@ -461,8 +664,8 @@ export async function startServer(options = {}) {
 
     if (method === 'POST' && p === '/api/export') {
       const body = await readJson(req, 10 * 1024 * 1024);
-      const abs = assertUserTextPath(body.path);
-      if (typeof body.content === 'string' && body.saveBeforeExport) {
+      const abs = assertUserDocPath(body.path);
+      if (!isDocxPath(abs) && typeof body.content === 'string' && body.saveBeforeExport) {
         const prevDisk = existsSync(abs) ? readFileSync(abs, 'utf8') : null;
         if (body.baseHash && prevDisk !== null) {
           const diskHash = sha1Hex(prevDisk);
@@ -478,11 +681,24 @@ export async function startServer(options = {}) {
         atomicWriteFileSync(abs, body.content, 'utf8');
         history.onUserSave(abs, prevDisk, body.content, sha1Hex(body.content));
       }
+      const safeExportPath = body.exportPath ? assertUserDocPath(body.exportPath) : '';
       const result = await bridge.exportDocxFile({
         mdPath: abs,
         presetId: body.presetId || bridge.loadState().lastPresetId,
-        exportPath: body.exportPath || '',
+        exportPath: safeExportPath,
         openInWord: Boolean(body.openInWord),
+      });
+      return sendJson(res, 200, result);
+    }
+
+    if (method === 'POST' && p === '/api/export-tex') {
+      const body = await readJson(req, 10 * 1024 * 1024);
+      const abs = assertUserTextPath(body.path);
+      const safeExportPath = body.exportPath ? assertUserTextPath(body.exportPath) : '';
+      const result = await bridge.exportTexFile({
+        mdPath: abs,
+        presetId: body.presetId || bridge.loadState().lastPresetId,
+        exportPath: safeExportPath,
       });
       return sendJson(res, 200, result);
     }
@@ -502,7 +718,23 @@ export async function startServer(options = {}) {
 
     if (method === 'POST' && p === '/api/presets/import-docx') {
       const body = await readJson(req, 25 * 1024 * 1024);
-      const saved = bridge.importDocxPreset(body);
+      let saved = bridge.importDocxPreset(body);
+      try {
+        const tplDocx = join(bridge.paths.presetsDir, `${saved.id}.docx`);
+        const extracted = await bridge.runPython('docx_bridge.py', ['extract-spec', tplDocx]);
+        if (extracted && extracted.spec) {
+          const merged = { ...extracted.spec, ...saved, id: saved.id, kind: 'docx', matched_notes: extracted.matched_notes || [] };
+          atomicWriteFileSync(join(bridge.paths.presetsDir, `${saved.id}.json`), JSON.stringify(merged, null, 2), 'utf8');
+          saved = { ...merged, builtin: false, hasDocx: true };
+        }
+      } catch {}
+      bridge.saveState({ lastPresetId: saved.id });
+      return sendJson(res, 200, { ok: true, preset: saved, presets: bridge.listPresets() });
+    }
+
+    if (method === 'POST' && p === '/api/presets/import-latex') {
+      const body = await readJson(req, 30 * 1024 * 1024);
+      const saved = await bridge.importLatexPreset(body || {});
       bridge.saveState({ lastPresetId: saved.id });
       return sendJson(res, 200, { ok: true, preset: saved, presets: bridge.listPresets() });
     }
@@ -544,24 +776,36 @@ export async function startServer(options = {}) {
     }
 
     if (method === 'GET' && p === '/api/history') {
-      const abs = assertUserTextPath(url.searchParams.get('path'));
+      const abs = assertUserDocPath(url.searchParams.get('path'));
       return sendJson(res, 200, { ok: true, ...history.listHistory(abs) });
     }
 
     if (method === 'GET' && p === '/api/history/diff') {
-      const abs = assertUserTextPath(url.searchParams.get('path'));
+      const abs = assertUserDocPath(url.searchParams.get('path'));
       const id = String(url.searchParams.get('id') || '').trim();
       const compare = String(url.searchParams.get('compare') || 'prev').trim();
-      return sendJson(res, 200, { ok: true, ...history.getSnapshotDiff(abs, id, compare) });
+      let currentText = null;
+      if (compare === 'current' && isDocxPath(abs) && existsSync(abs)) {
+        try { currentText = (await bridge.runPython('docx_bridge.py', ['extract-text', abs])).plainText || ''; } catch {}
+      }
+      return sendJson(res, 200, { ok: true, ...history.getSnapshotDiff(abs, id, compare, { currentText }) });
     }
 
     if (method === 'POST' && p === '/api/history/snapshot') {
       const body = await readJson(req);
-      const abs = assertUserTextPath(body.path);
+      const abs = assertUserDocPath(body.path);
+      let rawBuffer = null;
+      let textMirror = null;
+      if (isDocxPath(abs) && existsSync(abs)) {
+        rawBuffer = readFileSync(abs);
+        try { textMirror = (await bridge.runPython('docx_bridge.py', ['extract-text', abs])).plainText || ''; } catch {}
+      }
       const out = history.createSnapshot(abs, {
         source: String(body.source || 'manual'),
         label: String(body.label || ''),
         note: String(body.note || ''),
+        rawBuffer,
+        textMirror,
       });
       const hist = history.listHistory(abs);
       broadcast('history-updated', { path: abs, count: hist.count, source: out.entry?.source || 'manual', ts: Date.now() });
@@ -570,21 +814,25 @@ export async function startServer(options = {}) {
 
     if (method === 'POST' && p === '/api/history/restore') {
       const body = await readJson(req);
-      const abs = assertUserTextPath(body.path);
+      const abs = assertUserDocPath(body.path);
       const id = String(body.id || '').trim();
-      inFlightSaves++;
-      try {
-        const out = history.restoreSnapshot(abs, id);
+      return await withDocMutex(abs, () => withInFlight(abs, async () => {
+        let currentText = null;
+        if (isDocxPath(abs) && existsSync(abs)) {
+          try { currentText = (await bridge.runPython('docx_bridge.py', ['extract-text', abs])).plainText || ''; } catch {}
+        }
+        const out = history.restoreSnapshot(abs, id, { currentText });
         const st = statSync(abs);
+        const docxParsed = isDocxPath(abs) ? await bridge.runPython('docx_bridge.py', ['parse', abs]) : null;
         broadcast('history-updated', { path: abs, count: out.count, source: 'restore', ts: Date.now() });
         return sendJson(res, 200, {
-          ok: true, path: abs, content: out.content, contentHash: out.contentHash,
-          mtimeMs: st.mtimeMs, size: st.size, historyCount: out.count,
-          assetsStamp: computeAssetsStamp(abs, out.content),
+          ok: true, docKind: docxParsed ? 'docx' : undefined, path: abs,
+          content: docxParsed ? (docxParsed.plainText || '') : out.content,
+          docx: docxParsed || undefined,
+          contentHash: out.contentHash, mtimeMs: st.mtimeMs, size: st.size, historyCount: out.count,
+          assetsStamp: docxParsed ? `docx:${out.contentHash.slice(0, 12)}` : computeAssetsStamp(abs, out.content),
         });
-      } finally {
-        inFlightSaves = Math.max(0, inFlightSaves - 1);
-      }
+      }));
     }
 
     if (method === 'POST' && p === '/api/state') {
@@ -613,7 +861,11 @@ export async function startServer(options = {}) {
       }
       if (method === 'GET' && Object.prototype.hasOwnProperty.call(STATIC_FILES, url.pathname)) {
         const entry = STATIC_FILES[url.pathname];
-        res.writeHead(200, { 'Content-Type': entry.type, 'Cache-Control': 'no-store' });
+        const hdrs = { 'Content-Type': entry.type, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
+        if (entry.file === 'index.html') {
+          hdrs['Content-Security-Policy'] = "default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; object-src 'none'; base-uri 'none'";
+        }
+        res.writeHead(200, hdrs);
         return res.end(readFileSync(join(PUBLIC_DIR, entry.file), 'utf8'));
       }
       if (method === 'GET' && url.pathname.startsWith('/vendor/')) {
@@ -682,7 +934,7 @@ export async function startServer(options = {}) {
     await new Promise((r) => server.close(r));
   }
 
-  return { server, host: connectHost, port: actualPort, url: baseUrl, token: uiToken, bootId, mode, bridge, broadcast, getInFlightSaves: () => inFlightSaves, close };
+  return { server, host: connectHost, port: actualPort, url: baseUrl, token: uiToken, bootId, mode, bridge, broadcast, getInFlightSaves: getTotalInFlight, close };
 }
 
 if (isEntrypoint(import.meta.url)) {

@@ -171,8 +171,18 @@
     }
 
     async function open() {
-      if (!getFilePath()) { toast('请先打开一个 Markdown 或 LaTeX 文件', true); return; }
+      const fp = getFilePath();
+      if (!fp) { toast('请先打开一个 Markdown、LaTeX 或 Word 文件', true); return; }
       clearRestoreArm();
+      entries = [];
+      selectedId = '';
+      currentDiff = null;
+      if ($('historyFileTitle')) $('historyFileTitle').textContent = fp.split(/[\\/]/).pop() || fp;
+      setEmpty($('historyList'), '正在加载历史快照…');
+      setEmpty($('historyDiffBody'), '请选择左侧历史版本查看差异');
+      if ($('historyDiffMeta')) $('historyDiffMeta').textContent = '';
+      if ($('btnRestoreSnap')) $('btnRestoreSnap').disabled = true;
+      if ($('btnCopySnapText')) $('btnCopySnapText').disabled = true;
       const m = $('historyModal');
       if (m) m.classList.remove('hidden');
       try { await loadList(false); } catch (err) { toast(`加载历史失败: ${err.message}`, true); }

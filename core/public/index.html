@@ -42,11 +42,22 @@
       </div>
 
       <div id="pathInputBar" class="path-bar hidden">
-        <input id="filePathInput" class="field" placeholder="粘贴本地 .md 文件绝对路径后按回车" />
+        <input id="filePathInput" class="field" placeholder="粘贴本地 .md / .tex / .docx 文件绝对路径后按回车" />
         <button id="btnOpenPath" class="btn btn-primary btn-sm">打开</button>
         <button id="btnClosePathBar" class="icon-btn" title="收起">
           <svg class="ic" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
         </button>
+      </div>
+
+      <div id="docxFormatBar" class="docx-format-bar hidden">
+        <label class="docx-lock-pill" title="开启后，改字、切换标题/正文角色或插入新段落时将严格按上方所选学校/期刊格式规范写入 Word">
+          <input type="checkbox" id="chkDocxLockSpec" checked />
+          <span>🔒 按当前规范锁定写入格式</span>
+        </label>
+        <div class="docx-format-acts">
+          <button id="btnDocxApplySpec" class="btn btn-primary btn-sm" type="button" title="按当前选中的格式预设无损排版整份 Word（执行前自动拍二进制备份进历史）">一键套用当前规范</button>
+          <button id="btnDocxExtractSpec" class="btn btn-soft btn-sm" type="button" title="从这份 Word 的页边距、字体、字号、行距与标题样式中提取为可复用预设">提取本文格式</button>
+        </div>
       </div>
 
       <div class="topbar-row secondary-row">
@@ -81,6 +92,9 @@
           <button id="btnExportDocx" class="icon-btn" title="导出 .docx 到同目录">
             <svg class="ic" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
           </button>
+          <button id="btnExportTex" class="btn btn-soft btn-sm" title="按当前所选期刊 LaTeX 模板（或无模板默认学术规范）导出 .tex 到同目录">
+            <span>.tex</span>
+          </button>
           <button id="btnOpenWord" class="btn btn-outline btn-sm" title="生成并在桌面 Microsoft Word 中打开">
             <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
             <span>Word</span>
@@ -92,12 +106,12 @@
     <main class="workspace">
       <section id="welcomeView" class="pane-view active welcome-view">
         <div class="welcome-card">
-          <div class="welcome-badge">跨平台 Markdown / LaTeX 论文排版侧栏</div>
-          <h2>所见即所得纸面编辑，一键真文档排版</h2>
-          <p>直接把 IDE、Agent 对话里的 <code>.md</code> / <code>.tex</code> 文件<b>拖到这里</b>即可立刻编辑，支持离线 Cambria Math 公式、插图与段落待改标注、以及 Word / LibreOffice / XeLaTeX 真实分页。</p>
+          <div class="welcome-badge">跨平台 Markdown / LaTeX / Word 论文排版侧栏</div>
+          <h2>锁定学校格式规范，所见即所得专注写内容</h2>
+          <p>直接把 <code>.md</code> / <code>.tex</code> / <code>.docx</code> 论文<b>拖到这里</b>即可原地编辑；支持导入学校规范或官方模板锁定格式、离线 Cambria Math 公式、插图/段落待改标注与 AI 改前自动备份。</p>
           <div class="welcome-actions">
-            <button id="btnWelcomePick" class="btn btn-primary">选择 Markdown / LaTeX 文件</button>
-            <button id="btnWelcomeImport" class="btn btn-soft">导入论文格式要求</button>
+            <button id="btnWelcomePick" class="btn btn-primary">选择 .md / .tex / .docx 文件</button>
+            <button id="btnWelcomeImport" class="btn btn-soft">导入学校/期刊格式规范</button>
           </div>
           <div id="recentSection" class="recent-section hidden">
             <div class="recent-title">最近修改的论文文档</div>
@@ -185,16 +199,17 @@
     <div class="modal-card modal-lg">
       <div class="modal-head">
         <div>
-          <h3>导入格式要求 / Word 模板</h3>
-          <p class="modal-sub">可粘贴学校或期刊的文字规范自动解析，或直接导入现成 .docx 模板保存为预设</p>
+          <h3>导入格式要求 / Word 模板 / 期刊 LaTeX 模板</h3>
+          <p class="modal-sub">支持文字规范解析、官方 .docx 模板（自动提取样式）与期刊 .tex/.cls/.zip 模板；暂无要求可直接选用内置默认规范</p>
         </div>
         <button class="icon-btn" data-close="formatModal" title="关闭">
           <svg class="ic" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
         </button>
       </div>
       <div class="modal-tabs">
-        <button id="tabSpecMode" class="tab-btn active">导入文字版格式要求</button>
-        <button id="tabDocxMode" class="tab-btn">导入 Word 模板 (.docx)</button>
+        <button id="tabSpecMode" class="tab-btn active">文字版格式要求</button>
+        <button id="tabDocxMode" class="tab-btn">Word 模板 (.docx)</button>
+        <button id="tabLatexMode" class="tab-btn">LaTeX 期刊模板 (.tex/.cls/.zip)</button>
       </div>
       <div class="modal-body">
         <div id="panelSpecMode" class="stack-md">
@@ -258,6 +273,21 @@
           <div class="modal-foot">
             <span></span>
             <button id="btnSaveDocxPreset" class="btn btn-primary">导入为模板预设</button>
+          </div>
+        </div>
+
+        <div id="panelLatexMode" class="stack-md hidden">
+          <div class="group-card stack-md">
+            <div class="group-title">导入期刊 / 学校官方 LaTeX 模板</div>
+            <p class="tiny-hint">支持上传或指定官方 <code>.zip</code> 模板压缩包、主 <code>.tex</code> 骨架或 <code>.cls</code> 类文件（如 IEEEtran / elsarticle / 学位论文模板），自动提取页边距、字体与文档类，并支持一键把 Markdown 导出套入该期刊模板。</p>
+            <label class="form-field">模板名称<input id="latexPresetName" class="field" placeholder="例如：IEEE Transactions / Elsevier 期刊模板" /></label>
+            <label class="form-field">备注说明（可选）<input id="latexPresetDesc" class="field" placeholder="例如：双栏投稿官方模板" /></label>
+            <label class="form-field">方式一：选择上传 .tex / .cls / .zip 文件<input id="latexFileUpload" type="file" accept=".tex,.cls,.sty,.zip" class="field file-input" /></label>
+            <label class="form-field">方式二：或直接填本机 .tex / .cls / .zip 路径<input id="latexPathInput" class="field" placeholder="例如：/path/to/IEEEtran_template.zip" /></label>
+          </div>
+          <div class="modal-foot">
+            <span></span>
+            <button id="btnSaveLatexPreset" class="btn btn-primary">导入为 LaTeX 模板预设</button>
           </div>
         </div>
       </div>

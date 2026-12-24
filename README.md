@@ -8,9 +8,9 @@
 [![Node.js >= 18.17](https://img.shields.io/badge/Node.js-%3E%3D18.17-339933.svg)](https://nodejs.org/)
 [![Cross-Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-blue.svg)](#跨平台依赖说明)
 
-> **跨平台、多 ADE 通用的本地 Markdown & LaTeX（`.tex`）仿 Word 实时论文侧栏编辑器**（1 个共享核心 + 3 个薄壳 + 零依赖标准 MCP）
+> **跨平台、多 ADE 通用的本地 Markdown / LaTeX（`.tex`）/ Word（`.docx`）按规范锁定格式实时论文侧栏编辑器**（1 个共享核心 + 3 个薄壳 + 零依赖标准 MCP）
 >
-> **Cross-platform, multi-ADE Markdown & LaTeX (`.tex`) live paper editor & sidebar companion** (1 shared core + 3 thin adapters + zero-dep stdio MCP)
+> **Cross-platform, multi-ADE format-locked live paper editor & sidebar companion for Markdown, LaTeX (`.tex`), and Word (`.docx`)** (1 shared core + 3 thin adapters + zero-dep stdio MCP)
 
 ### 效果预览 / Preview
 
@@ -45,12 +45,12 @@
 支持 **VS Code、Cursor、Windsurf、Trae、OpenAI Codex、Antigravity 与独立伴侣窗**，一套本地服务 + 同一份共享数据，在所有 IDE / Agent 中无缝并行编辑论文。
 
 ### 核心特性
-- **离线 Cambria Math 级公式排版**：内置离线 `Temml 0.14.1`（原生 MathML）+ `KaTeX 0.16.22` 单条自动兜底，Windows 优先 `Cambria Math`，macOS / Linux 自动回退 `STIX Two Math` / `KaTeX`，毫秒级渲染大括号方程组与多重积分。
-- **纯视觉 A4 分页 + 无损行级块编辑**：奇偶页眉、底部页码、偏宽公式检测、实时排版蓝线光标、4 层自动保存与两步安全删除（绝不向 `.md` 写入分页符或脏标记）。
-- **AI 协同防覆盖自动同步 + 改前自动备份时光机**：其他 Agent 修改 `.md` / `.tex` 或原位重画插图后 1.2s 内热刷新，并发编辑自动触发 `baseHash` 409 校验 + 整行锚定三方合并；每次检测到外部/AI 覆盖或 409 冲突前，后端**自动把您修改前的原版本钉选备份**至共享历史库（`~/.md-word-preview/history/`），AI 也可通过 MCP `create_snapshot` 主动拍改前快照；点击顶栏「历史」即可逐行 Diff 对比、复制全文或两步安全一键回退（恢复前也会自动备份当前版，绝不丢稿）。
-- **外挂插图与段落修改标签（不污染 `.md`）**：既可给插图打标，也可悬停任意正文/公式/三线表点击 `🏷 标记待改`，原地标注 `待修改 / 修改中 / 已定稿`、一键删除或复制统一改稿清单，独立存于 `~/.md-word-preview/figure-tags.json` 与 `block-tags.json`（带跨进程文件锁），多 IDE 与 MCP 实时同步。
+- **原生 Word（`.docx`）OOXML 手术刀级直改 + 按学校规范锁定写作**：直接打开并原地编辑 `.docx` 标题/正文/列表/表格（`core/engine/docx_bridge.py`），100% 原样保留页眉页脚、自动目录（`<w:sdt>`）、分节符、交叉引用书签与原生 Word OMML 公式（直出离线 `Cambria Math`）；写作时只需改内容与选语义角色（正文 / 一二三级标题 / 图表题注 / 列表），格式全程自动受选定规范约束，并支持「一键全篇套用学校格式」与**逐字节二进制时光机还原**。
+- **期刊 LaTeX 模板（`.tex / .cls / .zip`）与 Word 模板直接导入 + 无模板默认规范**：支持粘贴学校文字规范、直接导入官方 `.docx` 模板（自动提取页边距/字体/行距/标题样式）或期刊 LaTeX 模板压缩包/类文件（自动识别文档类、双栏、页边距并支持 `.md` 一键套模板导出 `.tex`）；若没有任何学校/期刊要求，内置中文硕论（1.5 倍 / 固定值 20 磅）、科研汇报与英文期刊默认规范开箱即用。
 - **原生支持 Markdown（`.md`）与 LaTeX（`.tex`）双格式**：`.tex` 走独立无损行级解析器（`tex-parser.js`），原生识别 `\section`、`equation/align/gather` 自动编号、`figure`（支持无扩展名 `\includegraphics` 自动寻图）、`tabular` 三线表、`abstract`、`itemize/enumerate` 与 `\cite/\eqref`，零编译等待直出离线 `Cambria Math` 公式，且与插图/段落外挂标签、MCP 完全互通。
-- **跨平台真文档分页预览与 `.docx` 导出**：`.md` 在 Windows 优先本机 Microsoft Word COM、macOS / Linux 自动回退 `LibreOffice (soffice) + PyMuPDF`；`.tex` 支持本机 `XeLaTeX / pdfLaTeX`（强制 `-no-shell-escape` 安全编译）真 PDF 预览，无 TeX 套件时自动回退 `Pandoc (-f latex -t docx)` 并支持一键把 `.tex` 导出为排版好的 `.docx`。
+- **AI 协同防覆盖自动同步 + 改前自动备份时光机**：其他 Agent 修改 `.md` / `.tex` / `.docx` 或原位重画插图后 1.2s 内热刷新，并发编辑自动触发 `baseHash` 409 校验 + 整行锚定三方合并；每次检测到外部/AI 覆盖或 409 冲突前，后端**自动把您修改前的原版本钉选备份**至共享历史库（`~/.md-word-preview/history/`），AI 也可通过 MCP `create_snapshot` / `patch_docx_block` 主动拍改前快照；点击顶栏「历史」即可逐行 Diff 对比、复制全文或两步安全一键回退（恢复前也会自动备份当前版，绝不丢稿）。
+- **外挂插图与段落修改标签（不污染原文件）**：既可给插图（含 Word 内嵌图）打标，也可悬停任意正文/公式/三线表点击 `🏷 标记待改`，原地标注 `待修改 / 修改中 / 已定稿`、一键删除或复制统一改稿清单，独立存于 `~/.md-word-preview/figure-tags.json` 与 `block-tags.json`（带跨进程文件锁），多 IDE 与 10 项 MCP 工具实时同步。
+- **跨平台真文档分页预览与导出**：`.docx` 直通本机 Microsoft Word COM / LibreOffice 出真分页 PNG（跳过 Pandoc）；`.md` 自动按选定格式生成并渲染 `.docx`；`.tex` 支持本机 `XeLaTeX / pdfLaTeX`（强制 `-no-shell-escape` 安全编译）真 PDF 预览或 `Pandoc` 一键导出 `.docx`。
 
 ### 架构总览
 ```text
@@ -58,9 +58,9 @@ md-word-preview/
 ├── core/                      # 唯一共享本地服务与前端（零外部 npm 依赖）
 │   ├── server.mjs             # --port 0/3789 · --file · --data-dir · SSE /api/events
 │   ├── lib/                   # bridge · env · figure-tags · block-tags · history · runtime-registry
-│   ├── engine/                # render_word.py (Word COM / LibreOffice) · format_builder.py
+│   ├── engine/                # docx_bridge.py (OOXML 手术刀) · latex_template.py · render_word.py · format_builder.py
 │   └── public/                # 仿 Word 纸面编辑器 + 历史时光机弹窗 + 离线 vendor/temml & vendor/katex
-├── mcp/server.mjs             # 零依赖标准 stdio MCP (open_in_preview / figure & block tags / create_snapshot / list_history)
+├── mcp/server.mjs             # 零依赖标准 stdio MCP (10 工具：预览联动 / 图段标签 / 改前快照 / .docx 手术刀改写与套格式)
 ├── adapters/
 │   ├── vscode-ext/            # 1 个 .vsix 通吃 VS Code / Cursor / Windsurf / Trae
 │   ├── cli-app/               # 零 Electron 系统 Edge/Chrome --app 无边框伴侣窗
@@ -90,7 +90,7 @@ md-word-preview/
    直接从 [GitHub Releases](https://github.com/flycloudW/md-word-preview/releases) 下载 `md-word-preview-*.vsix` 安装，或本地一行构建：
    ```bash
    npm run build:vsix
-   code --install-extension dist/md-word-preview-2.1.0.vsix
+   code --install-extension dist/md-word-preview-2.2.0.vsix
    # 或在 Cursor / Windsurf / Trae 扩展面板选择 "Install from VSIX..."
    ```
    安装后在活动栏打开 **Word 论文预览** 并拖入右侧 **Secondary Side Bar（辅助侧栏）** 常驻，支持自动跟随当前 `.md` 文件。
@@ -133,12 +133,10 @@ md-word-preview/
 A local-first Markdown-to-Word live paper editor & sidebar companion for **VS Code, Cursor, Windsurf, Trae, OpenAI Codex, Antigravity, and standalone terminals** — powered by one shared local server and one shared data directory (`~/.md-word-preview`).
 
 ### Key Features
-- **Offline Word-Grade Math Rendering**: Bundled offline `Temml 0.14.1` (native MathML) + automatic per-equation `KaTeX 0.16.22` fallback (`Cambria Math` on Windows; `STIX Two Math` / `KaTeX` on macOS & Linux).
-- **Visual-Only A4 Pagination & Lossless Block Editing**: Odd/even running headers, page numbers, wide-equation warnings, live preview caret, 4-layer auto-save, and safe 2-step delete — never modifies `.md` with layout markup.
-- **Conflict-Safe AI Co-Editing & Pre-AI Auto-Backup Time-Machine**: Auto-reloads external `.md`/`.tex` edits and figure redraws within 1.2s with `baseHash` 409 protection + whole-line 3-way merge. Before any detected AI/external overwrite (or via MCP `create_snapshot`), your prior version is **automatically pinned into a content-addressed history vault** (`~/.md-word-preview/history/`), with side-by-side line diffing and 2-step safe restore (which also auto-backs up the current file before restoring).
-- **Out-of-Band Figure & Paragraph Modification Tags**: Annotate figures or hover any paragraph/equation/table to tag (`todo / doing / done`), one-click delete, or copy a unified AI revision prompt — stored in shared `~/.md-word-preview/figure-tags.json` & `block-tags.json` (with cross-process file locking) and synced live via SSE & MCP.
-- **Native Markdown (`.md`) & LaTeX (`.tex`) Editing**: Lossless line-level LaTeX block editor (`tex-parser.js`) supporting `\section`, auto-numbered `equation`/`align`/`gather`, extensionless `\includegraphics`, `booktabs` tables, `abstract`, lists, `\cite`/`\eqref`, and full out-of-band figure/paragraph tag + MCP parity with zero compile wait.
-- **Multi-Backend Real Document Preview & `.docx` Export**: Uses Microsoft Word COM on Windows and `LibreOffice + PyMuPDF` on macOS/Linux; for `.tex`, compiles native PDF safely via `XeLaTeX`/`pdfLaTeX` (`-no-shell-escape`) when installed or automatically falls back to `Pandoc (-f latex -t docx)` — enabling one-click `.tex` → `.docx` export.
+- **Surgical OOXML Word (`.docx`) Editing & Format-Locked Writing**: Edit `.docx` headings, paragraphs, lists, and tables directly in-place (`core/engine/docx_bridge.py`) while 100% preserving headers, footers, TOC (`<w:sdt>`), section breaks, bookmarks, and native Word OMML equations (rendered in Cambria Math). Focus solely on content and semantic roles while locking formatting to your university/journal spec — with one-click full-document format application and byte-exact binary rollback.
+- **Direct Word & Journal LaTeX Template Import + Built-in Defaults**: Paste text rules, import official `.docx` templates (auto-extracting margins, fonts, spacing, and headings), or import journal LaTeX `.tex`/`.cls`/`.zip` templates (auto-detecting class, twocolumn, margins, and exporting Markdown into the template). When no template is required, built-in Chinese thesis and English academic journal defaults work out of the box.
+- **Native Markdown (`.md`) & LaTeX (`.tex`) Editing**: Lossless line-level LaTeX block editor (`tex-parser.js`) + offline `Temml 0.14.1` (`Cambria Math`) & `KaTeX 0.16.22` fallback with zero compile wait.
+- **Conflict-Safe AI Co-Editing, Pre-AI Auto-Backup & 10-Tool MCP**: Auto-reloads external edits within 1.2s, auto-pins pre-AI snapshots (text + binary `.docx`) into `~/.md-word-preview/history/`, supports out-of-band figure & paragraph revision tags, and exposes 10 stdio MCP tools including `read_docx_blocks`, `patch_docx_block`, and `apply_format_spec_to_docx` so AI agents can edit `.docx` chapters safely without breaking templates.
 
 ### Requirements
 - **Paper Edit Mode (math, visual A4 pagination, auto-save, figure & paragraph tags, MCP)**: **Node.js ≥ 18.17** only (zero npm runtime deps, zero Python/Office needed; building `.vsix` from source uses Python `zipfile`).
@@ -161,7 +159,7 @@ A local-first Markdown-to-Word live paper editor & sidebar companion for **VS Co
    Download prebuilt `md-word-preview-*.vsix` from [GitHub Releases](https://github.com/flycloudW/md-word-preview/releases), or build locally:
    ```bash
    npm run build:vsix
-   code --install-extension dist/md-word-preview-2.1.0.vsix
+   code --install-extension dist/md-word-preview-2.2.0.vsix
    ```
    Open **Word 论文预览** in the Activity Bar and drag it into the **Secondary Side Bar** (auto-follows active `.md` files).
 2. **OpenAI Codex (In-App Browser Side Pane + MCP)**:

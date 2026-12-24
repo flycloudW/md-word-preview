@@ -9,9 +9,9 @@ import {
   CORE_DIR, ENGINE_DIR, atomicWriteFileSync, detectCapabilities, detectPython,
   openFileWithSystem, resolveDataDir, resolveDataPaths,
 } from './env.mjs';
-import { cleanAssetRelPath, withFileLock } from './figure-tags.mjs';
+import { cleanAssetRelPath, isDocxPath, withFileLock } from './figure-tags.mjs';
 
-const BUILTIN_IDS = new Set(['cn-thesis', 'cn-thesis-20pt', 'clean-report']);
+const BUILTIN_IDS = new Set(['cn-thesis', 'cn-thesis-20pt', 'clean-report', 'academic-en-default']);
 const ALLOWED_SPEC_KEYS = new Set([
   'name', 'description',
   'margin_top_cm', 'margin_bottom_cm', 'margin_left_cm', 'margin_right_cm',
@@ -61,6 +61,18 @@ const BUILTIN_JSON_SPECS = [
     h1: { font_cn: 'Microsoft YaHei', font_en: 'Calibri', size_pt: 16.0, bold: true, align: 'left', space_before_pt: 14.0, space_after_pt: 8.0 },
     h2: { font_cn: 'Microsoft YaHei', font_en: 'Calibri', size_pt: 13.0, bold: true, align: 'left', space_before_pt: 10.0, space_after_pt: 6.0 },
     h3: { font_cn: 'Microsoft YaHei', font_en: 'Calibri', size_pt: 11.5, bold: true, align: 'left', space_before_pt: 6.0, space_after_pt: 4.0 },
+  },
+  {
+    ...BASE_SPEC,
+    id: 'academic-en-default',
+    name: '通用英文期刊论文默认（无模板开箱版）',
+    description: '无学校/期刊模板时的默认英文学术规范：A4、2.0cm 边距、Times New Roman 10.5pt、1.15 倍行距、无缩进、三线表',
+    margin_top_cm: 2.0, margin_bottom_cm: 2.0, margin_left_cm: 2.0, margin_right_cm: 2.0,
+    body_font_cn: 'SimSun', body_font_en: 'Times New Roman', body_size_pt: 10.5,
+    line_spacing_type: 'multiple', line_spacing_val: 1.15, first_line_indent_chars: 0.0, space_after_pt: 4.0,
+    h1: { font_cn: 'SimHei', font_en: 'Times New Roman', size_pt: 14.0, bold: true, align: 'left', space_before_pt: 12.0, space_after_pt: 6.0 },
+    h2: { font_cn: 'SimHei', font_en: 'Times New Roman', size_pt: 12.0, bold: true, align: 'left', space_before_pt: 10.0, space_after_pt: 4.0 },
+    h3: { font_cn: 'SimHei', font_en: 'Times New Roman', size_pt: 10.5, bold: true, align: 'left', space_before_pt: 6.0, space_after_pt: 3.0 },
   },
 ];
 
@@ -192,7 +204,12 @@ export function createBridge({ dataDir = '', pythonOverride = '', renderBackend 
         if (code !== 0) {
           try {
             const parsed = JSON.parse(stdout);
-            if (parsed && parsed.error) return rejectPromise(new Error(parsed.error));
+            if (parsed && parsed.error) {
+              const e = new Error(parsed.error);
+              if (parsed.locked) e.statusCode = 423;
+              if (parsed.conflict) { e.statusCode = 409; e.data = parsed; }
+              return rejectPromise(e);
+            }
           } catch {}
           return rejectPromise(new Error(stderr || stdout || `python exited with ${code}`));
         }
@@ -333,12 +350,76 @@ export function createBridge({ dataDir = '', pythonOverride = '', renderBackend 
     return { ...meta, builtin: false, hasDocx: true };
   }
 
+  async function importLatexPreset({ name, description, sourcePath, fileName, base64Data }) {
+    const label = String(name || '').trim() || (fileName ? basename(fileName, extname(fileName)) : (sourcePath ? basename(sourcePath, extname(sourcePath)) : ''));
+    if (!label) throw new Error('请填写 LaTeX 期刊模板名称');
+    const id = slugifyId(label);
+    const tplDir = join(paths.presetsDir, `${id}_tex`);
+    let srcFile = '';
+    let tmpDir = '';
+    try {
+      if (base64Data) {
+        const cleanExt = extname(String(fileName || '.tex')).toLowerCase();
+        if (!['.tex', '.cls', '.sty', '.zip'].includes(cleanExt)) {
+          throw new Error(`仅支持 .tex / .cls / .zip 模板文件（收到: ${cleanExt}）`);
+        }
+        tmpDir = mkdtempSync(join(paths.cacheDir, 'tex_imp_'));
+        srcFile = join(tmpDir, `upload${cleanExt}`);
+        atomicWriteFileSync(srcFile, Buffer.from(base64Data, 'base64'), null);
+      } else if (sourcePath) {
+        srcFile = resolve(sourcePath);
+        if (!existsSync(srcFile)) throw new Error(`找不到 LaTeX 模板文件: ${srcFile}`);
+      } else {
+        throw new Error('请上传或填写本地 .tex / .cls / .zip 模板路径');
+      }
+      const parsed = await runPython('latex_template.py', ['import', srcFile, tplDir, label]);
+      const meta = {
+        ...BASE_SPEC,
+        ...(parsed.spec || {}),
+        id,
+        name: label,
+        description: String(description || (parsed.spec && parsed.spec.description) || '导入自期刊 LaTeX 模板').trim(),
+        kind: 'latex',
+        latexMeta: parsed.latexMeta || {},
+        matched_notes: parsed.matched_notes || [],
+      };
+      atomicWriteFileSync(join(paths.presetsDir, `${id}.json`), JSON.stringify(meta, null, 2), 'utf8');
+      return { ...meta, builtin: false, hasDocx: false };
+    } finally {
+      if (tmpDir) { try { rmSync(tmpDir, { recursive: true, force: true }); } catch {} }
+    }
+  }
+
+  async function exportTexFile({ mdPath, presetId, exportPath }) {
+    const absMd = resolve(mdPath);
+    const target = exportPath
+      ? resolve(exportPath)
+      : join(dirname(absMd), `${basename(absMd, extname(absMd))}.tex`);
+    if (extname(target).toLowerCase() !== '.tex') {
+      throw Object.assign(new Error('导出目标路径必须以 .tex 结尾'), { statusCode: 400 });
+    }
+    const presets = listPresets();
+    const preset = presets.find((p) => p.id === presetId) || presets[0] || BASE_SPEC;
+    const tplDir = (preset && preset.kind === 'latex') ? join(paths.presetsDir, `${preset.id}_tex`) : '';
+    const mainRel = (preset && preset.latexMeta && preset.latexMeta.mainTex) || '';
+    return runPython('latex_template.py', ['export-md'], JSON.stringify({
+      md_path: absMd,
+      out_tex_path: target,
+      template_dir: tplDir && existsSync(tplDir) ? tplDir : '',
+      main_tex_rel: mainRel,
+      spec: preset,
+    }));
+  }
+
   function deletePreset(id) {
-    const safe = String(id || '').replace(/[^a-zA-Z0-9_\u4e00-\u9fa5-]/g, '');
-    if (!safe) throw Object.assign(new Error('非法预设 ID'), { statusCode: 400 });
+    const safe = String(id || '').trim();
+    if (!/^[a-zA-Z0-9_\u4e00-\u9fa5-]{1,64}$/.test(safe)) {
+      throw Object.assign(new Error('非法预设 ID'), { statusCode: 400 });
+    }
     if (BUILTIN_IDS.has(safe.toLowerCase())) throw Object.assign(new Error('内置预设不可删除'), { statusCode: 400 });
     rmSync(join(paths.presetsDir, `${safe}.json`), { force: true });
     rmSync(join(paths.presetsDir, `${safe}.docx`), { force: true });
+    rmSync(join(paths.presetsDir, `${safe}_tex`), { recursive: true, force: true });
     return { ok: true, id: safe };
   }
 
@@ -366,7 +447,7 @@ export function createBridge({ dataDir = '', pythonOverride = '', renderBackend 
           if (depth < 4 && !SKIP_DIRS.has(ent.name) && !ent.name.startsWith('.')) {
             queue.push({ dir: full, depth: depth + 1 });
           }
-        } else if (ent.isFile() && /\.(md|markdown|tex)$/i.test(ent.name)) {
+        } else if (ent.isFile() && /\.(md|markdown|tex|docx)$/i.test(ent.name) && !ent.name.startsWith('~$')) {
           const key = process.platform === 'linux' ? full : full.toLowerCase();
           if (seen.has(key)) continue;
           seen.add(key);
@@ -408,15 +489,18 @@ export function createBridge({ dataDir = '', pythonOverride = '', renderBackend 
 
     const refDocx = join(paths.presetsDir, `${preset.id}.docx`);
     const mdBuf = readFileSync(absMd);
-    const mdText = mdBuf.toString('utf8');
-    const baseDir = dirname(absMd);
+    const isDocx = isDocxPath(absMd);
     const imgParts = [];
-    for (const rel of extractMarkdownImageRefs(mdText)) {
-      try {
-        const ist = statSync(resolveResourceCandidate(baseDir, rel));
-        imgParts.push(`${rel}:${Math.round(ist.mtimeMs)}:${ist.size}`);
-      } catch {
-        imgParts.push(`${rel}:0:0`);
+    if (!isDocx) {
+      const mdText = mdBuf.toString('utf8');
+      const baseDir = dirname(absMd);
+      for (const rel of extractMarkdownImageRefs(mdText)) {
+        try {
+          const ist = statSync(resolveResourceCandidate(baseDir, rel));
+          imgParts.push(`${rel}:${Math.round(ist.mtimeMs)}:${ist.size}`);
+        } catch {
+          imgParts.push(`${rel}:0:0`);
+        }
       }
     }
     const stampTarget = preset.builder_script ? preset.builder_script : refDocx;
@@ -466,9 +550,13 @@ export function createBridge({ dataDir = '', pythonOverride = '', renderBackend 
 
   async function exportDocxFile({ mdPath, presetId, exportPath, openInWord = false }) {
     const absMd = resolve(mdPath);
+    if (isDocxPath(absMd) && !exportPath && openInWord) {
+      const opened = openFileWithSystem(absMd);
+      return { ok: true, docx_path: absMd, opened, timings_ms: { total: 0 } };
+    }
     const target = exportPath
       ? resolve(exportPath)
-      : join(dirname(absMd), `${basename(absMd, extname(absMd))}.docx`);
+      : join(dirname(absMd), `${basename(absMd, extname(absMd))}${isDocxPath(absMd) ? '_副本' : ''}.docx`);
     if (extname(target).toLowerCase() !== '.docx') {
       throw Object.assign(new Error('导出目标路径必须以 .docx 结尾'), { statusCode: 400 });
     }
@@ -562,7 +650,7 @@ export function createBridge({ dataDir = '', pythonOverride = '', renderBackend 
 
   return {
     paths, getCapabilities, runPython, ensureInit, loadState, saveState,
-    listPresets, saveSpecPreset, importDocxPreset, deletePreset,
-    scanMarkdownFiles, renderWithCache, exportDocxFile, resolveDroppedTarget,
+    listPresets, saveSpecPreset, importDocxPreset, importLatexPreset, deletePreset,
+    scanMarkdownFiles, renderWithCache, exportDocxFile, exportTexFile, resolveDroppedTarget,
   };
 }

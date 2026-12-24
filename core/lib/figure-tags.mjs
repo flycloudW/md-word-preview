@@ -4,13 +4,27 @@ import { basename, dirname, extname, relative, resolve } from 'node:path';
 import { atomicWriteFileSync } from './env.mjs';
 
 export const ALLOWED_TEXT_EXTS = new Set(['.md', '.markdown', '.txt', '.tex']);
+export const ALLOWED_DOC_EXTS = new Set(['.md', '.markdown', '.txt', '.tex', '.docx']);
 export const VALID_TAG_STATUSES = new Set(['todo', 'doing', 'done', 'none']);
+
+export function isDocxPath(p) {
+  return extname(String(p || '')).toLowerCase() === '.docx';
+}
 
 export function assertTextPath(p) {
   const abs = resolve(String(p || ''));
   const ext = extname(abs).toLowerCase();
   if (!ALLOWED_TEXT_EXTS.has(ext)) {
     throw Object.assign(new Error('仅允许读写 .md / .markdown / .tex / .txt 文本文件'), { statusCode: 400 });
+  }
+  return abs;
+}
+
+export function assertDocPath(p) {
+  const abs = resolve(String(p || ''));
+  const ext = extname(abs).toLowerCase();
+  if (!ALLOWED_DOC_EXTS.has(ext)) {
+    throw Object.assign(new Error('仅允许操作 .md / .markdown / .tex / .txt / .docx 文档文件'), { statusCode: 400 });
   }
   return abs;
 }
@@ -137,9 +151,13 @@ export function withFileLock(storePath, fn, timeoutMs = 10000) {
 const PROBE_FIG_EXTS = ['', '.png', '.svg', '.jpg', '.jpeg', '.webp', '.gif', '.bmp'];
 
 export function resolveFigureAbs(mdPath, relSrc, { alreadyDecoded = false } = {}) {
-  const baseAbs = assertTextPath(mdPath);
+  const baseAbs = assertDocPath(mdPath);
   const rel = cleanAssetRelPath(relSrc, { alreadyDecoded });
   if (!rel) throw Object.assign(new Error('缺少图片路径'), { statusCode: 400 });
+  if (isDocxPath(baseAbs)) {
+    const cleanRel = rel.replace(/\\/g, '/').replace(/^\.\//, '');
+    return { baseAbs, rel: cleanRel, absPath: `${baseAbs}#${cleanRel}` };
+  }
   const baseDir = dirname(baseAbs);
   const hasExt = /\.(?:png|jpe?g|gif|webp|svg|bmp)$/i.test(rel);
   let absPath = resolve(baseDir, rel);
@@ -162,15 +180,16 @@ export function buildRelMapForFile(mdPath, allTags) {
   const mdKey = normPathKey(mdPath);
   for (const [key, item] of Object.entries(allTags || {})) {
     if (!item || !item.absPath) continue;
+    if (item.mdPath && normPathKey(item.mdPath) === mdKey && item.relSrc) {
+      const storedRel = String(item.relSrc).replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+      byRel[storedRel] = { ...item, key };
+    }
+    if (String(item.absPath).includes('#')) continue;
     const relPosix = relative(baseDir, item.absPath).replace(/\\/g, '/');
     const relLow = relPosix.toLowerCase();
     byRel[relLow] = { ...item, key };
     const noExt = relLow.replace(/\.(?:png|jpe?g|gif|webp|svg|bmp)$/i, '');
     if (noExt && noExt !== relLow && !byRel[noExt]) byRel[noExt] = { ...item, key };
-    if (item.relSrc && item.mdPath && normPathKey(item.mdPath) === mdKey) {
-      const storedRel = String(item.relSrc).replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
-      byRel[storedRel] = { ...item, key };
-    }
   }
   return byRel;
 }

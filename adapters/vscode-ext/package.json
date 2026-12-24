@@ -1,8 +1,8 @@
 {
   "name": "md-word-preview",
   "displayName": "Word 论文预览 (MD Word Preview)",
-  "description": "跨平台 Markdown / LaTeX (.tex) 仿 Word 纸面实时编辑与真文档排版侧栏（Temml Cambria Math 离线公式、插图与段落修改标签、Word/LibreOffice/XeLaTeX 多后端、MCP 联动）。",
-  "version": "2.1.0",
+  "description": "跨平台 Markdown / LaTeX (.tex) / Word (.docx) 按规范锁定格式实时论文侧栏（OOXML 手术刀直改、期刊 LaTeX 模板导入、Temml Cambria Math 离线公式、图/段标签、MCP 联动）。",
+  "version": "2.2.0",
   "license": "LicenseRef-MITNC-1.0",
   "publisher": "md-word-preview",
   "engines": {
@@ -52,7 +52,7 @@
     "commands": [
       {
         "command": "mdWordPreview.openCurrentFile",
-        "title": "在 Word 论文侧栏中打开当前 Markdown / LaTeX",
+        "title": "在 Word 论文侧栏中打开 (.md / .tex / .docx)",
         "icon": "$(book)"
       },
       {
@@ -71,6 +71,13 @@
         {
           "command": "mdWordPreview.openCurrentFile",
           "when": "editorLangId == markdown || editorLangId == latex || editorLangId == tex",
+          "group": "navigation"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "mdWordPreview.openCurrentFile",
+          "when": "resourceExtname == .md || resourceExtname == .markdown || resourceExtname == .tex || resourceExtname == .docx",
           "group": "navigation"
         }
       ],

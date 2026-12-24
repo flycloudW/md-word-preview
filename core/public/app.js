@@ -3,6 +3,8 @@
 
   const state = {
     filePath: '',
+    docKind: 'md',
+    docxLockSpec: true,
     eol: '\n',
     mtimeMs: 0,
     contentHash: '',
@@ -190,6 +192,18 @@
     }
   }
 
+  function syncDocxUiBar() {
+    const isDocx = state.docKind === 'docx';
+    if ($('docxFormatBar')) $('docxFormatBar').classList.toggle('hidden', !isDocx);
+    if ($('btnExportTex')) $('btnExportTex').classList.toggle('hidden', state.docKind !== 'md');
+    if ($('mdEditor')) $('mdEditor').readOnly = isDocx;
+    if ($('paperHintFoot')) {
+      $('paperHintFoot').textContent = isDocx
+        ? '点击任意段落/标题/表格原地改写（按所选学校规范锁定格式） · 公式/目录/域代码自动保护 · 改前自动进历史时光机'
+        : '点击任意段落/公式/表格原地编辑 · Ctrl+S 保存 · 改完实时同步原文件';
+    }
+  }
+
   function setMode(mode) {
     if (state.mode === 'paper' && mode !== 'paper' && paperEditor) paperEditor.commitActive(false);
     state.mode = mode;
@@ -200,7 +214,7 @@
     $('btnModePaper').classList.toggle('active', mode === 'paper');
     $('btnModeEdit').classList.toggle('active', mode === 'edit');
     $('btnModePreview').classList.toggle('active', mode === 'preview');
-    if (mode === 'paper' && paperEditor && state.filePath) {
+    if (mode === 'paper' && paperEditor && state.filePath && state.docKind !== 'docx') {
       paperEditor.syncFromSource(restoreEol($('mdEditor').value), { nextPath: state.filePath, preset: getActivePreset() });
       updateMeta();
     }
@@ -212,7 +226,7 @@
     for (const p of state.presets) {
       const opt = document.createElement('option');
       opt.value = p.id;
-      opt.textContent = p.kind === 'docx' ? `[模板] ${p.name}` : p.name;
+      opt.textContent = p.kind === 'docx' ? `[Word模板] ${p.name}` : (p.kind === 'latex' ? `[LaTeX模板] ${p.name}` : p.name);
       opt.title = p.description || p.name;
       sel.appendChild(opt);
     }
@@ -304,28 +318,32 @@
       }
       const data = await api(`/api/file?path=${encodeURIComponent(p)}`);
       if (mySeq !== fileSessionSeq) return;
-    let content = data.content;
+    const isDocx = data.docKind === 'docx' || /\.docx$/i.test(data.path);
+    let content = data.content || '';
     let recovered = false;
     let recoveredNeedsManualSave = false;
-    try {
-      const rawDraft = localStorage.getItem(draftKey(data.path));
-      if (rawDraft) {
-        const d = JSON.parse(rawDraft);
-        if (d && typeof d.content === 'string' && d.savedAt > data.mtimeMs + 100 && d.content !== data.content) {
-          if (!d.baseHash || d.baseHash === data.contentHash) {
-            content = d.content;
-            recovered = true;
+    if (!isDocx) {
+      try {
+        const rawDraft = localStorage.getItem(draftKey(data.path));
+        if (rawDraft) {
+          const d = JSON.parse(rawDraft);
+          if (d && typeof d.content === 'string' && d.savedAt > data.mtimeMs + 100 && d.content !== data.content) {
+            if (!d.baseHash || d.baseHash === data.contentHash) {
+              content = d.content;
+              recovered = true;
+            } else {
+              recoveredNeedsManualSave = true;
+            }
           } else {
-            recoveredNeedsManualSave = true;
+            clearShadowDraft(data.path);
           }
-        } else {
-          clearShadowDraft(data.path);
         }
-      }
-    } catch {}
+      } catch {}
+    }
 
     state.filePath = data.path;
-    state.eol = data.content.includes('\r\n') ? '\r\n' : '\n';
+    state.docKind = isDocx ? 'docx' : (data.docKind || (/\.tex$/i.test(data.path) ? 'tex' : 'md'));
+    state.eol = content.includes('\r\n') ? '\r\n' : '\n';
     state.mtimeMs = data.mtimeMs;
     state.contentHash = data.contentHash || '';
     state.assetsStamp = data.assetsStamp || '';
@@ -334,14 +352,19 @@
     if (data.bootId) state.bootId = data.bootId;
     if (data.assetVersion) state.assetVersion = data.assetVersion;
     state.dirty = recovered;
-    lastSavedContent = data.content;
+    lastSavedContent = data.content || '';
     $('filePathInput').value = data.path;
     $('fileNameLabel').textContent = baseName(data.path);
     $('fileNameLabel').title = data.path;
     $('mdEditor').value = content;
     $('pathInputBar').classList.add('hidden');
+    syncDocxUiBar();
     if (paperEditor) {
-      paperEditor.syncFromSource(content, { nextPath: data.path, preset: getActivePreset() });
+      if (isDocx && data.docx) {
+        paperEditor.syncFromDocx(data.docx, { nextPath: data.path, preset: getActivePreset() });
+      } else {
+        paperEditor.syncFromSource(content, { nextPath: data.path, preset: getActivePreset() });
+      }
       loadFigureTagsForFile(data.path, mySeq).catch(() => {});
       loadBlockTagsForFile(data.path, mySeq).catch(() => {});
     }
@@ -376,7 +399,12 @@
   let conflictForceArmedUntil = 0;
 
   async function saveFile({ silent = false, keepEditing = false, force = false } = {}) {
-    if (!state.filePath) { if (!silent) toast('请先打开一个 Markdown 文件', true); return false; }
+    if (!state.filePath) { if (!silent) toast('请先打开一个文档文件', true); return false; }
+    if (state.docKind === 'docx') {
+      if (paperEditor && paperEditor.isEditing()) paperEditor.commitActive(false);
+      else if (!silent) toast('Word 改动已实时原子写入原 .docx');
+      return true;
+    }
     clearTimeout(autoSaveTimer);
     if (!keepEditing && paperEditor && paperEditor.isEditing()) {
       paperEditor.commitActive(false, { skipAutoSave: true });
@@ -486,6 +514,119 @@
     return activeSavePromise;
   }
 
+  let docxPatchChain = Promise.resolve();
+  let docxPatchBusy = 0;
+
+  function handleDocxPatch(req) {
+    const job = docxPatchChain.then(() => runDocxPatchNow(req));
+    docxPatchChain = job.catch(() => {});
+    return job;
+  }
+
+  async function runDocxPatchNow(req) {
+    if (!state.filePath || state.docKind !== 'docx') return;
+    const targetPath = state.filePath;
+    const mySeq = fileSessionSeq;
+    docxPatchBusy++;
+    try {
+      let curHash = state.contentHash;
+      if (req.op === 'insert_after' && req.updateCurrent) {
+        const pre = await api('/api/docx/patch', {
+          method: 'POST',
+          body: {
+            path: targetPath, baseHash: curHash, op: 'update', bodyIndex: req.bodyIndex,
+            text: req.updateCurrent.text, role: req.updateCurrent.role,
+            presetId: state.presetId, enforceSpec: state.docxLockSpec,
+          },
+        });
+        curHash = pre.contentHash || curHash;
+      }
+      const res = await api('/api/docx/patch', {
+        method: 'POST',
+        body: {
+          path: targetPath, baseHash: curHash, op: req.op || 'update', bodyIndex: req.bodyIndex,
+          text: req.text, rows: req.rows, role: req.role || '',
+          presetId: state.presetId, enforceSpec: state.docxLockSpec,
+        },
+      });
+      if (mySeq !== fileSessionSeq || !isSameFilePath(targetPath, state.filePath)) return;
+      state.mtimeMs = res.mtimeMs;
+      state.contentHash = res.contentHash || '';
+      state.assetsStamp = res.assetsStamp || state.assetsStamp;
+      lastSavedContent = res.content || '';
+      $('mdEditor').value = res.content || '';
+      if (historyPanel && res.historyCount !== undefined) historyPanel.updateBadge(res.historyCount);
+      if (paperEditor && res.docx) {
+        paperEditor.syncFromDocx(res.docx, {
+          nextPath: targetPath, preset: getActivePreset(),
+          reopenBodyIndex: req.reopenNext ? (req.bodyIndex + 1) : -1,
+        });
+        loadFigureTagsForFile(targetPath, mySeq).catch(() => {});
+        loadBlockTagsForFile(targetPath, mySeq).catch(() => {});
+      }
+      updateMeta();
+      const opLabel = req.op === 'delete' ? '已删除该块' : (req.op === 'insert_after' ? '已按当前格式插入新段' : '已无损写回原 .docx');
+      toast(opLabel);
+    } catch (err) {
+      if (err.status === 409) {
+        toast('检测到外部或 AI 刚更新了 .docx，已刷新最新版本（原版已在历史时光机备份）', true);
+        openFile(targetPath, false).catch(() => {});
+      } else {
+        toast(`保存 Word 失败: ${err.message}`, true);
+      }
+    } finally {
+      docxPatchBusy = Math.max(0, docxPatchBusy - 1);
+    }
+  }
+
+  async function applyCurrentSpecToDocx() {
+    if (!state.filePath || state.docKind !== 'docx') return;
+    if (paperEditor && paperEditor.isEditing()) paperEditor.commitActive(false);
+    await docxPatchChain.catch(() => {});
+    const preset = getActivePreset();
+    toast(`正在按「${(preset && preset.name) || '当前规范'}」无损排版全篇 Word…`);
+    docxPatchBusy++;
+    try {
+      const res = await api('/api/docx/apply-spec', {
+        method: 'POST',
+        body: { path: state.filePath, baseHash: state.contentHash || undefined, presetId: state.presetId },
+      });
+      state.mtimeMs = res.mtimeMs;
+      state.contentHash = res.contentHash || '';
+      state.assetsStamp = res.assetsStamp || state.assetsStamp;
+      lastSavedContent = res.content || '';
+      $('mdEditor').value = res.content || '';
+      if (historyPanel && res.historyCount !== undefined) historyPanel.updateBadge(res.historyCount);
+      if (paperEditor && res.docx) {
+        paperEditor.syncFromDocx(res.docx, { nextPath: state.filePath, preset: getActivePreset(), highlightChanges: true });
+      }
+      updateMeta();
+      toast(`已按「${res.presetName}」排版 ${res.formattedParagraphs || 0} 段 / ${res.formattedTables || 0} 表（原版已自动备份至历史）`);
+    } catch (err) {
+      toast(`套用格式失败: ${err.message}`, true);
+    } finally {
+      docxPatchBusy = Math.max(0, docxPatchBusy - 1);
+    }
+  }
+
+  async function extractCurrentDocxSpec() {
+    if (!state.filePath || state.docKind !== 'docx') return;
+    toast('正在从当前 Word 提取页边距、字体与标题规范…');
+    try {
+      const res = await api('/api/docx/extract-spec', {
+        method: 'POST',
+        body: { path: state.filePath, saveAsPreset: true },
+      });
+      if (res.presets) state.presets = res.presets;
+      if (res.preset) state.presetId = res.preset.id;
+      renderPresetOptions();
+      if (paperEditor) paperEditor.applyPreset(getActivePreset());
+      toast(`已提取并切换为规范「${res.preset ? res.preset.name : ''}」`);
+    } catch (err) {
+      toast(`提取规范失败: ${err.message}`, true);
+    }
+  }
+
   function applyZoom() {
     $('zoomLabel').textContent = state.zoomMode === 'fit' ? '适宽' : `${state.zoomPct}%`;
     document.querySelectorAll('.page-img').forEach((img) => {
@@ -588,6 +729,24 @@
     }
   }
 
+  async function doExportTex() {
+    if (!state.filePath || state.docKind !== 'md') return toast('仅 Markdown 文件支持一键导出为 .tex', true);
+    if (state.dirty) {
+      const savedOk = await saveFile({ silent: true, keepEditing: false });
+      if (!savedOk) return;
+    }
+    toast('正在按当前期刊模板（或默认规范）导出 .tex…');
+    try {
+      const res = await api('/api/export-tex', {
+        method: 'POST',
+        body: { path: state.filePath, presetId: state.presetId },
+      });
+      toast(`已导出 ${baseName(res.tex_path)}（模板：${res.used_template}）`);
+    } catch (err) {
+      toast(`导出 .tex 失败: ${err.message}`, true);
+    }
+  }
+
   async function doExport(openInWord) {
     if (!state.filePath) return toast('请先打开一个 .md 文件', true);
     if (state.dirty) {
@@ -616,7 +775,7 @@
   let lastConflictDiskHash = '';
 
   async function syncExternalChanges() {
-    if (syncingExternal || reloadScheduled || state.rendering || activeSavePromise || openingFileTarget) return;
+    if (syncingExternal || reloadScheduled || state.rendering || activeSavePromise || openingFileTarget || docxPatchBusy > 0) return;
     syncingExternal = true;
     const mySeq = fileSessionSeq;
     const targetPath = state.filePath;
@@ -656,6 +815,35 @@
         clearTimeout(autoSaveTimer);
         const f = await api(`/api/file?path=${encodeURIComponent(targetPath)}`);
         if (mySeq !== fileSessionSeq || !isSameFilePath(targetPath, state.filePath)) return;
+        if (state.docKind === 'docx' || f.docKind === 'docx') {
+          if (paperEditor && paperEditor.isEditing()) {
+            if (lastConflictDiskHash !== f.contentHash) {
+              lastConflictDiskHash = f.contentHash || '';
+              toast('检测到外部或 AI 更新了 .docx：当前编辑不会被强行覆盖（历史版本已自动备份）', true);
+            }
+            return;
+          }
+          state.mtimeMs = f.mtimeMs;
+          state.contentHash = f.contentHash || '';
+          state.assetsStamp = f.assetsStamp || state.assetsStamp;
+          state.tagsStamp = f.tagsStamp || state.tagsStamp;
+          if (historyPanel && f.historyCount !== undefined) {
+            historyPanel.updateBadge(f.historyCount);
+            if (historyPanel.isOpen && historyPanel.isOpen()) historyPanel.reload().catch(() => {});
+          }
+          lastSavedContent = f.content || '';
+          lastConflictDiskHash = '';
+          $('mdEditor').value = f.content || '';
+          if (paperEditor && f.docx) {
+            paperEditor.syncFromDocx(f.docx, { nextPath: state.filePath, preset: getActivePreset(), highlightChanges: true });
+          }
+          loadFigureTagsForFile(state.filePath, mySeq).catch(() => {});
+          loadBlockTagsForFile(state.filePath, mySeq).catch(() => {});
+          updateMeta();
+          if (state.mode === 'preview') await renderPreview(false);
+          else toast('已自动同步 AI / 外部最新 Word 修改');
+          return;
+        }
         const hasLocal = state.dirty || (paperEditor && paperEditor.isEditing() && getLiveFullText() !== lastSavedContent);
         if (!hasLocal) {
           state.mtimeMs = f.mtimeMs;
@@ -672,8 +860,12 @@
           clearShadowDraft();
           $('mdEditor').value = f.content;
           if (paperEditor) {
-            paperEditor.syncFromSource(f.content, { nextPath: state.filePath, preset: getActivePreset(), highlightChanges: true });
-            paperEditor.refreshImages();
+            if (f.docKind === 'docx' && f.docx) {
+              paperEditor.syncFromDocx(f.docx, { nextPath: state.filePath, preset: getActivePreset(), highlightChanges: true });
+            } else {
+              paperEditor.syncFromSource(f.content, { nextPath: state.filePath, preset: getActivePreset(), highlightChanges: true });
+              paperEditor.refreshImages();
+            }
           }
           loadFigureTagsForFile(state.filePath, mySeq).catch(() => {});
           loadBlockTagsForFile(state.filePath, mySeq).catch(() => {});
@@ -897,7 +1089,11 @@
     $('btnForceRender').onclick = () => renderPreview(true);
     $('btnSave').onclick = () => saveFile().catch((e) => toast(e.message, true));
     if ($('btnHistory')) $('btnHistory').onclick = () => historyPanel && historyPanel.open();
+    if ($('chkDocxLockSpec')) $('chkDocxLockSpec').onchange = () => { state.docxLockSpec = Boolean($('chkDocxLockSpec').checked); };
+    if ($('btnDocxApplySpec')) $('btnDocxApplySpec').onclick = () => applyCurrentSpecToDocx();
+    if ($('btnDocxExtractSpec')) $('btnDocxExtractSpec').onclick = () => extractCurrentDocxSpec();
     $('btnExportDocx').onclick = () => doExport(false);
+    if ($('btnExportTex')) $('btnExportTex').onclick = () => doExportTex();
     $('btnOpenWord').onclick = () => doExport(true);
 
     $('btnTogglePathEdit').onclick = () => {
@@ -993,14 +1189,17 @@
       m.addEventListener('click', (e) => { if (e.target === m) m.classList.add('hidden'); });
     });
 
-    $('tabSpecMode').onclick = () => {
-      $('tabSpecMode').classList.add('active'); $('tabDocxMode').classList.remove('active');
-      $('panelSpecMode').classList.remove('hidden'); $('panelDocxMode').classList.add('hidden');
+    const switchFormatTab = (mode) => {
+      $('tabSpecMode').classList.toggle('active', mode === 'spec');
+      $('tabDocxMode').classList.toggle('active', mode === 'docx');
+      if ($('tabLatexMode')) $('tabLatexMode').classList.toggle('active', mode === 'latex');
+      $('panelSpecMode').classList.toggle('hidden', mode !== 'spec');
+      $('panelDocxMode').classList.toggle('hidden', mode !== 'docx');
+      if ($('panelLatexMode')) $('panelLatexMode').classList.toggle('hidden', mode !== 'latex');
     };
-    $('tabDocxMode').onclick = () => {
-      $('tabDocxMode').classList.add('active'); $('tabSpecMode').classList.remove('active');
-      $('panelDocxMode').classList.remove('hidden'); $('panelSpecMode').classList.add('hidden');
-    };
+    $('tabSpecMode').onclick = () => switchFormatTab('spec');
+    $('tabDocxMode').onclick = () => switchFormatTab('docx');
+    if ($('tabLatexMode')) $('tabLatexMode').onclick = () => switchFormatTab('latex');
 
     $('btnFillSample').onclick = () => {
       $('specName').value = '工科硕士论文规范（示例）';
@@ -1051,11 +1250,43 @@
         state.presets = res.presets;
         state.presetId = res.preset.id;
         renderPresetOptions();
+        if (paperEditor) paperEditor.applyPreset(getActivePreset());
         $('formatModal').classList.add('hidden');
-        toast(`已导入模板「${res.preset.name}」`);
+        const notes = res.preset && Array.isArray(res.preset.matched_notes) && res.preset.matched_notes.length
+          ? `（已提取：${res.preset.matched_notes.slice(0, 2).join(' · ')}）` : '';
+        toast(`已导入 Word 模板「${res.preset.name}」${notes}`);
         if (state.filePath && state.mode === 'preview') renderPreview(false);
       } catch (err) { toast(`导入失败: ${err.message}`, true); }
     };
+
+    if ($('btnSaveLatexPreset')) {
+      $('btnSaveLatexPreset').onclick = async () => {
+        try {
+          const file = $('latexFileUpload').files && $('latexFileUpload').files[0];
+          const sourcePath = $('latexPathInput').value.trim();
+          const name = $('latexPresetName').value.trim() || (file ? file.name.replace(/\.[^.]+$/, '') : '');
+          const base64Data = file ? await fileToBase64(file) : '';
+          const res = await api('/api/presets/import-latex', {
+            method: 'POST',
+            body: {
+              name,
+              description: $('latexPresetDesc').value.trim(),
+              sourcePath,
+              fileName: file ? file.name : '',
+              base64Data,
+            },
+          });
+          state.presets = res.presets;
+          state.presetId = res.preset.id;
+          renderPresetOptions();
+          if (paperEditor) paperEditor.applyPreset(getActivePreset());
+          $('formatModal').classList.add('hidden');
+          const notes = res.preset && Array.isArray(res.preset.matched_notes) && res.preset.matched_notes.length
+            ? `（${res.preset.matched_notes.slice(0, 2).join(' · ')}）` : '';
+          toast(`已导入 LaTeX 期刊模板「${res.preset.name}」${notes}`);
+        } catch (err) { toast(`导入 LaTeX 模板失败: ${err.message}`, true); }
+      };
+    }
 
     let presetDelArmed = false;
     let presetDelTimer = null;
@@ -1156,8 +1387,9 @@
       try {
         const isDocxFile = (file && /\.docx$/i.test(file.name)) ||
           candidates.some((c) => /\.docx(?:[#?].*)?$/i.test(c));
+        const formatModalOpen = Boolean($('formatModal') && !$('formatModal').classList.contains('hidden'));
 
-        if (isDocxFile) {
+        if (isDocxFile && formatModalOpen) {
           openFormatModal();
           $('tabDocxMode').click();
           if (file) {
@@ -1327,6 +1559,14 @@
           if (historyPanel && historyPanel.isOpen && historyPanel.isOpen()) historyPanel.reload().catch(() => {});
         } catch {}
       });
+      es.addEventListener('docx-updated', (ev) => {
+        try {
+          const payload = JSON.parse(ev.data || '{}');
+          if (!state.filePath || !payload.path || !isSameFilePath(payload.path, state.filePath)) return;
+          if (payload.contentHash && payload.contentHash === state.contentHash) return;
+          syncExternalChanges();
+        } catch {}
+      });
     } catch {}
   }
 
@@ -1372,6 +1612,8 @@
         onSaveRequest: () => saveFile().catch((e) => toast(e.message, true)),
         onSaveFigureTag: (payload) => saveFigureTagItem(payload),
         onSaveBlockTag: (payload) => saveBlockTagItem(payload),
+        onDocxPatch: (req) => handleDocxPatch(req),
+        onReadOnlyNotice: (msg) => toast(msg || '该 Word 原生对象受保护（只读）'),
         onCopyPrompt: async (promptTxt, count) => {
           const ok = await copyTextSafe(promptTxt);
           toast(ok ? `已复制 ${count} 处待改标注清单，可直接粘贴到 AI 对话` : '复制失败，请检查剪贴板权限', !ok);
@@ -1391,13 +1633,17 @@
           state.contentHash = res.contentHash || '';
           state.assetsStamp = res.assetsStamp || state.assetsStamp;
           if (res.historyCount !== undefined) historyPanel.updateBadge(res.historyCount);
-          lastSavedContent = res.content;
+          lastSavedContent = res.content || '';
           lastConflictDiskHash = '';
           state.dirty = false;
           clearShadowDraft();
-          $('mdEditor').value = res.content;
+          $('mdEditor').value = res.content || '';
           if (paperEditor) {
-            paperEditor.syncFromSource(res.content, { nextPath: state.filePath, preset: getActivePreset(), highlightChanges: true });
+            if (res.docx) {
+              paperEditor.syncFromDocx(res.docx, { nextPath: state.filePath, preset: getActivePreset(), highlightChanges: true });
+            } else {
+              paperEditor.syncFromSource(res.content, { nextPath: state.filePath, preset: getActivePreset(), highlightChanges: true });
+            }
           }
           updateMeta();
           if (state.mode === 'preview') renderPreview(false);

@@ -567,6 +567,232 @@ async function testHistoryVaultAndPreAiProtection(root) {
   console.log('PASS [7] Pre-AI auto-snapshot vault + 409 preservation + diff + safe restore + MCP pre_ai (.tex)');
 }
 
+async function testDocxSurgicalEditingAndFormatLock(root) {
+  const caps = detectCapabilities();
+  if (!caps.python || !caps.lxml) {
+    console.log('SKIP [8] Native Word (.docx) OOXML surgical test (Python/lxml unavailable in this env)');
+    return;
+  }
+  const dataDir = join(root, 'docx_data');
+  const workDir = join(root, 'docx_work');
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(workDir, { recursive: true });
+  const srcFixture = join(REPO, 'tests', 'fixtures', 'sample_paper.docx');
+  const docxPath = join(workDir, 'thesis_edit.docx');
+  writeFileSync(docxPath, readFileSync(srcFixture));
+  writeFileSync(join(workDir, '~$thesis_edit.docx'), 'lock');
+  const origBytes = readFileSync(docxPath);
+
+  const srv = await startServer({ port: 0, dataDir, token: 'docx_tok_888', registerRuntime: true });
+  const hdr = { 'X-Sidecar-Token': srv.token, 'Content-Type': 'application/json' };
+  try {
+    // 1. Scanner finds .docx and ignores ~$ temp lock file
+    const scanned = srv.bridge.scanMarkdownFiles([workDir]);
+    assert.ok(scanned.some((f) => f.name === 'thesis_edit.docx'), 'Scanner missed .docx');
+    assert.ok(!scanned.some((f) => f.name.startsWith('~$')), 'Scanner leaked ~$ lock file');
+
+    // 2. Open .docx + embedded media + block raw /api/file/save corruption
+    const rOpen = await (await fetch(`${srv.url}/api/file?path=${encodeURIComponent(docxPath)}`, { headers: hdr })).json();
+    assert.equal(rOpen.ok, true);
+    assert.equal(rOpen.docKind, 'docx');
+    assert.equal(rOpen.historyCount, 1);
+    const imgBlk = rOpen.docx.blocks.find((b) => b.type === 'image');
+    const mathBlk = rOpen.docx.blocks.find((b) => b.type === 'math');
+    const sdtBlk = rOpen.docx.blocks.find((b) => b.type === 'protected');
+    const bodyBlk = rOpen.docx.blocks.find((b) => b.type === 'paragraph' && b.raw.includes('手术刀'));
+    const tblBlk = rOpen.docx.blocks.find((b) => b.type === 'table');
+    assert.ok(imgBlk && mathBlk && mathBlk.mathml.includes('<math') && sdtBlk && bodyBlk && tblBlk, 'Missing expected docx blocks');
+
+    const rMedia = await fetch(`${srv.url}/api/docx/asset?base=${encodeURIComponent(docxPath)}&rel=${encodeURIComponent(imgBlk.imageRel)}`, { headers: hdr });
+    assert.equal(rMedia.status, 200);
+    const rBadMedia = await fetch(`${srv.url}/api/docx/asset?base=${encodeURIComponent(docxPath)}&rel=../document.xml`, { headers: hdr });
+    assert.ok(rBadMedia.status >= 400, 'Traversal in /api/docx/asset must fail');
+    const rRawSave = await fetch(`${srv.url}/api/file/save`, { method: 'POST', headers: hdr, body: JSON.stringify({ path: docxPath, content: 'corrupt' }) });
+    assert.equal(rRawSave.status, 400, '/api/file/save must reject binary .docx');
+
+    // 3. Protected nodes refused; surgical body edit preserves bookmark, TOC, OMML, header
+    const rProt = await fetch(`${srv.url}/api/docx/patch`, {
+      method: 'POST', headers: hdr,
+      body: JSON.stringify({ path: docxPath, baseHash: rOpen.contentHash, op: 'update', bodyIndex: mathBlk.bodyIndex, text: 'hack' }),
+    });
+    assert.ok(rProt.status >= 400, 'Protected OMML math must refuse update');
+
+    const rEdit = await (await fetch(`${srv.url}/api/docx/patch`, {
+      method: 'POST', headers: hdr,
+      body: JSON.stringify({
+        path: docxPath, baseHash: rOpen.contentHash, op: 'update', bodyIndex: bodyBlk.bodyIndex,
+        text: '手术刀原地改写后的正文段落，书签与页眉完整保留。', role: 'paragraph', presetId: 'cn-thesis-20pt', enforceSpec: true,
+      }),
+    })).json();
+    assert.equal(rEdit.ok, true, JSON.stringify(rEdit));
+    assert.ok(rEdit.content.includes('手术刀原地改写后的正文段落'));
+
+    // 4. Table cell surgical edit + insert H2 with role lock
+    const rTbl = await (await fetch(`${srv.url}/api/docx/patch`, {
+      method: 'POST', headers: hdr,
+      body: JSON.stringify({
+        path: docxPath, baseHash: rEdit.contentHash, op: 'update', bodyIndex: tblBlk.bodyIndex,
+        text: '| 对比方法 | 重建误差 (RE) | 结构相似性 (SSIM) | 耗时 (ms) |\n| --- | --- | --- | --- |\n| 传统正则化 | 0.245 | 0.812 | 42.0 |\n| 本文改进模型 | 0.112 | 0.951 | 12.4 |',
+        presetId: 'cn-thesis-20pt', enforceSpec: true,
+      }),
+    })).json();
+    assert.equal(rTbl.ok, true);
+    assert.ok(rTbl.content.includes('0.951'));
+
+    // Verify bookmark + TOC + OMML + header survived + strict ECMA-376 child ordering (pPr/rPr/tblPr/tcPr child 0!)
+    const py = detectPython();
+    const xmlChk = spawnSync(py.command, [...py.prefixArgs, '-c',
+      'import sys, zipfile; from lxml import etree; W="{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"; z=zipfile.ZipFile(sys.argv[1]); raw=z.read("word/document.xml"); d=raw.decode("utf-8"); assert "bk_intro" in d and "<w:sdt" in d and "oMathPara" in d and "word/header1.xml" in z.namelist(); r=etree.fromstring(raw)\n' +
+      'for p in r.findall(f".//{W}p"):\n  if p.find(f"{W}pPr") is not None: assert list(p).index(p.find(f"{W}pPr")) == 0\n' +
+      'for run in r.findall(f".//{W}r"):\n  if run.find(f"{W}rPr") is not None: assert list(run).index(run.find(f"{W}rPr")) == 0\n' +
+      'for tbl in r.findall(f".//{W}tbl"):\n  if tbl.find(f"{W}tblPr") is not None: assert list(tbl).index(tbl.find(f"{W}tblPr")) == 0\n' +
+      'print("XML_ORDER_AND_INTACT")',
+      docxPath,
+    ], { encoding: 'utf8', windowsHide: true });
+    assert.equal(xmlChk.status, 0, xmlChk.stderr || xmlChk.stdout);
+
+    // 4b. Bookmark delete refused + table row-mismatch refused + dataDir exportPath & MCP escape refused
+    const rDelBk = await fetch(`${srv.url}/api/docx/patch`, {
+      method: 'POST', headers: hdr,
+      body: JSON.stringify({ path: docxPath, baseHash: rTbl.contentHash, op: 'delete', bodyIndex: bodyBlk.bodyIndex }),
+    });
+    assert.ok(rDelBk.status >= 400, 'Deleting paragraph with bookmarkStart must be blocked');
+    const rBadTbl = await fetch(`${srv.url}/api/docx/patch`, {
+      method: 'POST', headers: hdr,
+      body: JSON.stringify({ path: docxPath, baseHash: rTbl.contentHash, op: 'update', bodyIndex: tblBlk.bodyIndex, text: '| A | B |\n|---|---|\n| 1 | 2 |' }),
+    });
+    assert.ok(rBadTbl.status >= 400, 'Table shape mismatch must be rejected');
+    const rEscExp = await fetch(`${srv.url}/api/export`, {
+      method: 'POST', headers: hdr,
+      body: JSON.stringify({ path: docxPath, exportPath: join(dataDir, 'presets', 'cn-thesis.docx') }),
+    });
+    assert.equal(rEscExp.status, 403, 'exportPath into dataDir must return 403');
+    const mcpEsc = await runMcpRaw(dataDir, [
+      JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'read_docx_blocks', arguments: { file_path: join(dataDir, 'presets', 'cn-thesis.docx') } } }) + '\n',
+    ]);
+    assert.equal(JSON.parse(mcpEsc.stdout.trim()).result.isError, true, 'MCP read_docx_blocks into dataDir must fail');
+
+    // 5. Extract spec + Apply format spec (auto format_backup) + Binary restore to exact original bytes!
+    const rExt = await (await fetch(`${srv.url}/api/docx/extract-spec`, { method: 'POST', headers: hdr, body: JSON.stringify({ path: docxPath }) })).json();
+    assert.equal(rExt.ok, true);
+    assert.equal(rExt.spec.body_font_cn, 'SimSun');
+
+    const rApp = await (await fetch(`${srv.url}/api/docx/apply-spec`, { method: 'POST', headers: hdr, body: JSON.stringify({ path: docxPath, presetId: 'cn-thesis-20pt' }) })).json();
+    assert.equal(rApp.ok, true);
+    assert.ok(rApp.formattedParagraphs >= 5 && rApp.formattedTables >= 1);
+
+    const hList = await (await fetch(`${srv.url}/api/history?path=${encodeURIComponent(docxPath)}`, { headers: hdr })).json();
+    const baseEntry = hList.entries.find((e) => e.source === 'baseline');
+    assert.ok(hList.entries.some((e) => e.source === 'format_backup'), 'Missing format_backup snapshot');
+    const rRestore = await (await fetch(`${srv.url}/api/history/restore`, { method: 'POST', headers: hdr, body: JSON.stringify({ path: docxPath, id: baseEntry.id }) })).json();
+    assert.equal(rRestore.ok, true);
+    assert.ok(Buffer.compare(readFileSync(docxPath), origBytes) === 0, 'Binary restore did not match original .docx byte-for-byte!');
+
+    // 6. MCP read_docx_blocks + patch_docx_block (auto pre_ai snapshot) + apply_format_spec_to_docx
+    const mcpOut = await runMcpRaw(dataDir, [
+      JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'read_docx_blocks', arguments: { file_path: docxPath } } }) + '\n',
+      JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'patch_docx_block', arguments: { file_path: docxPath, body_index: bodyBlk.bodyIndex, op: 'update', text: 'MCP 按规范无损改写的 Word 段落。', role: 'paragraph', enforce_spec: true } } }) + '\n',
+      JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'apply_format_spec_to_docx', arguments: { file_path: docxPath, preset_id: 'cn-thesis-20pt' } } }) + '\n',
+    ]);
+    assert.equal(mcpOut.code, 0, mcpOut.stderr);
+    const [mRead, mPatch, mApply] = mcpOut.stdout.trim().split(/\r?\n/).map((l) => JSON.parse(JSON.parse(l).result.content[0].text));
+    assert.equal(mRead.ok, true);
+    assert.equal(mPatch.ok, true);
+    assert.ok(mPatch.backupSnapshotId, 'MCP patch_docx_block must auto-create pre_ai backup');
+    assert.equal(mApply.ok, true);
+  } finally {
+    await srv.close();
+  }
+  console.log('PASS [8] Native Word (.docx) OOXML surgical edit + format-lock + byte-exact binary restore + MCP tools');
+}
+
+async function testLatexTemplateImportAndExport(root) {
+  const py = detectPython();
+  if (!py.ok) {
+    console.log('SKIP [9] LaTeX template import test (Python unavailable)');
+    return;
+  }
+  const dataDir = join(root, 'ltx_data');
+  const workDir = join(root, 'ltx_work');
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(workDir, { recursive: true });
+  const mdPath = join(workDir, 'draft.md');
+  writeFileSync(mdPath, '# Introduction\n\nWe evaluate $E = mc^2$ across datasets.\n', 'utf8');
+
+  const goodZip = join(workDir, 'IEEEtran_demo.zip');
+  const evilZip = join(workDir, 'evil_slip.zip');
+  const mkZips = spawnSync(py.command, [...py.prefixArgs, '-c',
+    'import sys, zipfile\n' +
+    'with zipfile.ZipFile(sys.argv[1], "w") as z:\n' +
+    '    z.writestr("IEEEtran_custom.cls", "\\\\ProvidesClass{IEEEtran_custom}\\n\\\\LoadClass{article}\\n")\n' +
+    '    z.writestr("bare_jrnl.tex", "\\\\documentclass[10pt,twocolumn]{IEEEtran_custom}\\n\\\\usepackage[top=1.9cm,bottom=2.5cm,left=1.5cm,right=1.5cm]{geometry}\\n\\\\begin{document}\\nSample body\\n\\\\end{document}\\n")\n' +
+    'with zipfile.ZipFile(sys.argv[2], "w") as z:\n' +
+    '    z.writestr("../escape.tex", "evil")\n',
+    goodZip, evilZip,
+  ], { encoding: 'utf8', windowsHide: true });
+  assert.equal(mkZips.status, 0, mkZips.stderr);
+
+  const srv = await startServer({ port: 0, dataDir, token: 'ltx_tok_321', registerRuntime: false });
+  const hdr = { 'X-Sidecar-Token': srv.token, 'Content-Type': 'application/json' };
+  try {
+    // 1. Built-in default presets include academic-en-default & cn-thesis
+    const boot = await (await fetch(`${srv.url}/api/bootstrap`, { headers: hdr })).json();
+    assert.ok(boot.presets.some((p) => p.id === 'academic-en-default' && p.builtin), 'Missing built-in academic-en-default preset');
+
+    // 2. Import journal .zip template -> parses docClass, twocolumn, geometry margins, 10pt
+    const rImp = await (await fetch(`${srv.url}/api/presets/import-latex`, {
+      method: 'POST', headers: hdr,
+      body: JSON.stringify({ name: 'IEEE Demo Journal', sourcePath: goodZip }),
+    })).json();
+    assert.equal(rImp.ok, true, JSON.stringify(rImp));
+    assert.equal(rImp.preset.kind, 'latex');
+    assert.equal(rImp.preset.latexMeta.docClass, 'IEEEtran_custom');
+    assert.equal(rImp.preset.latexMeta.twocolumn, true);
+    assert.equal(rImp.preset.margin_top_cm, 1.9);
+    assert.equal(rImp.preset.margin_left_cm, 1.5);
+    assert.equal(rImp.preset.body_size_pt, 10);
+
+    // 3. Zip Slip blocked
+    const rEvil = await fetch(`${srv.url}/api/presets/import-latex`, {
+      method: 'POST', headers: hdr,
+      body: JSON.stringify({ name: 'Evil Zip', sourcePath: evilZip }),
+    });
+    assert.ok(rEvil.status >= 400, 'Zip Slip must be rejected');
+
+    // 4. Export Markdown -> journal template .tex (copies .cls alongside!)
+    const outJournalTex = join(workDir, 'out_journal', 'paper_ieee.tex');
+    const rExp1 = await (await fetch(`${srv.url}/api/export-tex`, {
+      method: 'POST', headers: hdr,
+      body: JSON.stringify({ path: mdPath, presetId: rImp.preset.id, exportPath: outJournalTex }),
+    })).json();
+    assert.equal(rExp1.ok, true, JSON.stringify(rExp1));
+    assert.equal(rExp1.used_template, 'bare_jrnl.tex');
+    const jTxt = readFileSync(outJournalTex, 'utf8');
+    assert.ok(jTxt.includes('\\documentclass[10pt,twocolumn]{IEEEtran_custom}') && jTxt.includes('Introduction'), jTxt);
+    assert.ok(existsSync(join(workDir, 'out_journal', 'IEEEtran_custom.cls')), 'Journal .cls not copied beside exported .tex');
+
+    // 5. Export Markdown -> built-in default template (no journal template required)
+    const outDefTex = join(workDir, 'paper_default.tex');
+    const rExp2 = await (await fetch(`${srv.url}/api/export-tex`, {
+      method: 'POST', headers: hdr,
+      body: JSON.stringify({ path: mdPath, presetId: 'academic-en-default', exportPath: outDefTex }),
+    })).json();
+    assert.equal(rExp2.ok, true, JSON.stringify(rExp2));
+    assert.equal(rExp2.used_template, 'builtin-default');
+    assert.ok(readFileSync(outDefTex, 'utf8').includes('\\documentclass[10pt,a4paper]{article}'));
+
+    // 6. Delete preset cleans up _tex dir
+    const tplDir = join(dataDir, 'presets', `${rImp.preset.id}_tex`);
+    assert.ok(existsSync(tplDir));
+    const rDel = await (await fetch(`${srv.url}/api/presets/delete`, { method: 'POST', headers: hdr, body: JSON.stringify({ id: rImp.preset.id }) })).json();
+    assert.equal(rDel.ok, true);
+    assert.ok(!existsSync(tplDir), 'deletePreset leaked _tex directory');
+  } finally {
+    await srv.close();
+  }
+  console.log('PASS [9] Journal LaTeX template (.zip/.cls/.tex) import + Zip-Slip guard + default/template .tex export');
+}
+
 async function main() {
   const root = mkdtempSync(join(tmpdir(), 'mdwp-composite-'));
   try {
@@ -577,6 +803,8 @@ async function main() {
     await testSecurityHardeningAndBlockTags(root);
     await testLatexSupport(root);
     await testHistoryVaultAndPreAiProtection(root);
+    await testDocxSurgicalEditingAndFormatLock(root);
+    await testLatexTemplateImportAndExport(root);
     console.log('ALL_COMPOSITE_SUITE_PASSED!');
   } finally {
     rmSync(root, { recursive: true, force: true });

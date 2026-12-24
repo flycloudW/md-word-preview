@@ -391,7 +391,37 @@ def render_markdown(payload):
     os.makedirs(out_dir, exist_ok=True)
     out_docx = os.path.join(out_dir, "preview.docx")
     out_pdf = os.path.join(out_dir, "preview.pdf")
-    is_tex = Path(md_path).suffix.lower() == ".tex"
+    suffix = Path(md_path).suffix.lower()
+    is_tex = suffix == ".tex"
+    is_docx = suffix == ".docx"
+
+    if is_docx:
+        shutil.copy2(md_path, out_docx)
+        t_pandoc = time.time()
+        pages = []
+        used_backend = "none"
+        t_word = t_pandoc
+        if not export_only:
+            used_backend = _convert_docx_to_pdf(out_docx, out_pdf, {"kind": "docx"}, out_dir, backend=backend)
+            t_word = time.time()
+            pages = _pdf_to_pngs(out_pdf, out_dir, dpi=dpi)
+        if export_path and os.path.abspath(export_path) != os.path.abspath(md_path):
+            os.makedirs(os.path.dirname(os.path.abspath(export_path)), exist_ok=True)
+            shutil.copy2(out_docx, export_path)
+        return {
+            "ok": True,
+            "md_path": os.path.abspath(md_path),
+            "docx_path": os.path.abspath(export_path or md_path),
+            "pdf_path": os.path.abspath(out_pdf) if not export_only else "",
+            "render_backend": used_backend,
+            "page_count": len(pages),
+            "pages": pages,
+            "timings_ms": {
+                "pandoc": 0,
+                "word_pdf": int((t_word - t_pandoc) * 1000),
+                "total": int((time.time() - t0) * 1000),
+            },
+        }
 
     if is_tex and not export_only and not export_path and backend in ("auto", "tex", "xelatex", "pdflatex", "lualatex"):
         tex_backend = _compile_tex_to_pdf(md_path, out_pdf)

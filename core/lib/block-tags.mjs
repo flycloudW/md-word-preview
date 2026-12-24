@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { basename } from 'node:path';
 import { atomicWriteFileSync } from './env.mjs';
-import { assertTextPath, normPathKey, readFileRetrySync, VALID_TAG_STATUSES, withFileLock } from './figure-tags.mjs';
+import { assertDocPath, normPathKey, readFileRetrySync, VALID_TAG_STATUSES, withFileLock } from './figure-tags.mjs';
 
 export function normalizeBlockRaw(raw) {
   return String(raw || '').replace(/\r\n/g, '\n').trim().replace(/[ \t]+/g, ' ');
@@ -64,7 +64,7 @@ export function upsertBlockTag(storePath, {
   if (!VALID_TAG_STATUSES.has(cleanStatus)) {
     throw Object.assign(new Error(`非法段落标签状态: ${status}（允许 todo / doing / done / none）`), { statusCode: 400 });
   }
-  const baseAbs = assertTextPath(mdPath);
+  const baseAbs = assertDocPath(mdPath);
   const cleanPrevAnchor = String(prevAnchor || '').trim();
   let cleanAnchor = String(anchor || '').trim();
   if (!cleanAnchor && rawText) cleanAnchor = computeBlockAnchor(rawText, occurrence);

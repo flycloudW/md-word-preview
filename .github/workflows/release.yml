@@ -29,7 +29,8 @@ jobs:
               assert v == tag, f"Version mismatch: {p} has {v}, tag is {tag}"
           print("Version match verified:", tag)
           PY
-          python3 -m py_compile core/engine/format_builder.py core/engine/render_word.py
+          python3 -m pip install --quiet --only-binary=:all: lxml
+          python3 -m py_compile core/engine/format_builder.py core/engine/render_word.py core/engine/docx_bridge.py core/engine/latex_template.py
           npm run test:check
           npm run build:vsix
           npm run test:composite
@@ -69,13 +70,12 @@ jobs:
             - **OpenAI Codex / 独立伴侣窗**：直接克隆仓库按 README 快速开始或复制「AI 一键自动配置提示词」即可接入内置浏览器侧栏与标准 MCP。
 
             ### 核心亮点 / Highlights
+            - **原生 Word（`.docx`）OOXML 手术刀级直改 + 按学校规范锁定写作**：直接打开并原地改写 `.docx` 标题/正文/列表/三线表，100% 保留页眉页脚、自动目录、分节符、交叉引用书签与原生 OMML 公式（直出离线 Cambria Math）；支持导入官方 `.docx` 模板自动提取样式、按语义角色锁定格式写作、一键全篇套用学校规范与**逐字节二进制时光机还原**
+            - **期刊 LaTeX 模板（`.tex / .cls / .zip`）直接导入 + 无模板默认学术规范**：支持直接导入 IEEE / Elsevier / Springer / 学校官方 LaTeX 模板压缩包或 `.cls/.tex`，自动识别文档类、双栏、页边距与字体，并支持把 Markdown 一键套模板导出 `.tex`；无任何要求时内置中英文默认学术规范开箱即用
             - **原生支持 Markdown（`.md`）与 LaTeX（`.tex`）双格式**：`.tex` 零编译等待直出 `equation/align/cases` 自动编号公式、无扩展名 `\includegraphics`、`booktabs` 三线表与摘要，支持 `XeLaTeX/pdfLaTeX` 真 PDF 或 `Pandoc` 一键导出 `.docx`
             - 离线 `Temml 0.14.1` (原生 MathML / `Cambria Math`) + `KaTeX 0.16.22` 自动兜底
-            - 纯视觉 A4 分页 + 无损行级块编辑 + 4 层自动保存 + 两步安全删除
             - **AI 改前自动快照与版本时光机**：检测到外部/AI 覆盖或 409 并发冲突前自动钉选备份你的原版本至共享 `history/` 仓库，提供逐行 Diff 比对、手动里程碑快照与两步安全回退（恢复前也会自动备份当前版，绝不丢稿）
-            - AI 协同修改防覆盖（`baseHash` 409 校验 + 整行锚定三方合并 + 插图原位热刷新）
-            - 外挂**插图 + 段落/块级**修改标签（支持状态切换、一键删除、编辑自动迁移锚点、7 项 MCP 工具实时联动：`open_in_preview` / `list_figure_tags` / `update_figure_tag` / `list_block_tags` / `update_block_tag` / `create_snapshot` / `list_history`，零污染 `.md` / `.tex`）
-            - Windows Microsoft Word COM + macOS / Linux LibreOffice 双后端真文档渲染与 `.docx` 导出（含完整 OOXML 页眉页码）
+            - **10 项标准 MCP 工具实时联动**：`open_in_preview` / 插图与段落标签 / `create_snapshot` & `list_history` / `read_docx_blocks` & `patch_docx_block` & `apply_format_spec_to_docx`（AI 改 Word 前自动拍二进制快照，零破坏模板）
             - 开源许可：`MIT + NO CLAUDE License (MITNC-1.0)`
           files: |
             dist/*.vsix

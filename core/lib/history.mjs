@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, unlinkSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { atomicWriteFileSync } from './env.mjs';
-import { normPathKey, readFileRetrySync, withFileLock } from './figure-tags.mjs';
+import { isDocxPath, normPathKey, readFileRetrySync, withFileLock } from './figure-tags.mjs';
 
 const MAX_ENTRIES_PER_FILE = 60;
 const USER_COALESCE_MS = 3 * 60 * 1000;
@@ -15,12 +15,17 @@ export const SOURCE_LABELS = {
   pre_ai: 'AI 修改前快照',
   ai_edit: 'AI / 外部修改',
   manual: '手动快照',
+  format_backup: '套用格式前自动备份',
   restore_backup: '恢复前自动备份',
   restore: '已恢复历史版本',
 };
 
 function sha1(text) {
   return createHash('sha1').update(String(text ?? ''), 'utf8').digest('hex');
+}
+
+function sha1Buf(buf) {
+  return createHash('sha1').update(buf).digest('hex');
 }
 
 export function fileHistoryKey(absPath) {
@@ -67,7 +72,7 @@ function saveIndexUnlocked(indexPath, blobsDir, absPath, index) {
     const keepHashes = new Set(index.entries.map((e) => e && e.hash).filter(Boolean));
     for (const d of dropped) {
       if (d.hash && SHA1_RE.test(d.hash) && !keepHashes.has(d.hash)) {
-        for (const ext of ['.blob', '.md']) {
+        for (const ext of ['.blob', '.md', '.docx']) {
           try { unlinkSync(join(blobsDir, `${d.hash}${ext}`)); } catch {}
         }
       }
@@ -76,10 +81,25 @@ function saveIndexUnlocked(indexPath, blobsDir, absPath, index) {
   atomicWriteFileSync(indexPath, JSON.stringify(index, null, 2), 'utf8');
 }
 
-function writeBlob(blobsDir, content, hash) {
+function writeBlob(blobsDir, content, hash, rawBuffer = null) {
   if (!SHA1_RE.test(hash)) return;
+  if (rawBuffer && Buffer.isBuffer(rawBuffer)) {
+    const actual = sha1Buf(rawBuffer);
+    if (actual !== hash) {
+      throw new Error(`二进制快照哈希校验不匹配，已中止写入以防污染历史库 (${actual.slice(0, 8)} != ${hash.slice(0, 8)})`);
+    }
+    const binPath = join(blobsDir, `${hash}.docx`);
+    if (!existsSync(binPath)) atomicWriteFileSync(binPath, rawBuffer, null);
+  }
   const blobPath = join(blobsDir, `${hash}.blob`);
   if (!existsSync(blobPath)) atomicWriteFileSync(blobPath, String(content ?? ''), 'utf8');
+}
+
+function readBinaryBlobFromDir(blobsDir, hash) {
+  if (!SHA1_RE.test(String(hash || ''))) return null;
+  const p = join(blobsDir, `${hash}.docx`);
+  if (!existsSync(p)) return null;
+  try { return readFileRetrySync(p, null); } catch { return null; }
 }
 
 function readBlobFromDir(blobsDir, hash) {
@@ -180,8 +200,8 @@ function diffCounts(prevText, nextText) {
   return { added: d.added, removed: d.removed };
 }
 
-function appendEntry(blobsDir, index, { content, hash, source, label, note = '', pinned = false, prevContent = null }) {
-  writeBlob(blobsDir, content, hash);
+function appendEntry(blobsDir, index, { content, hash, source, label, note = '', pinned = false, prevContent = null, rawBuffer = null }) {
+  writeBlob(blobsDir, content, hash, rawBuffer);
   const { added, removed } = diffCounts(prevContent, content);
   const now = new Date().toISOString();
   const entry = {
@@ -191,9 +211,10 @@ function appendEntry(blobsDir, index, { content, hash, source, label, note = '',
     label: label || SOURCE_LABELS[source] || source,
     note: String(note || '').trim().slice(0, 300),
     pinned: Boolean(pinned),
+    isBinary: Boolean(rawBuffer),
     createdAt: now,
     updatedAt: now,
-    size: Buffer.byteLength(String(content ?? ''), 'utf8'),
+    size: rawBuffer ? rawBuffer.length : Buffer.byteLength(String(content ?? ''), 'utf8'),
     lines: splitLines(content).length,
     added,
     removed,
@@ -210,7 +231,7 @@ export function createHistoryStore(historyRoot) {
   const rootDir = resolve(String(historyRoot));
   const lastObserved = new Map();
 
-  function onFileObserved(absPath, content, hash, { inFlightSaves = 0 } = {}) {
+  function onFileObserved(absPath, content, hash, { inFlightSaves = 0, rawBuffer = null } = {}) {
     const abs = resolve(String(absPath || ''));
     const key = fileHistoryKey(abs);
     const prev = lastObserved.get(key);
@@ -220,12 +241,12 @@ export function createHistoryStore(historyRoot) {
         const index = loadIndexUnlocked(indexPath, abs);
         const latest = getLatestEntry(index);
         if (!latest) {
-          appendEntry(blobsDir, index, { content, hash, source: 'baseline', pinned: true });
+          appendEntry(blobsDir, index, { content, hash, source: 'baseline', pinned: true, rawBuffer });
           saveIndexUnlocked(indexPath, blobsDir, abs, index);
         } else if (latest.hash !== hash) {
           const latestContent = readBlobFromDir(blobsDir, latest.hash);
           appendEntry(blobsDir, index, {
-            content, hash, source: 'ai_edit', label: SOURCE_LABELS.ai_edit, pinned: true, prevContent: latestContent,
+            content, hash, source: 'ai_edit', label: SOURCE_LABELS.ai_edit, pinned: true, prevContent: latestContent, rawBuffer,
           });
           saveIndexUnlocked(indexPath, blobsDir, abs, index);
         }
@@ -242,8 +263,9 @@ export function createHistoryStore(historyRoot) {
       const latest = getLatestEntry(index);
       if (!latest || latest.hash !== prev.hash) {
         const baseContent = latest ? readBlobFromDir(blobsDir, latest.hash) : null;
+        const prevBin = isDocxPath(abs) ? readBinaryBlobFromDir(blobsDir, prev.hash) : null;
         appendEntry(blobsDir, index, {
-          content: prev.content, hash: prev.hash, source: 'user_before_ai', pinned: true, prevContent: baseContent,
+          content: prev.content, hash: prev.hash, source: 'user_before_ai', pinned: true, prevContent: baseContent, rawBuffer: prevBin,
         });
       } else if (latest.source === 'user_save') {
         latest.source = 'user_before_ai';
@@ -251,7 +273,7 @@ export function createHistoryStore(historyRoot) {
         latest.pinned = true;
       }
       const aiEntry = appendEntry(blobsDir, index, {
-        content, hash, source: 'ai_edit', pinned: true, prevContent: prev.content,
+        content, hash, source: 'ai_edit', pinned: true, prevContent: prev.content, rawBuffer,
       });
       saveIndexUnlocked(indexPath, blobsDir, abs, index);
       return { captured: true, entry: aiEntry, count: index.entries.length };
@@ -260,21 +282,22 @@ export function createHistoryStore(historyRoot) {
     return result;
   }
 
-  function onUserSave(absPath, prevDiskContent, nextContent, nextHash) {
+  function onUserSave(absPath, prevDiskContent, nextContent, nextHash, { prevBuffer = null, nextBuffer = null, source = 'user_save' } = {}) {
     const abs = resolve(String(absPath || ''));
     const key = fileHistoryKey(abs);
     const { blobsDir, indexPath } = getFileDirs(rootDir, abs);
+    const isAi = source === 'ai_edit';
     const result = withFileLock(indexPath, () => {
       const index = loadIndexUnlocked(indexPath, abs);
       const latest = getLatestEntry(index);
       if (prevDiskContent !== null && prevDiskContent !== undefined) {
-        const prevHash = sha1(prevDiskContent);
+        const prevHash = prevBuffer ? sha1Buf(prevBuffer) : sha1(prevDiskContent);
         if (!latest) {
-          appendEntry(blobsDir, index, { content: prevDiskContent, hash: prevHash, source: 'baseline', pinned: true });
+          appendEntry(blobsDir, index, { content: prevDiskContent, hash: prevHash, source: 'baseline', pinned: true, rawBuffer: prevBuffer });
         } else if (latest.hash !== prevHash) {
           const baseContent = readBlobFromDir(blobsDir, latest.hash);
           appendEntry(blobsDir, index, {
-            content: prevDiskContent, hash: prevHash, source: 'ai_edit', label: SOURCE_LABELS.ai_edit, pinned: true, prevContent: baseContent,
+            content: prevDiskContent, hash: prevHash, source: 'ai_edit', label: SOURCE_LABELS.ai_edit, pinned: true, prevContent: baseContent, rawBuffer: prevBuffer,
           });
         }
       }
@@ -283,41 +306,50 @@ export function createHistoryStore(historyRoot) {
         saveIndexUnlocked(indexPath, blobsDir, abs, index);
         return { entry: curLatest, coalesced: true, count: index.entries.length };
       }
-      if (curLatest && curLatest.source === 'user_save' && !curLatest.pinned) {
+      if (!isAi && curLatest && curLatest.source === 'user_save' && !curLatest.pinned) {
         const ageMs = Date.now() - Date.parse(curLatest.updatedAt || curLatest.createdAt || 0);
         if (Number.isFinite(ageMs) && ageMs >= 0 && ageMs <= USER_COALESCE_MS) {
-          writeBlob(blobsDir, nextContent, nextHash);
+          const oldHash = curLatest.hash;
+          writeBlob(blobsDir, nextContent, nextHash, nextBuffer);
           const beforePrev = index.entries.length >= 2 ? readBlobFromDir(blobsDir, index.entries[index.entries.length - 2].hash) : null;
           const { added, removed } = diffCounts(beforePrev, nextContent);
           curLatest.hash = nextHash;
+          curLatest.isBinary = Boolean(nextBuffer);
           curLatest.updatedAt = new Date().toISOString();
-          curLatest.size = Buffer.byteLength(String(nextContent ?? ''), 'utf8');
+          curLatest.size = nextBuffer ? nextBuffer.length : Buffer.byteLength(String(nextContent ?? ''), 'utf8');
           curLatest.lines = splitLines(nextContent).length;
           curLatest.added = added;
           curLatest.removed = removed;
           saveIndexUnlocked(indexPath, blobsDir, abs, index);
+          if (oldHash && oldHash !== nextHash && SHA1_RE.test(oldHash) && !index.entries.some((e) => e && e.hash === oldHash)) {
+            for (const ext of ['.blob', '.md', '.docx']) {
+              try { unlinkSync(join(blobsDir, `${oldHash}${ext}`)); } catch {}
+            }
+          }
           return { entry: curLatest, coalesced: true, count: index.entries.length };
         }
       }
       const baseContent = curLatest ? readBlobFromDir(blobsDir, curLatest.hash) : prevDiskContent;
       const entry = appendEntry(blobsDir, index, {
-        content: nextContent, hash: nextHash, source: 'user_save', pinned: false, prevContent: baseContent,
+        content: nextContent, hash: nextHash, source: isAi ? 'ai_edit' : 'user_save', pinned: isAi, prevContent: baseContent, rawBuffer: nextBuffer,
       });
       saveIndexUnlocked(indexPath, blobsDir, abs, index);
       return { entry, coalesced: false, count: index.entries.length };
     });
-    lastObserved.set(key, { path: abs, content: nextContent, hash: nextHash, source: 'user_save', observedAt: Date.now() });
+    lastObserved.set(key, { path: abs, content: nextContent, hash: nextHash, source: isAi ? 'ai_edit' : 'user_save', observedAt: Date.now() });
     return result;
   }
 
-  const ALLOWED_SNAP_SOURCES = new Set(['manual', 'pre_ai', 'user_before_ai', 'ai_edit', 'baseline']);
+  const ALLOWED_SNAP_SOURCES = new Set(['manual', 'pre_ai', 'user_before_ai', 'ai_edit', 'baseline', 'format_backup']);
 
-  function createSnapshot(absPath, { source = 'manual', label = '', note = '' } = {}) {
+  function createSnapshot(absPath, { source = 'manual', label = '', note = '', rawBuffer = null, textMirror = null } = {}) {
     const abs = resolve(String(absPath || ''));
     if (!existsSync(abs)) throw Object.assign(new Error(`文件不存在: ${abs}`), { statusCode: 404 });
     const cleanSrc = ALLOWED_SNAP_SOURCES.has(String(source || '').trim()) ? String(source).trim() : 'manual';
-    const content = readFileRetrySync(abs, 'utf8');
-    const hash = sha1(content);
+    const binary = isDocxPath(abs);
+    const buf = binary ? (rawBuffer || readFileRetrySync(abs, null)) : null;
+    const content = binary ? String(textMirror ?? '[Word .docx 二进制快照]') : readFileRetrySync(abs, 'utf8');
+    const hash = binary ? sha1Buf(buf) : sha1(content);
     const { blobsDir, indexPath } = getFileDirs(rootDir, abs);
     const out = withFileLock(indexPath, () => {
       const index = loadIndexUnlocked(indexPath, abs);
@@ -328,7 +360,7 @@ export function createHistoryStore(historyRoot) {
         saveIndexUnlocked(indexPath, blobsDir, abs, index);
         return { entry: latest, deduplicated: true, count: index.entries.length };
       }
-      const entry = appendEntry(blobsDir, index, { content, hash, source: cleanSrc, label, note, pinned: true, prevContent });
+      const entry = appendEntry(blobsDir, index, { content, hash, source: cleanSrc, label, note, pinned: true, prevContent, rawBuffer: buf });
       saveIndexUnlocked(indexPath, blobsDir, abs, index);
       return { entry, deduplicated: false, count: index.entries.length };
     });
@@ -340,12 +372,14 @@ export function createHistoryStore(historyRoot) {
     const abs = resolve(String(absPath || ''));
     const { indexPath } = getFilePaths(rootDir, abs);
     const index = loadIndexUnlocked(indexPath, abs);
-    const currentHash = existsSync(abs) ? sha1(readFileRetrySync(abs, 'utf8')) : '';
+    const currentHash = existsSync(abs)
+      ? (isDocxPath(abs) ? sha1Buf(readFileRetrySync(abs, null)) : sha1(readFileRetrySync(abs, 'utf8')))
+      : '';
     const entries = [...index.entries].reverse();
     return { path: abs, currentHash, count: entries.length, entries };
   }
 
-  function getSnapshotDiff(absPath, snapId, compare = 'prev') {
+  function getSnapshotDiff(absPath, snapId, compare = 'prev', { currentText = null } = {}) {
     const abs = resolve(String(absPath || ''));
     const { blobsDir, indexPath } = getFilePaths(rootDir, abs);
     const index = loadIndexUnlocked(indexPath, abs);
@@ -360,7 +394,9 @@ export function createHistoryStore(historyRoot) {
     let compareLabel = '';
     if (compare === 'current') {
       oldText = snapText;
-      newText = existsSync(abs) ? readFileRetrySync(abs, 'utf8') : '';
+      newText = currentText !== null
+        ? String(currentText)
+        : (existsSync(abs) && !isDocxPath(abs) ? readFileRetrySync(abs, 'utf8') : snapText);
       compareLabel = '此快照 → 当前文件';
     } else {
       const prevEntry = idx > 0 ? index.entries[idx - 1] : null;
@@ -371,8 +407,9 @@ export function createHistoryStore(historyRoot) {
     return { entry, compare, compareLabel, ...computeLineDiff(oldText, newText, 2), snapshotContent: snapText };
   }
 
-  function restoreSnapshot(absPath, snapId) {
+  function restoreSnapshot(absPath, snapId, { currentText = null } = {}) {
     const abs = resolve(String(absPath || ''));
+    const binary = isDocxPath(abs);
     const { blobsDir, indexPath } = getFileDirs(rootDir, abs);
     const out = withFileLock(indexPath, () => {
       const index = loadIndexUnlocked(indexPath, abs);
@@ -380,27 +417,38 @@ export function createHistoryStore(historyRoot) {
       if (!target) throw Object.assign(new Error('未找到要恢复的历史版本'), { statusCode: 404 });
       const targetText = readBlobFromDir(blobsDir, target.hash);
       if (targetText === null) throw Object.assign(new Error('历史快照正文已丢失'), { statusCode: 404 });
+      const targetBin = binary ? readBinaryBlobFromDir(blobsDir, target.hash) : null;
+      if (binary && !targetBin) throw Object.assign(new Error('Word 历史二进制快照已丢失'), { statusCode: 404 });
 
       let curText = '';
       if (existsSync(abs)) {
-        curText = readFileRetrySync(abs, 'utf8');
-        const curHash = sha1(curText);
+        const curBuf = binary ? readFileRetrySync(abs, null) : null;
+        curText = binary ? String(currentText ?? '[Word .docx 二进制备份]') : readFileRetrySync(abs, 'utf8');
+        const curHash = binary ? sha1Buf(curBuf) : sha1(curText);
         const latest = getLatestEntry(index);
         if (!latest || latest.hash !== curHash) {
           const baseContent = latest ? readBlobFromDir(blobsDir, latest.hash) : null;
           appendEntry(blobsDir, index, {
-            content: curText, hash: curHash, source: 'restore_backup', pinned: true, prevContent: baseContent,
+            content: curText, hash: curHash, source: 'restore_backup', pinned: true, prevContent: baseContent, rawBuffer: curBuf,
           });
         }
       }
-      atomicWriteFileSync(abs, targetText, 'utf8');
-      const nextHash = sha1(targetText);
+      try {
+        if (binary) atomicWriteFileSync(abs, targetBin, null);
+        else atomicWriteFileSync(abs, targetText, 'utf8');
+      } catch (err) {
+        if (err && (err.code === 'EPERM' || err.code === 'EBUSY' || err.code === 'EACCES')) {
+          throw Object.assign(new Error('该 .docx 文件正被桌面 Word 锁定占用，请先关闭 Word 后重试恢复'), { statusCode: 423 });
+        }
+        throw err;
+      }
+      const nextHash = binary ? sha1Buf(targetBin) : sha1(targetText);
       const restoredEntry = appendEntry(blobsDir, index, {
         content: targetText, hash: nextHash, source: 'restore',
-        label: `已恢复：${target.label}`, note: `回退至 ${target.id}`, pinned: true, prevContent: curText,
+        label: `已恢复：${target.label}`, note: `回退至 ${target.id}`, pinned: true, prevContent: curText, rawBuffer: targetBin,
       });
       saveIndexUnlocked(indexPath, blobsDir, abs, index);
-      return { content: targetText, contentHash: nextHash, entry: restoredEntry, count: index.entries.length };
+      return { content: targetText, contentHash: nextHash, entry: restoredEntry, count: index.entries.length, rawBuffer: targetBin };
     });
     lastObserved.set(fileHistoryKey(abs), { path: abs, content: out.content, hash: out.contentHash, source: 'restore', observedAt: Date.now() });
     return out;
@@ -414,7 +462,12 @@ export function createHistoryStore(historyRoot) {
     } catch { return 0; }
   }
 
-  return { onFileObserved, onUserSave, createSnapshot, listHistory, getSnapshotDiff, restoreSnapshot, getHistoryCount };
+  function getLastObservedHash(absPath) {
+    const prev = lastObserved.get(fileHistoryKey(resolve(String(absPath || ''))));
+    return prev ? prev.hash : '';
+  }
+
+  return { onFileObserved, onUserSave, createSnapshot, listHistory, getSnapshotDiff, restoreSnapshot, getHistoryCount, getLastObservedHash };
 }
 
 export function createSnapshotAt(historyRoot, absPath, opts) {

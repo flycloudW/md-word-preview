@@ -137,7 +137,13 @@ export async function callInstanceApi(instance, apiPath, { method = 'GET', body,
       method, headers, body: payload, signal: ctrl.signal,
     });
     const data = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
-    if (!resp.ok || data.ok === false) throw new Error(data.error || `HTTP ${resp.status}`);
+    if (!resp.ok || data.ok === false) {
+      const err = new Error(data.error || `HTTP ${resp.status}`);
+      err.status = resp.status;
+      err.isHttpError = true;
+      err.data = data;
+      throw err;
+    }
     return data;
   } finally {
     clearTimeout(timer);

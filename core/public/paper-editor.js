@@ -10,6 +10,7 @@
     code: '代码块',
     hr: '分隔线',
     texmeta: 'TeX 指令',
+    protected: 'Word 保护对象',
     paragraph: '正文',
   };
 
@@ -17,15 +18,91 @@
     return Boolean(window.TexParser && window.TexParser.isTexFile(p));
   }
 
+  function isDocxPath(p) {
+    return /\.docx$/i.test(String(p || '').trim());
+  }
+
   function parseDocBlocks(text, isTex) {
     return isTex && window.TexParser ? window.TexParser.parseTexBlocks(text) : parseBlocks(text);
   }
 
-  function parseDocImageMeta(raw, isTex) {
+  function parseDocImageMeta(raw, isTex, blk = null) {
+    if (blk && blk.imageRel) return { alt: blk.imageAlt || '', src: blk.imageRel };
     return isTex && window.TexParser ? window.TexParser.parseTexImageMeta(raw) : parseImageMeta(raw);
   }
 
-  function renderDocBlockHtml(blk, isTex, caretPos = -1, autoEqNum = 0) {
+  const DOCX_SAFE_TAGS = new Set([
+    'math', 'mrow', 'mi', 'mn', 'mo', 'mtext', 'mfrac', 'msup', 'msub', 'msubsup',
+    'msqrt', 'mroot', 'mover', 'munder', 'mtable', 'mtr', 'mtd', 'span', 'br',
+  ]);
+  const DOCX_SAFE_ATTRS = new Set(['xmlns', 'display', 'class']);
+
+  function sanitizeDocxMathHtml(rawHtml) {
+    const s = String(rawHtml || '');
+    if (!s || typeof DOMParser === 'undefined') return escHtml(s);
+    try {
+      const doc = new DOMParser().parseFromString(`<div>${s}</div>`, 'text/html');
+      const root = doc.body.firstElementChild;
+      if (!root) return '';
+      const walk = (node) => {
+        for (const ch of Array.from(node.childNodes)) {
+          if (ch.nodeType === 3) continue;
+          if (ch.nodeType !== 1) { ch.remove(); continue; }
+          const tag = ch.tagName.toLowerCase();
+          if (!DOCX_SAFE_TAGS.has(tag)) { ch.remove(); continue; }
+          for (const attr of Array.from(ch.attributes)) {
+            if (!DOCX_SAFE_ATTRS.has(attr.name.toLowerCase())) ch.removeAttribute(attr.name);
+          }
+          walk(ch);
+        }
+      };
+      walk(root);
+      return root.innerHTML;
+    } catch {
+      return escHtml(s);
+    }
+  }
+
+  function renderDocxPlain(text, caretPos = -1) {
+    const s = String(text || '');
+    if (Number.isInteger(caretPos) && caretPos >= 0 && caretPos <= s.length) {
+      return `${escHtml(s.slice(0, caretPos)).replace(/\n/g, '<br/>')}${CARET_HTML}${escHtml(s.slice(caretPos)).replace(/\n/g, '<br/>')}`;
+    }
+    return escHtml(s).replace(/\n/g, '<br/>');
+  }
+
+  function renderDocxBlockHtml(blk, caretPos = -1) {
+    if (blk.type === 'math' && blk.mathml) {
+      return `<div class="paper-math-block"><div class="paper-math-core">${sanitizeDocxMathHtml(blk.mathml)}</div></div>`;
+    }
+    if (blk.type === 'image' && blk.imageRel) {
+      return `<figure class="paper-figure"><img class="paper-img" data-docx-rel="${escHtml(blk.imageRel)}" alt="${escHtml(blk.imageAlt || '')}" /><figcaption class="paper-img-alt">${escHtml(blk.imageAlt || blk.imageRel)}</figcaption></figure>`;
+    }
+    if (blk.type === 'protected') {
+      return `<div class="docx-protected-chip"><span class="docx-lock-badge">🔒 Word 原生保护</span><span>${escHtml(blk.raw || '')}</span></div>`;
+    }
+    if (blk.type === 'table') return renderTableHtml(blk.raw || '', caretPos);
+    if (blk.type === 'heading') {
+      const lvl = Math.max(1, Math.min(4, Number(blk.level) || 2));
+      const inner = (caretPos < 0 && blk.htmlPreview) ? sanitizeDocxMathHtml(blk.htmlPreview) : renderDocxPlain(blk.raw || '', caretPos);
+      return `<h${lvl} class="paper-h paper-h${lvl}">${inner}</h${lvl}>`;
+    }
+    if (blk.type === 'caption') {
+      const inner = (caretPos < 0 && blk.htmlPreview) ? sanitizeDocxMathHtml(blk.htmlPreview) : renderDocxPlain(blk.raw || '', caretPos);
+      return `<div class="paper-caption">${inner}</div>`;
+    }
+    if (blk.type === 'list') {
+      const inner = (caretPos < 0 && blk.htmlPreview) ? sanitizeDocxMathHtml(blk.htmlPreview) : renderDocxPlain(blk.raw || '', caretPos);
+      return `<ul class="paper-list"><li>${inner}</li></ul>`;
+    }
+    const raw = String(blk.raw || '');
+    const noIndent = /^(?:式中|其中|注[:：]|注意[:：])/.test(raw.trim());
+    const inner = (caretPos < 0 && blk.htmlPreview) ? sanitizeDocxMathHtml(blk.htmlPreview) : renderDocxPlain(raw, caretPos);
+    return `<p class="paper-p${noIndent ? ' no-indent' : ''}">${inner}</p>`;
+  }
+
+  function renderDocBlockHtml(blk, isTex, caretPos = -1, autoEqNum = 0, isDocx = false) {
+    if (isDocx) return renderDocxBlockHtml(blk, caretPos);
     if (isTex && window.TexParser) {
       return window.TexParser.renderTexBlockHtml(
         blk,
@@ -435,14 +512,28 @@
     ta.style.height = `${Math.max(44, ta.scrollHeight + 4)}px`;
   }
 
-  function buildEditorBox(block, callbacks, { isTex = false, autoEqNum = 0 } = {}) {
+  function buildEditorBox(block, callbacks, { isTex = false, isDocx = false, autoEqNum = 0 } = {}) {
     const wrap = document.createElement('div');
     wrap.className = 'block-editor-box';
+
+    const curRole = block.role || (block.type === 'heading' ? `h${Math.min(3, block.level || 1)}` : block.type);
+    const roleSelectHtml = (isDocx && block.type !== 'table')
+      ? `<select class="be-role-select" title="选择该段落的语义角色（保存时自动按学校格式规范排版）">
+          <option value="paragraph"${curRole === 'paragraph' ? ' selected' : ''}>正文</option>
+          <option value="h1"${curRole === 'h1' ? ' selected' : ''}>一级标题</option>
+          <option value="h2"${curRole === 'h2' ? ' selected' : ''}>二级标题</option>
+          <option value="h3"${curRole === 'h3' ? ' selected' : ''}>三级标题</option>
+          <option value="caption"${curRole === 'caption' ? ' selected' : ''}>图题/表题</option>
+          <option value="list"${curRole === 'list' ? ' selected' : ''}>列表项</option>
+        </select>`
+      : '';
+    const locLabel = isDocx ? `Word 块 #${(block.bodyIndex ?? block.startLine) + 1}` : `第 ${block.startLine + 1} 行`;
 
     const bar = document.createElement('div');
     bar.className = 'block-editor-bar';
     bar.innerHTML = `
-      <span class="block-editor-tag">${TYPE_LABELS[block.type] || '段落'} · 第 ${block.startLine + 1} 行</span>
+      <span class="block-editor-tag">${TYPE_LABELS[block.type] || '段落'} · ${locLabel}</span>
+      ${roleSelectHtml}
       <div class="block-editor-actions">
         <button type="button" class="be-btn be-primary" data-act="done" title="应用修改 (Ctrl+Enter)">完成</button>
         <button type="button" class="be-btn be-save" data-act="save" title="应用并保存到原文件 (Ctrl+S)">保存</button>
@@ -450,6 +541,9 @@
         <button type="button" class="be-btn be-danger" data-act="delete" title="删除当前块">删除</button>
         <button type="button" class="be-btn" data-act="cancel" title="放弃本次修改 (Esc)">取消</button>
       </div>`;
+
+    const roleSel = bar.querySelector('.be-role-select');
+    const getRole = () => (roleSel ? roleSel.value : (block.role || ''));
 
     const ta = document.createElement('textarea');
     const useMono = block.type === 'math' || block.type === 'table' || block.type === 'code' || block.type === 'texmeta' || (isTex && block.type === 'image');
@@ -473,7 +567,7 @@
       const posHint = pos >= 0
         ? (block.type === 'math' ? ` · 光标在第 ${lineNo} 行` : ` · 光标位置已蓝线标出`)
         : '';
-      livePreview.innerHTML = `<div class="live-preview-label">实时排版预览${posHint}</div>${renderDocBlockHtml(fake, isTex, pos, autoEqNum)}`;
+      livePreview.innerHTML = `<div class="live-preview-label">实时排版预览${posHint}</div>${renderDocBlockHtml(fake, isTex, pos, autoEqNum, isDocx)}`;
     }
 
     ta.addEventListener('input', () => {
@@ -486,9 +580,9 @@
     });
     ta.addEventListener('keydown', (e) => {
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key === 'Enter') {
-        e.preventDefault(); e.stopPropagation(); callbacks.onCommit(ta.value, false);
+        e.preventDefault(); e.stopPropagation(); callbacks.onCommit(ta.value, false, getRole());
       } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 's') {
-        e.preventDefault(); e.stopPropagation(); callbacks.onCommit(ta.value, true);
+        e.preventDefault(); e.stopPropagation(); callbacks.onCommit(ta.value, true, getRole());
       } else if (e.key === 'Escape') {
         e.preventDefault(); e.stopPropagation(); callbacks.onCancel();
       }
@@ -503,16 +597,16 @@
       if (delBtn) { delBtn.textContent = '删除'; delBtn.classList.remove('arming'); }
     }
 
-    bar.addEventListener('mousedown', (e) => e.preventDefault());
+    bar.addEventListener('mousedown', (e) => { if (!e.target.closest('select')) e.preventDefault(); });
     bar.addEventListener('click', (e) => {
       const btn = e.target.closest('[data-act]');
       if (!btn) return;
       const act = btn.dataset.act;
       if (act !== 'delete') disarmDelete();
-      if (act === 'done') callbacks.onCommit(ta.value, false);
-      else if (act === 'save') callbacks.onCommit(ta.value, true);
+      if (act === 'done') callbacks.onCommit(ta.value, false, getRole());
+      else if (act === 'save') callbacks.onCommit(ta.value, true, getRole());
       else if (act === 'cancel') callbacks.onCancel();
-      else if (act === 'insert') callbacks.onInsertAfter(ta.value);
+      else if (act === 'insert') callbacks.onInsertAfter(ta.value, getRole());
       else if (act === 'delete') {
         if (!deleteArmed) {
           deleteArmed = true;
@@ -531,7 +625,7 @@
     wrap.appendChild(ta);
     wrap.appendChild(livePreview);
     requestAnimationFrame(() => { autoResize(ta); updateLivePreview(); ta.focus(); });
-    return { wrap, ta };
+    return { wrap, ta, getRole };
   }
 
   const FIG_STATUS_META = {
@@ -680,9 +774,12 @@
     const {
       container, sheetEl, headerEl, pageBadgeEl, fetchBlobUrl,
       onTextChange, onLiveInput, onSaveRequest, onSaveFigureTag, onSaveBlockTag, onCopyPrompt,
+      onDocxPatch, onReadOnlyNotice,
     } = opts;
     let fullText = '';
     let filePath = '';
+    let docKind = 'md';
+    let docxModel = null;
     let currentPreset = null;
     let chapterHeaderText = '';
     let blocks = [];
@@ -690,6 +787,7 @@
     let eqNums = [];
     let activeIdx = -1;
     let activeTa = null;
+    let activeGetRole = null;
     let pageTops = [0];
     let totalPages = 1;
     let wideMathBlocks = [];
@@ -852,16 +950,20 @@
     async function hydrateImages(rootEl, forceBust = false) {
       const targetFile = filePath;
       if (!targetFile) return;
-      const imgs = rootEl.querySelectorAll('img[data-rel-src]');
+      const imgs = rootEl.querySelectorAll('img[data-rel-src], img[data-docx-rel]');
       for (const img of imgs) {
         img.addEventListener('load', () => schedulePaginate(60), { once: true });
-        const rel = img.getAttribute('data-rel-src') || '';
-        if (!rel || /^https?:|^data:/i.test(rel)) { img.src = rel; continue; }
-        const key = `${targetFile}::${rel}`;
+        const docxRel = img.getAttribute('data-docx-rel') || '';
+        const rel = docxRel || img.getAttribute('data-rel-src') || '';
+        if (!rel) continue;
+        if (!docxRel && /^https?:|^data:/i.test(rel)) { img.src = rel; continue; }
+        if (docxRel && !/^media\//i.test(docxRel)) continue;
+        const key = `${targetFile}::${docxRel ? 'docx:' : ''}${rel}`;
         if (!forceBust && imgCache.has(key)) { img.src = imgCache.get(key); continue; }
         try {
           const bust = forceBust ? `&_t=${Date.now()}` : '';
-          const url = `/api/asset?base=${encodeURIComponent(targetFile)}&rel=${encodeURIComponent(rel)}${bust}`;
+          const endpoint = docxRel ? '/api/docx/asset' : '/api/asset';
+          const url = `${endpoint}?base=${encodeURIComponent(targetFile)}&rel=${encodeURIComponent(rel)}${bust}`;
           const blobUrl = await fetchBlobUrl(url);
           if (filePath !== targetFile) { URL.revokeObjectURL(blobUrl); return; }
           if (imgCache.has(key)) URL.revokeObjectURL(imgCache.get(key));
@@ -880,6 +982,7 @@
     }
 
     function getLiveContent() {
+      if (docKind === 'docx') return fullText;
       if (activeIdx >= 0 && activeTa && blocks[activeIdx]) {
         return spliceBlockText(fullText, blocks[activeIdx], activeTa.value);
       }
@@ -944,6 +1047,19 @@
       const idx = activeIdx;
       const blk = blocks[idx];
       const val = activeTa.value;
+      const role = activeGetRole ? activeGetRole() : (blk.role || '');
+      if (docKind === 'docx') {
+        activeIdx = -1;
+        activeTa = null;
+        activeGetRole = null;
+        const changed = val !== blk.raw || (role && role !== blk.role);
+        renderAll();
+        if (changed && onDocxPatch) {
+          const op = !val.trim() ? 'delete' : 'update';
+          onDocxPatch({ op, bodyIndex: blk.bodyIndex, text: val, role });
+        }
+        return changed;
+      }
       const isDel = !val.trim();
       const changed = val !== blk.raw;
       const next = isDel
@@ -959,17 +1075,34 @@
       if (activeIdx >= 0) commitActive(false);
       const blk = blocks[idx];
       if (!blk) return;
+      if (docKind === 'docx' && blk.editable === false) {
+        if (onReadOnlyNotice) onReadOnlyNotice(blk.protectedReason || '该 Word 原生对象受保护（只读）');
+        return;
+      }
       const node = sheetEl.querySelector(`.paper-block[data-idx="${idx}"]`);
       if (!node) return;
       activeIdx = idx;
       node.classList.add('editing');
       node.innerHTML = '';
       const isTex = isTexPath(filePath);
-      const { wrap, ta } = buildEditorBox(blk, {
+      const isDocx = docKind === 'docx';
+      const { wrap, ta, getRole } = buildEditorBox(blk, {
         onLiveInput: () => {
-          if (onLiveInput) onLiveInput(getLiveContent());
+          if (!isDocx && onLiveInput) onLiveInput(getLiveContent());
         },
-        onCommit: (val, saveNow) => {
+        onCommit: (val, saveNow, role) => {
+          if (isDocx) {
+            activeIdx = -1;
+            activeTa = null;
+            activeGetRole = null;
+            const changed = val !== blk.raw || (role && role !== blk.role);
+            renderAll();
+            if (changed && onDocxPatch) {
+              const op = !val.trim() ? 'delete' : 'update';
+              onDocxPatch({ op, bodyIndex: blk.bodyIndex, text: val, role });
+            }
+            return;
+          }
           const isDel = !val.trim();
           const changed = val !== blk.raw;
           const next = isDel
@@ -979,13 +1112,29 @@
           applyNewText(next, { saveNow });
         },
         onCancel: () => {
-          const hadLiveEdit = activeTa && activeTa.value !== blk.raw;
+          const hadLiveEdit = !isDocx && activeTa && activeTa.value !== blk.raw;
           activeIdx = -1;
           activeTa = null;
+          activeGetRole = null;
           renderAll();
           if (hadLiveEdit && onTextChange) onTextChange(fullText, { immediateSave: true });
         },
-        onInsertAfter: (val) => {
+        onInsertAfter: (val, role) => {
+          if (isDocx) {
+            activeIdx = -1;
+            activeTa = null;
+            activeGetRole = null;
+            renderAll();
+            if (onDocxPatch) {
+              const changed = val !== blk.raw || (role && role !== blk.role);
+              onDocxPatch({
+                op: 'insert_after', bodyIndex: blk.bodyIndex, text: '在此输入新段落…',
+                updateCurrent: changed ? { text: val, role } : null,
+                reopenNext: true,
+              });
+            }
+            return;
+          }
           const base = val !== blk.raw ? spliceBlockText(fullText, blk, val) : fullText;
           if (val !== blk.raw) syncMigratedBlockTag(idx, base, false);
           const reparsed = parseDocBlocks(base, isTex).blocks;
@@ -994,17 +1143,26 @@
           applyNewText(inserted, { reopenIdx: idx + 1 });
         },
         onDelete: () => {
+          if (isDocx) {
+            activeIdx = -1;
+            activeTa = null;
+            activeGetRole = null;
+            renderAll();
+            if (onDocxPatch) onDocxPatch({ op: 'delete', bodyIndex: blk.bodyIndex });
+            return;
+          }
           const next = deleteBlockText(fullText, blk);
           syncMigratedBlockTag(idx, next, true);
           applyNewText(next, { saveNow: false });
         },
-      }, { isTex, autoEqNum: eqNums[idx] || 0 });
+      }, { isTex, isDocx, autoEqNum: eqNums[idx] || 0 });
       activeTa = ta;
+      activeGetRole = getRole;
       node.appendChild(wrap);
     }
 
     function getTagForImageBlock(blk) {
-      const { src } = parseDocImageMeta(blk.raw, isTexPath(filePath));
+      const { src } = parseDocImageMeta(blk.raw, isTexPath(filePath), blk);
       return src ? (figureTagsByRel[normRelKey(src)] || null) : null;
     }
 
@@ -1029,7 +1187,7 @@
         const blk = blocks[idx];
         if (!blk || el.classList.contains('editing')) return;
         el.querySelectorAll('[data-fig-ui="1"]').forEach((n) => n.remove());
-        const { alt, src } = parseDocImageMeta(blk.raw, isTexPath(filePath));
+        const { alt, src } = parseDocImageMeta(blk.raw, isTexPath(filePath), blk);
         if (!src) return;
         const tag = figureTagsByRel[normRelKey(src)] || null;
         const meta = tag && FIG_STATUS_META[tag.status];
@@ -1257,8 +1415,9 @@
 
     function renderAll(changedSet = null) {
       const scrollTop = container.scrollTop;
-      const isTex = isTexPath(filePath);
-      blocks = parseDocBlocks(fullText, isTex).blocks;
+      const isDocx = docKind === 'docx';
+      const isTex = !isDocx && isTexPath(filePath);
+      blocks = isDocx ? ((docxModel && Array.isArray(docxModel.blocks)) ? docxModel.blocks : []) : parseDocBlocks(fullText, isTex).blocks;
       blockAnchors = computeFileBlockAnchors(blocks);
       let eqSeq = 0;
       eqNums = blocks.map((b) => {
@@ -1268,7 +1427,9 @@
       });
       sheetEl.innerHTML = '';
       if (headerEl) {
-        if (isTex && window.TexParser) {
+        if (isDocx) {
+          chapterHeaderText = (docxModel && docxModel.headerText) || '';
+        } else if (isTex && window.TexParser) {
           chapterHeaderText = window.TexParser.extractTexHeader(blocks);
         } else {
           const h1 = blocks.find((b) => b.type === 'heading' && /^#\s+/.test(b.raw));
@@ -1279,8 +1440,8 @@
       if (!blocks.length) {
         const empty = document.createElement('div');
         empty.className = 'paper-empty';
-        empty.textContent = '空文档 — 点击此处开始输入正文';
-        empty.onclick = () => applyNewText('在此输入正文…', { reopenIdx: 0 });
+        empty.textContent = isDocx ? '当前 Word 文档暂无可显示的段落块' : '空文档 — 点击此处开始输入正文';
+        if (!isDocx) empty.onclick = () => applyNewText('在此输入正文…', { reopenIdx: 0 });
         sheetEl.appendChild(empty);
         totalPages = 1;
         pageTops = [0];
@@ -1290,13 +1451,15 @@
       const frag = document.createDocumentFragment();
       blocks.forEach((blk, idx) => {
         const el = document.createElement('div');
-        el.className = `paper-block paper-type-${blk.type}`;
+        const readonly = isDocx && blk.editable === false;
+        el.className = `paper-block paper-type-${blk.type}${readonly ? ' docx-readonly' : ''}`;
         if (changedSet && changedSet.has(idx)) el.classList.add('sync-flash');
         el.dataset.idx = String(idx);
         const tagBtnHtml = (blk.type !== 'image' && blk.type !== 'texmeta')
           ? `<button type="button" class="blk-tag-btn" data-blk-ui="1" title="给此段落/块添加待修改标签（不改原文件）">🏷 标记待改</button>`
           : '';
-        el.innerHTML = `<span class="block-hover-tag"><span>${TYPE_LABELS[blk.type] || '段落'} · 点击编辑</span>${tagBtnHtml}</span>${renderDocBlockHtml(blk, isTex, -1, eqNums[idx] || 0)}`;
+        const hoverLabel = readonly ? `${TYPE_LABELS[blk.type] || '对象'} · 🔒 只读保护` : `${TYPE_LABELS[blk.type] || '段落'} · 点击编辑`;
+        el.innerHTML = `<span class="block-hover-tag"><span>${hoverLabel}</span>${tagBtnHtml}</span>${renderDocBlockHtml(blk, isTex, -1, eqNums[idx] || 0, isDocx)}`;
         const trig = el.querySelector('.blk-tag-btn');
         if (trig) {
           trig.addEventListener('mousedown', (e) => e.stopPropagation());
@@ -1383,14 +1546,16 @@
 
     return {
       syncFromSource(nextText, { nextPath, preset, highlightChanges = false } = {}) {
-        const switched = Boolean(nextPath && nextPath !== filePath);
+        const switched = Boolean((nextPath && nextPath !== filePath) || docKind === 'docx');
         if (switched) {
           clearImgCache();
-          filePath = nextPath;
+          if (nextPath) filePath = nextPath;
           undoStack.length = 0;
           figureTagsByRel = {};
           blockTagsByAnchor = {};
         }
+        docKind = isTexPath(filePath) ? 'tex' : 'md';
+        docxModel = null;
         if (preset) { currentPreset = preset; applyPresetStyle(sheetEl, preset); }
         const normalizedNext = String(nextText || '');
         if (!switched && !highlightChanges && activeIdx < 0 && normalizedNext === fullText && blocks.length > 0) {
@@ -1403,6 +1568,7 @@
         fullText = normalizedNext;
         activeIdx = -1;
         activeTa = null;
+        activeGetRole = null;
         const nextBlocks = parseDocBlocks(fullText, isTexPath(filePath)).blocks;
         let changed = null;
         if (prevRaws) {
@@ -1411,6 +1577,37 @@
         }
         renderAll(changed);
       },
+      syncFromDocx(nextDocx, { nextPath, preset, highlightChanges = false, reopenBodyIndex = -1 } = {}) {
+        const switched = Boolean((nextPath && nextPath !== filePath) || docKind !== 'docx');
+        if (switched) {
+          clearImgCache();
+          if (nextPath) filePath = nextPath;
+          undoStack.length = 0;
+          figureTagsByRel = {};
+          blockTagsByAnchor = {};
+        }
+        docKind = 'docx';
+        if (preset) { currentPreset = preset; applyPresetStyle(sheetEl, preset); }
+        const prevRaws = highlightChanges ? blocks.map((b) => b.raw) : null;
+        docxModel = nextDocx || { blocks: [], plainText: '', headerText: '' };
+        fullText = String(docxModel.plainText || '');
+        openTagIdx = -1;
+        openBlockTagIdx = -1;
+        activeIdx = -1;
+        activeTa = null;
+        activeGetRole = null;
+        let changed = null;
+        if (prevRaws && Array.isArray(docxModel.blocks)) {
+          changed = new Set();
+          docxModel.blocks.forEach((b, i) => { if (prevRaws[i] !== b.raw) changed.add(i); });
+        }
+        renderAll(changed);
+        if (reopenBodyIndex >= 0) {
+          const targetIdx = blocks.findIndex((b) => b.bodyIndex === reopenBodyIndex);
+          if (targetIdx >= 0) openBlockEditor(targetIdx);
+        }
+      },
+      isDocxMode() { return docKind === 'docx'; },
       applyPreset(preset) { currentPreset = preset; applyPresetStyle(sheetEl, preset); schedulePaginate(40); },
       setFigureTags(byRel) { figureTagsByRel = byRel || {}; refreshAllFigureTags(); schedulePaginate(40); },
       setBlockTags(byAnchor) { blockTagsByAnchor = byAnchor || {}; refreshAllBlockTags(); schedulePaginate(40); },

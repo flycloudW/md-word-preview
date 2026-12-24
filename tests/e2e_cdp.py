@@ -278,7 +278,11 @@ def verify_tags_mcp_and_editing(cdp: CDP, data_dir: Path, work_dir: Path, base_u
         assert init_r["result"]["serverInfo"]["name"] == "md-word-preview-mcp", init_r
         tools_r = mcp.call("tools/list")
         tnames = [t["name"] for t in tools_r["result"]["tools"]]
-        assert set(tnames) == {"open_in_preview", "list_figure_tags", "update_figure_tag", "list_block_tags", "update_block_tag", "create_snapshot", "list_history"}, tnames
+        assert set(tnames) == {
+            "open_in_preview", "list_figure_tags", "update_figure_tag",
+            "list_block_tags", "update_block_tag", "create_snapshot", "list_history",
+            "read_docx_blocks", "patch_docx_block", "apply_format_spec_to_docx",
+        }, tnames
 
         list_r = mcp.call("tools/call", {"name": "list_figure_tags", "arguments": {"file_path": str(scratch_md)}})
         list_data = json.loads(list_r["result"]["content"][0]["text"])
@@ -490,6 +494,83 @@ def verify_tex_support(cdp: CDP, work_dir: Path, base_url: str):
     print(f"TEX_E2E_PASSED: export_docx={out_docx.stat().st_size}B")
 
 
+def verify_docx_support(cdp: CDP, work_dir: Path, base_url: str):
+    src_docx = REPO_ROOT / "tests" / "fixtures" / "sample_paper.docx"
+    docx_copy = work_dir / "thesis_e2e.docx"
+    shutil.copy2(src_docx, docx_copy)
+    docx_sha0 = hashlib.sha256(docx_copy.read_bytes()).hexdigest()
+
+    cdp.eval(f"""(() => {{
+      const bar = document.getElementById('pathInputBar');
+      if (bar.classList.contains('hidden')) document.getElementById('btnTogglePathEdit').click();
+      document.getElementById('filePathInput').value = {json.dumps(str(docx_copy))};
+      document.getElementById('btnOpenPath').click();
+    }})()""")
+    wait_for(cdp, "document.getElementById('fileNameLabel').textContent === 'thesis_e2e.docx' && !document.getElementById('docxFormatBar').classList.contains('hidden')")
+    wait_for(cdp, "Boolean(document.querySelector('.paper-img')) && document.querySelector('.paper-img').complete && document.querySelector('.paper-img').naturalWidth > 0")
+
+    docx_audit = cdp.eval("""(() => ({
+      mathMml: document.querySelectorAll('.paper-type-math math').length,
+      protectedChips: document.querySelectorAll('.docx-protected-chip').length,
+      tables: document.querySelectorAll('.paper-table').length,
+      imgW: document.querySelector('.paper-img') ? document.querySelector('.paper-img').naturalWidth : 0,
+      lockChecked: Boolean(document.getElementById('chkDocxLockSpec') && document.getElementById('chkDocxLockSpec').checked),
+    }))()""")
+    print("DOCX_AUDIT:", json.dumps(docx_audit, ensure_ascii=False))
+    assert docx_audit["mathMml"] >= 1 and docx_audit["protectedChips"] >= 1 and docx_audit["tables"] == 1 and docx_audit["imgW"] > 0 and docx_audit["lockChecked"], docx_audit
+
+    # Tag embedded Word figure -> verify zero .docx mutation!
+    cdp.eval("document.querySelector('.fig-add-btn').click()")
+    wait_for(cdp, "Boolean(document.querySelector('[data-fig-ui=\"1\"] .fig-te-ta'))")
+    cdp.eval("""(() => {
+      document.querySelector('[data-fig-ui="1"] .fig-te-ta').value = 'Word 内嵌图清晰度微调';
+      document.querySelector('[data-fig-ui="1"] [data-act="save"]').click();
+    })()""")
+    wait_for(cdp, "Boolean(document.querySelector('.paper-type-image .fig-tag-banner.st-todo'))")
+    assert hashlib.sha256(docx_copy.read_bytes()).hexdigest() == docx_sha0, "Tagging mutated .docx!"
+
+    # Edit a paragraph with semantic role selector visible
+    cdp.eval("document.querySelector('.paper-block.paper-type-paragraph:not(.docx-readonly)').click()")
+    wait_for(cdp, "Boolean(document.querySelector('.be-role-select')) && Boolean(document.querySelector('.block-editor-ta'))")
+    cdp.eval("""(() => {
+      const ta = document.querySelector('.block-editor-ta');
+      ta.value = '前端纸面按学校规范锁定改写后的 Word 正文段落。';
+      document.querySelector('.block-editor-bar [data-act="save"]').click();
+    })()""")
+    wait_for(cdp, "document.body.innerText.includes('按学校规范锁定改写后的 Word 正文段落')")
+    time.sleep(0.3)
+    cdp.shot(SHOT_DIR / "06_docx_paper_editor.png")
+
+    # Apply current format spec -> auto backup -> binary restore back to byte-identical original!
+    cdp.eval("document.getElementById('btnDocxApplySpec').click()")
+    wait_for(cdp, "Number(document.getElementById('historyBadge').textContent || 0) >= 3")
+    cdp.eval("document.getElementById('btnHistory').click()")
+    wait_for(cdp, "!document.getElementById('historyModal').classList.contains('hidden') && document.querySelectorAll('#historyList .hist-item').length >= 3")
+    cdp.eval("""(() => {
+      const items = document.querySelectorAll('#historyList .hist-item');
+      items[items.length - 1].click();
+    })()""")
+    wait_for(cdp, "!document.getElementById('btnRestoreSnap').disabled")
+    cdp.eval("document.getElementById('btnRestoreSnap').click()")
+    wait_for(cdp, "document.getElementById('btnRestoreSnap').classList.contains('btn-danger-armed')")
+    cdp.eval("document.getElementById('btnRestoreSnap').click()")
+    wait_for(cdp, "document.getElementById('paperSheet').innerText.includes('手术刀级无损编辑能力')")
+    assert hashlib.sha256(docx_copy.read_bytes()).hexdigest() == docx_sha0, "Binary restore failed to match original .docx SHA-256!"
+    cdp.eval("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))")
+
+    # Direct Word COM render of .docx (skipping Pandoc!)
+    req = urllib.request.Request(
+        f"{base_url}/api/render",
+        data=json.dumps({"path": str(docx_copy), "presetId": "cn-thesis", "dpi": 120}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        rdata = json.loads(resp.read().decode("utf-8"))
+    assert rdata["ok"] and rdata["page_count"] >= 1 and rdata["timings_ms"]["pandoc"] == 0, rdata
+    print(f"DOCX_E2E_PASSED: backend={rdata['render_backend']} pages={rdata['page_count']} pandoc_ms=0")
+
+
 def main():
     assert SAMPLE_MD.exists(), f"Missing sample fixture: {SAMPLE_MD}"
     assert EDGE_BIN.exists(), f"Missing browser binary: {EDGE_BIN}"
@@ -513,6 +594,7 @@ def main():
         audit_sample_math(cdp)
         verify_tags_mcp_and_editing(cdp, data_dir, work_dir, base_url)
         verify_tex_support(cdp, work_dir, base_url)
+        verify_docx_support(cdp, work_dir, base_url)
         verify_real_word_render(base_url, work_dir)
 
         assert len(cdp.errors) == 0, f"Console/JS errors: {cdp.errors}"

@@ -204,7 +204,7 @@ export function atomicWriteFileSync(targetPath, content, encoding = 'utf8', { mo
         break;
       }
     }
-    if (lastErr && (lastErr.code === 'EXDEV' || lastErr.code === 'EPERM' || lastErr.code === 'EBUSY')) {
+    if (lastErr && lastErr.code === 'EXDEV') {
       copyFileSync(tmp, abs);
       return;
     }

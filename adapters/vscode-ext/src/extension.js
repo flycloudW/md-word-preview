@@ -139,7 +139,7 @@ function getActiveMarkdownPath() {
   const ed = vscode.window.activeTextEditor;
   if (!ed || !ed.document || ed.document.isUntitled) return '';
   const fsPath = ed.document.uri.fsPath || '';
-  return /\.(md|markdown|tex)$/i.test(fsPath) ? fsPath : '';
+  return /\.(md|markdown|tex|docx)$/i.test(fsPath) ? fsPath : '';
 }
 
 async function notifyCoreOpenFile(filePath) {
@@ -258,18 +258,18 @@ function activate(context) {
   );
 
   context.subscriptions.push(
-    vscode.commands.registerCommand('mdWordPreview.openCurrentFile', async () => {
-      const mdPath = getActiveMarkdownPath();
+    vscode.commands.registerCommand('mdWordPreview.openCurrentFile', async (resourceUri) => {
+      const targetPath = (resourceUri && resourceUri.fsPath) ? resourceUri.fsPath : getActiveMarkdownPath();
       await vscode.commands.executeCommand('mdWordPreview.sidebar.focus');
       await ensureCoreRunning(context.extensionPath);
-      if (mdPath) await provider.openFile(mdPath);
+      if (targetPath) await provider.openFile(targetPath);
     }),
   );
 
   context.subscriptions.push(
-    vscode.commands.registerCommand('mdWordPreview.openInColumn', async () => {
+    vscode.commands.registerCommand('mdWordPreview.openInColumn', async (resourceUri) => {
       const info = await ensureCoreRunning(context.extensionPath);
-      const mdPath = getActiveMarkdownPath();
+      const mdPath = (resourceUri && resourceUri.fsPath) ? resourceUri.fsPath : getActiveMarkdownPath();
       if (splitPanel) {
         splitPanel.reveal(vscode.ViewColumn.Beside, true);
         if (splitPanelToken !== info.token) {

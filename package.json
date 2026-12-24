@@ -1,7 +1,7 @@
 {
   "name": "md-word-preview",
-  "version": "2.1.0",
-  "description": "Cross-platform Markdown & LaTeX (.tex) live paper editor & multi-ADE sidebar companion (1 core + 3 thin adapters + standard MCP)",
+  "version": "2.2.0",
+  "description": "Cross-platform Markdown, LaTeX (.tex) & Word (.docx) format-locked live paper editor & multi-ADE sidebar companion (1 core + 3 thin adapters + standard MCP)",
   "license": "LicenseRef-MITNC-1.0",
   "type": "module",
   "engines": {
