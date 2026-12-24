@@ -15,25 +15,22 @@
 ### 效果预览 / Preview
 
 <p align="center">
-  <img src="./docs/screenshots/01-paper-math-pagination.png" alt="Paper mode with Cambria Math equations and A4 pagination" width="820" />
+  <img src="./docs/screenshots/01-paper-math-pagination.png" alt="VS Code side-by-side Markdown source and Word paper preview sidebar" width="100%" />
   <br />
-  <sub>仿 Word A4 纸面排版 · 离线 Temml (Cambria Math) 多行方程组与纯视觉分页 · Paper mode &amp; offline MathML</sub>
+  <sub><b>IDE 右侧栏并行写论文</b>：左侧资源管理器 + Markdown 源码，右侧仿 Word A4 纸面与离线 Temml (Cambria Math) 多行方程组<br /><b>Side-by-side IDE sidebar</b>: Markdown source on the left, live A4 Word paper &amp; offline MathML equations on the right</sub>
 </p>
 
-<table>
-  <tr>
-    <td width="50%" align="center">
-      <img src="./docs/screenshots/02-live-math-edit.png" alt="Inline block editing with live math preview" />
-      <br />
-      <sub>无损行级块编辑 + 实时公式渲染预览<br />Lossless block editing &amp; live preview</sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="./docs/screenshots/03-figure-tag-and-table.png" alt="Out-of-band figure modification tags and three-line table" />
-      <br />
-      <sub>外挂图片修改标签（MCP 互通 / 一键删除）+ 三线表<br />Out-of-band figure tags (MCP-synced) &amp; three-line table</sub>
-    </td>
-  </tr>
-</table>
+<p align="center">
+  <img src="./docs/screenshots/02-live-math-edit.png" alt="Inline block editing with live Cambria Math preview inside IDE sidebar" width="100%" />
+  <br />
+  <sub><b>侧栏无损行级块编辑</b>：点击任意段落/公式原地修改，下方实时预览渲染结果并自动同步原 <code>.md</code><br /><b>Lossless block editing in sidebar</b>: Click any block or equation to edit in-place with live MathML preview</sub>
+</p>
+
+<p align="center">
+  <img src="./docs/screenshots/03-figure-tag-and-table.png" alt="Out-of-band figure revision tags synced with MCP alongside clean untouched Markdown" width="100%" />
+  <br />
+  <sub><b>外挂图片修改标签（绝不污染源码）</b>：左侧 <code>.md</code> 保持纯净，右侧原地标注待改备注、一键删除或通过 MCP 同步给画图 Agent<br /><b>Out-of-band figure tags (zero <code>.md</code> pollution)</b>: Clean Markdown on the left; revision banner, one-click delete &amp; MCP sync on the right</sub>
+</p>
 
 ---
 
