@@ -282,6 +282,7 @@ def verify_tags_mcp_and_editing(cdp: CDP, data_dir: Path, work_dir: Path, base_u
             "open_in_preview", "list_figure_tags", "update_figure_tag",
             "list_block_tags", "update_block_tag", "create_snapshot", "list_history",
             "read_docx_blocks", "patch_docx_block", "apply_format_spec_to_docx",
+            "list_revision_queue", "submit_revision_proposal", "list_proposals", "reply_proposal_feedback",
         }, tnames
 
         list_r = mcp.call("tools/call", {"name": "list_figure_tags", "arguments": {"file_path": str(scratch_md)}})
@@ -571,6 +572,100 @@ def verify_docx_support(cdp: CDP, work_dir: Path, base_url: str):
     print(f"DOCX_E2E_PASSED: backend={rdata['render_backend']} pages={rdata['page_count']} pandoc_ms=0")
 
 
+def verify_close_dark_drop_and_review(cdp: CDP, work_dir: Path, base_url: str):
+    # 1. Close current file -> return cleanly to welcome screen
+    cdp.eval("document.getElementById('btnCloseFile').click()")
+    wait_for(cdp, "document.getElementById('welcomeView').classList.contains('active') && document.getElementById('btnCloseFile').classList.contains('hidden')")
+
+    # 2. Simulate Antigravity host injecting dark Tailwind/shadcn --muted (#27272a) & assert high contrast!
+    cdp.eval("""(() => {
+      document.documentElement.style.setProperty('--background', '#090b0f');
+      document.documentElement.style.setProperty('--foreground', '#edf0f7');
+      document.documentElement.style.setProperty('--muted', '#27272a');
+      document.documentElement.style.setProperty('--border', '#27272a');
+      window.postMessage({ type: 'theme-change', payload: { cssVariables: { '--background': '#090b0f', '--muted': '#27272a' } } }, '*');
+    })()""")
+    wait_for(cdp, "document.documentElement.dataset.theme === 'dark'")
+    contrast = cdp.eval("""(() => {
+      const lum = (el) => {
+        if (!el) return -1;
+        const m = getComputedStyle(el).color.match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)/);
+        return m ? (0.299 * +m[1] + 0.587 * +m[2] + 0.114 * +m[3]) / 255 : -1;
+      };
+      return {
+        theme: document.documentElement.dataset.theme,
+        pLum: lum(document.querySelector('.welcome-card p')),
+        titleLum: lum(document.querySelector('.recent-title')),
+        pathLum: lum(document.querySelector('.recent-item .rpath')),
+        btnText: (document.getElementById('btnWelcomePick') || {}).textContent || '',
+      };
+    })()""")
+    time.sleep(0.25)
+    cdp.shot(SHOT_DIR / "07_welcome_dark.png")
+    print("DARK_CONTRAST_AUDIT:", json.dumps(contrast, ensure_ascii=False))
+    assert contrast["theme"] == "dark" and contrast["pLum"] > 0.65 and contrast["titleLum"] > 0.55 and ".docx" in contrast["btnText"], contrast
+
+    # 3. File Picker Modal shows MD / TEX / DOCX badges & Word filter chip works
+    cdp.eval(f"""(() => {{
+      document.getElementById('btnWelcomePick').click();
+      document.getElementById('scanRootInput').value = {json.dumps(str(work_dir))};
+      document.getElementById('btnScanFiles').click();
+    }})()""")
+    wait_for(cdp, "document.querySelectorAll('#fileList .ext-badge-docx').length >= 1")
+    cdp.eval("document.querySelector('#fileFilterBar [data-ext=\"docx\"]').click()")
+    wait_for(cdp, "document.querySelectorAll('#fileList .file-item').length >= 1 && document.querySelectorAll('#fileList .ext-badge-md').length === 0")
+    cdp.eval("document.querySelector('#fileFilterBar [data-ext=\"all\"]').click(); document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));")
+    wait_for(cdp, "document.getElementById('fileModal').classList.contains('hidden')")
+
+    # 4. Dual-zone dashed drag-and-drop overlay renders both Edit & Format dashed zones
+    cdp.eval("""(() => {
+      const ev = new Event('dragenter', { bubbles: true, cancelable: true });
+      window.dispatchEvent(ev);
+    })()""")
+    wait_for(cdp, "!document.getElementById('dropOverlay').classList.contains('hidden') && Boolean(document.getElementById('dropZoneEdit')) && Boolean(document.getElementById('dropZoneFormat'))")
+    time.sleep(0.2)
+    cdp.shot(SHOT_DIR / "08_dual_drop_zones.png")
+    cdp.eval("window.dispatchEvent(new Event('blur'))")
+    wait_for(cdp, "document.getElementById('dropOverlay').classList.contains('hidden')")
+
+    # 5. Open scratch_ch.md -> stage subagent proposal -> inspect in-place diff + review drawer -> accept!
+    scratch_md = work_dir / "scratch_ch.md"
+    cdp.eval(f"""(() => {{
+      const bar = document.getElementById('pathInputBar');
+      if (bar.classList.contains('hidden')) document.getElementById('btnTogglePathEdit').click();
+      document.getElementById('filePathInput').value = {json.dumps(str(scratch_md))};
+      document.getElementById('btnOpenPath').click();
+    }})()""")
+    wait_for(cdp, "document.getElementById('fileNameLabel').textContent === 'scratch_ch.md' && document.querySelectorAll('.paper-block').length >= 3")
+
+    req = urllib.request.Request(
+        f"{base_url}/api/proposals/submit",
+        data=json.dumps({
+            "mdPath": str(scratch_md), "targetKind": "block",
+            "baseText": "第二段用于测试两步删除。",
+            "proposedText": "第二段已通过并发子代理优化并由审阅队列原子采纳。",
+            "rationale": "统一学术语气并消除口语表达", "workerLabel": "Subagent-B1", "ticketId": "B1",
+        }).encode("utf-8"),
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        sub = json.loads(resp.read().decode("utf-8"))
+    assert sub["ok"], sub
+    wait_for(cdp, "Boolean(document.querySelector('#paperSheet .prop-review-card .prop-diff-add')) && document.getElementById('reviewBadge').textContent === '1'")
+    cdp.eval("document.getElementById('btnReviewQueue').click()")
+    wait_for(cdp, "!document.getElementById('reviewDrawer').classList.contains('hidden') && document.querySelectorAll('#reviewDrawerList .drawer-prop-card').length === 1")
+    time.sleep(0.25)
+    cdp.shot(SHOT_DIR / "09_review_queue.png")
+
+    # Click Accept inside in-place review card -> disk updates & badge clears!
+    cdp.eval("document.querySelector('#paperSheet .prop-review-card .prop-btn-accept').click()")
+    wait_for(cdp, "document.getElementById('paperSheet').innerText.includes('由审阅队列原子采纳') && document.getElementById('reviewBadge').classList.contains('hidden')")
+    assert "由审阅队列原子采纳" in scratch_md.read_text(encoding="utf-8")
+    cdp.eval("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))")
+    wait_for(cdp, "document.getElementById('reviewDrawer').classList.contains('hidden')")
+    print("CLOSE_DARK_DROP_REVIEW_E2E_PASSED")
+
+
 def main():
     assert SAMPLE_MD.exists(), f"Missing sample fixture: {SAMPLE_MD}"
     assert EDGE_BIN.exists(), f"Missing browser binary: {EDGE_BIN}"
@@ -595,6 +690,7 @@ def main():
         verify_tags_mcp_and_editing(cdp, data_dir, work_dir, base_url)
         verify_tex_support(cdp, work_dir, base_url)
         verify_docx_support(cdp, work_dir, base_url)
+        verify_close_dark_drop_and_review(cdp, work_dir, base_url)
         verify_real_word_render(base_url, work_dir)
 
         assert len(cdp.errors) == 0, f"Console/JS errors: {cdp.errors}"

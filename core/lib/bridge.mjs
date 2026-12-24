@@ -4,6 +4,7 @@ import {
   copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync,
   readFileSync, rmSync, statSync,
 } from 'node:fs';
+import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import {
   CORE_DIR, ENGINE_DIR, atomicWriteFileSync, detectCapabilities, detectPython,
@@ -95,14 +96,18 @@ function defaultScanRoots() {
 export function normalizeRawPath(raw) {
   let s = String(raw || '').trim();
   if (!s) return '';
-  s = s.replace(/^["'<]+|["'>]+$/g, '').trim();
-  const hrefMatch = s.match(/href=["']([^"']+)["']/i);
-  if (hrefMatch) s = hrefMatch[1].trim();
+  s = s.replace(/&amp;/g, '&').replace(/^["'<]+|["'>]+$/g, '').trim();
+  const mdLink = s.match(/^\[[^\]]*\]\(([^)]+)\)$/);
+  if (mdLink) s = mdLink[1].trim();
+  const attrMatch = s.match(/(?:href|data-uri|data-path|data-href)=["']([^"']+)["']/i);
+  if (attrMatch) s = attrMatch[1].trim();
   s = s.split(/\r?\n/).find((ln) => ln.trim() && !ln.trim().startsWith('#')) || s;
   s = s.trim();
-  if (/^file:\/\//i.test(s)) {
+  if (/^(?:file|vscode-file|antigravity):\/\//i.test(s)) {
     s = s.replace(/[#?].*$/, '');
     try { s = decodeURIComponent(s); } catch {}
+    s = s.replace(/^vscode-file:\/\/vscode-app\/?/i, '');
+    s = s.replace(/^antigravity:\/\/file\/?/i, '');
     s = s.replace(/^file:\/\/(?:localhost)?\/?/i, '');
     if (process.platform === 'win32') {
       if (/^\/[A-Za-z]:/.test(s)) s = s.slice(1);
@@ -269,7 +274,13 @@ export function createBridge({ dataDir = '', pythonOverride = '', renderBackend 
     if (typeof src.autoRefresh === 'boolean') cleanPatch.autoRefresh = src.autoRefresh;
     if (Number.isFinite(Number(src.dpi))) cleanPatch.dpi = Math.max(72, Math.min(600, Math.round(Number(src.dpi))));
     return withFileLock(paths.statePath, () => {
-      const next = { ...loadState(), ...cleanPatch };
+      const cur = loadState();
+      const next = { ...cur, ...cleanPatch };
+      if (typeof cleanPatch.lastFile === 'string' && cleanPatch.lastFile.trim()) {
+        const dir = dirname(resolve(cleanPatch.lastFile));
+        const prevDirs = Array.isArray(cur.recentDirs) ? cur.recentDirs : [];
+        next.recentDirs = [dir, ...prevDirs.filter((d) => d && d.toLowerCase() !== dir.toLowerCase())].slice(0, 16);
+      }
       atomicWriteFileSync(paths.statePath, JSON.stringify(next, null, 2), 'utf8');
       return next;
     });
@@ -584,68 +595,156 @@ export function createBridge({ dataDir = '', pythonOverride = '', renderBackend 
     }
   }
 
-  function resolveDroppedTarget({ raw = '', candidates = [], fileName = '', fileSize = 0, lastModified = 0 }) {
+  const ALLOWED_DROP_EXTS = new Set(['.md', '.markdown', '.tex', '.docx', '.cls', '.sty', '.zip', '.txt', '.json']);
+  const dataDirAbs = resolve(paths.dataDir);
+  const isInsideDataDir = (p) => {
+    const rel = relative(dataDirAbs, resolve(p));
+    return !rel || (!rel.startsWith('..') && !isAbsolute(rel));
+  };
+  const isAllowedDropFile = (p) => {
+    try {
+      const abs = resolve(p);
+      if (isInsideDataDir(abs)) return false;
+      if (!ALLOWED_DROP_EXTS.has(extname(abs).toLowerCase())) return false;
+      return existsSync(abs) && statSync(abs).isFile();
+    } catch { return false; }
+  };
+
+  function expandDropCandidates(items) {
+    const out = [];
+    for (const rawItem of items.slice(0, 48)) {
+      if (!rawItem || out.length >= 64) continue;
+      const s = String(rawItem).trim().slice(0, 4096);
+      if (!s) continue;
+      if ((s.startsWith('[') && s.endsWith(']')) || (s.startsWith('{') && s.endsWith('}'))) {
+        try {
+          const parsed = JSON.parse(s);
+          const arr = Array.isArray(parsed) ? parsed.slice(0, 24) : [parsed];
+          for (const entry of arr) {
+            if (typeof entry === 'string') out.push(entry);
+            else if (entry && typeof entry === 'object') {
+              for (const k of ['resource', 'fsPath', 'path', 'uri', 'url', 'filePath']) {
+                const v = entry[k];
+                if (typeof v === 'string') out.push(v);
+                else if (v && typeof v === 'object') {
+                  if (typeof v.fsPath === 'string') out.push(v.fsPath);
+                  else if (typeof v.path === 'string') out.push(v.path);
+                }
+              }
+            }
+          }
+          continue;
+        } catch {}
+      }
+      out.push(s);
+    }
+    return out;
+  }
+
+  function extractDropFileName(rawStr) {
+    const s = String(rawStr || '').slice(0, 2048);
+    const parts = s.split(/[\\/\r\n\t"'<>()[\]]+/);
+    for (let i = parts.length - 1; i >= 0; i--) {
+      const seg = parts[i].trim().replace(/[?#].*$/, '');
+      if (!seg || seg.length > 260) continue;
+      const ext = extname(seg).toLowerCase();
+      if (ALLOWED_DROP_EXTS.has(ext) && !/[:*?"<>|]/.test(seg)) return seg;
+    }
+    return '';
+  }
+
+  function resolveDroppedTarget({ raw = '', candidates = [], workspaceRoots = [], fileName = '', fileSize = 0, lastModified = 0 }) {
     const st = loadState();
-    const roots = [...new Set([
+    const wsDirs = (Array.isArray(workspaceRoots) ? workspaceRoots.slice(0, 12) : [])
+      .map((u) => normalizeRawPath(u))
+      .filter((d) => d && existsSync(d) && !isInsideDataDir(d));
+    const tier1 = [...new Set([
       st.lastFile ? dirname(st.lastFile) : '',
+      ...(Array.isArray(st.recentDirs) ? st.recentDirs : []),
+      ...wsDirs,
+    ].filter((d) => d && !isInsideDataDir(d)))];
+    const tier2 = [...new Set([
       ...(st.scanRoots || []),
       ...defaultScanRoots(),
       process.cwd(),
-    ].filter(Boolean))];
+    ].filter((d) => d && !isInsideDataDir(d)))];
+    const home = homedir();
+    const tier3 = ['Desktop', 'Downloads', 'Documents'].map((sub) => join(home, sub)).filter((d) => existsSync(d));
+    const allRoots = [...new Set([...tier1, ...tier2])];
 
-    const rawList = [raw, ...(Array.isArray(candidates) ? candidates : [])].filter(Boolean);
+    const rawList = expandDropCandidates([raw, ...(Array.isArray(candidates) ? candidates : [])]);
     for (const item of rawList) {
       const norm = normalizeRawPath(item);
       if (!norm) continue;
-      if (isAbsolute(norm) && existsSync(norm)) return { ok: true, path: resolve(norm), matchType: 'exact' };
-      for (const r of roots) {
-        const joined = join(r, norm);
-        if (existsSync(joined)) return { ok: true, path: resolve(joined), matchType: 'relative' };
+      if (isAbsolute(norm) && isAllowedDropFile(norm)) return { ok: true, path: resolve(norm), matchType: 'exact' };
+      for (const r of allRoots) {
+        const absR = resolve(r);
+        const joined = resolve(absR, norm);
+        const rel = relative(absR, joined);
+        if (rel.startsWith('..') || isAbsolute(rel)) continue;
+        if (isAllowedDropFile(joined)) return { ok: true, path: joined, matchType: 'relative' };
       }
     }
 
-    let targetName = String(fileName || '').trim();
+    let targetName = extractDropFileName(fileName);
     if (!targetName) {
       for (const item of rawList) {
-        const m = String(item).match(/([^\\/:*?"<>|\r\n]+\.(?:md|markdown|docx|txt))/i);
-        if (m) { targetName = m[1].trim(); break; }
+        const hit = extractDropFileName(item);
+        if (hit) { targetName = hit; break; }
       }
     }
-    if (!targetName) return { ok: false, error: '未在拖放内容中识别到 .md 或 .docx 文件' };
+    if (!targetName) return { ok: false, error: '未在拖放内容中识别到支持的文档或模板文件（.md / .tex / .docx / .cls / .zip / .txt）' };
 
     const targetLower = targetName.toLowerCase();
     const matches = [];
-    const walkDeadline = Date.now() + 400;
-    let visited = 0;
-    function walk(dir, depth) {
-      if (depth > 5 || matches.length > 50 || visited >= 4000 || Date.now() > walkDeadline) return;
-      let entries;
-      try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
-      for (const ent of entries) {
-        visited++;
-        if (visited >= 4000 || Date.now() > walkDeadline) return;
-        const full = join(dir, ent.name);
-        if (ent.isDirectory()) {
-          if (!SKIP_DIRS.has(ent.name) && !ent.name.startsWith('.')) walk(full, depth + 1);
-        } else if (ent.isFile() && ent.name.toLowerCase() === targetLower) {
-          try {
-            const fst = statSync(full);
-            matches.push({
-              path: full,
-              sizeDiff: fileSize > 0 ? Math.abs(fst.size - fileSize) : 0,
-              timeDiff: lastModified > 0 ? Math.abs(fst.mtimeMs - lastModified) : 0,
-              mtimeMs: fst.mtimeMs,
-            });
-          } catch {}
+
+    function bfsSearch(roots, maxDepth, budgetMs, maxEntries) {
+      const seenDirs = new Set();
+      const queue = [];
+      for (const r of roots) {
+        if (!r || !existsSync(r) || isInsideDataDir(r)) continue;
+        const absR = resolve(r);
+        const k = process.platform === 'linux' ? absR : absR.toLowerCase();
+        if (seenDirs.has(k)) continue;
+        seenDirs.add(k);
+        queue.push({ dir: absR, depth: 0 });
+      }
+      const deadline = Date.now() + budgetMs;
+      let visited = 0;
+      while (queue.length > 0 && visited < maxEntries && Date.now() <= deadline && matches.length < 40) {
+        const { dir, depth } = queue.shift();
+        let entries;
+        try { entries = readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+        for (const ent of entries) {
+          visited++;
+          if (visited >= maxEntries || Date.now() > deadline) return;
+          const full = join(dir, ent.name);
+          if (ent.isDirectory()) {
+            if (depth < maxDepth && !SKIP_DIRS.has(ent.name) && !ent.name.startsWith('.') && !isInsideDataDir(full)) {
+              const k = process.platform === 'linux' ? full : full.toLowerCase();
+              if (!seenDirs.has(k)) { seenDirs.add(k); queue.push({ dir: full, depth: depth + 1 }); }
+            }
+          } else if (ent.isFile() && ent.name.toLowerCase() === targetLower && !isInsideDataDir(full)) {
+            try {
+              const fst = statSync(full);
+              const sizeDiff = fileSize > 0 ? Math.abs(fst.size - fileSize) : 0;
+              const timeDiff = lastModified > 0 ? Math.abs(fst.mtimeMs - lastModified) : 0;
+              matches.push({ path: full, sizeDiff, timeDiff, mtimeMs: fst.mtimeMs });
+              if (fileSize > 0 && sizeDiff === 0 && (lastModified <= 0 || timeDiff < 4000)) return;
+            } catch {}
+          }
         }
       }
     }
-    for (const r of roots) if (existsSync(r)) walk(resolve(r), 0);
+
+    bfsSearch(tier1, 2, 300, 6000);
+    if (!matches.length) bfsSearch([...tier1, ...tier2], 6, 1200, 25000);
+    if (!matches.length) bfsSearch(tier3, 3, 600, 8000);
     if (matches.length > 0) {
       matches.sort((a, b) => a.sizeDiff - b.sizeDiff || a.timeDiff - b.timeDiff || b.mtimeMs - a.mtimeMs);
       return { ok: true, path: matches[0].path, matchType: targetLower.endsWith('.docx') ? 'name-docx' : 'name' };
     }
-    return { ok: false, error: `在扫描目录中未找到「${targetName}」，可先用“文件”按钮扫描其所在目录` };
+    return { ok: false, error: `在扫描目录中未找到「${targetName}」，请点击右上角「文件」扫描其所在目录一次，之后拖入即可秒开` };
   }
 
   return {

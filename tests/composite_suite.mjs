@@ -793,6 +793,127 @@ async function testLatexTemplateImportAndExport(root) {
   console.log('PASS [9] Journal LaTeX template (.zip/.cls/.tex) import + Zip-Slip guard + default/template .tex export');
 }
 
+async function testSubagentProposalQueueAndDropResolution(root) {
+  const dataDir = join(root, 'prop_data');
+  const workDir = join(root, 'prop_work');
+  const nestedDir = join(workDir, 'deep', 'sub', 'chapter2');
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(nestedDir, { recursive: true });
+  const mdPath = join(nestedDir, 'chap_prop.md');
+  const origMd = '# 并发审阅测试\n\n第一段待润色文本，表达略显冗长。\n\n![实验图1](fig1.png)\n\n第二段需要补充定量误差指标。\n';
+  writeFileSync(mdPath, origMd, 'utf8');
+  const fig1 = join(nestedDir, 'fig1.png');
+  const origPng = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=', 'base64');
+  const candPng = Buffer.concat([origPng, Buffer.from('CAND_V2')]);
+  writeFileSync(fig1, origPng);
+  const candFile = join(workDir, 'cand_fig1.png');
+  writeFileSync(candFile, candPng);
+
+  const srv = await startServer({ port: 0, dataDir, token: 'prop_tok_987', registerRuntime: true });
+  const hdr = { 'X-Sidecar-Token': srv.token, 'Content-Type': 'application/json' };
+  try {
+    // 1. Tag 2 blocks & 1 figure, verify MD untouched
+    const t1 = await (await fetch(`${srv.url}/api/block-tags`, {
+      method: 'POST', headers: hdr,
+      body: JSON.stringify({ mdPath, rawText: '第一段待润色文本，表达略显冗长。', status: 'todo', note: '精简去AI味' }),
+    })).json();
+    const t2 = await (await fetch(`${srv.url}/api/block-tags`, {
+      method: 'POST', headers: hdr,
+      body: JSON.stringify({ mdPath, rawText: '第二段需要补充定量误差指标。', status: 'todo', note: '补 SSIM=0.94' }),
+    })).json();
+    await fetch(`${srv.url}/api/figure-tags`, {
+      method: 'POST', headers: hdr,
+      body: JSON.stringify({ mdPath, relSrc: 'fig1.png', alt: '实验图1', status: 'todo', note: '放大字号' }),
+    });
+
+    // 2. Parallel MCP subagent proposal submissions (2 blocks + 1 figure) -> original files MUST remain untouched!
+    const mcpSub = await runMcpRaw(dataDir, [
+      JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_revision_queue', arguments: { file_path: mdPath } } }) + '\n',
+      JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'submit_revision_proposal', arguments: { file_path: mdPath, target_kind: 'block', anchor: t1.tag.anchor, base_text: '第一段待润色文本，表达略显冗长。', proposed_text: '第一段经子代理精简后的学术表述。', rationale: '去除冗余修饰', worker_label: 'Subagent-B1', ticket_id: 'B1' } } }) + '\n',
+      JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'submit_revision_proposal', arguments: { file_path: mdPath, target_kind: 'block', anchor: t2.tag.anchor, base_text: '第二段需要补充定量误差指标。', proposed_text: '第二段初稿（尚未含具体数值）。', rationale: '第一轮初稿', worker_label: 'Subagent-B2', ticket_id: 'B2' } } }) + '\n',
+      JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'submit_revision_proposal', arguments: { file_path: mdPath, target_kind: 'figure', rel_src: 'fig1.png', proposed_image_path: candFile, rationale: '已重绘并放大刻度字号', worker_label: 'Subagent-F1', ticket_id: 'F1' } } }) + '\n',
+    ]);
+    assert.equal(mcpSub.code, 0, mcpSub.stderr);
+    const [q1, pB1, pB2, pF1] = mcpSub.stdout.trim().split(/\r?\n/).map((l) => JSON.parse(JSON.parse(l).result.content[0].text));
+    assert.equal(q1.count, 3, JSON.stringify(q1));
+    assert.equal(pB1.ok && pB2.ok && pF1.ok, true);
+    assert.equal(readFileSync(mdPath, 'utf8'), origMd, 'Staged proposals MUST NOT mutate original .md');
+    assert.ok(Buffer.compare(readFileSync(fig1), origPng) === 0, 'Staged figure proposal MUST NOT overwrite original .png');
+
+    // 3. Reject B2 with feedback -> verify round-2 submission increments round + carries feedback + reply works
+    const rRej = await (await fetch(`${srv.url}/api/proposals/reject`, {
+      method: 'POST', headers: hdr, body: JSON.stringify({ id: pB2.proposal.id, feedback: '请写明具体数值 SSIM=0.94' }),
+    })).json();
+    assert.equal(rRej.ok, true);
+    const mcpR2 = await runMcpRaw(dataDir, [
+      JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_revision_queue', arguments: { file_path: mdPath } } }) + '\n',
+      JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'submit_revision_proposal', arguments: { file_path: mdPath, target_kind: 'block', anchor: t2.tag.anchor, base_text: '第二段需要补充定量误差指标。', proposed_text: '第二段补充定量结果：SSIM 达 0.94。', rationale: '按第1轮反馈补齐数值', worker_label: 'Subagent-B2', ticket_id: 'B2' } } }) + '\n',
+      JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'submit_revision_proposal', arguments: { file_path: mdPath, target_kind: 'figure', rel_src: 'fig1.png', proposed_image_path: join(dataDir, 'proposals.json') } } }) + '\n',
+    ]);
+    const r2Lines = mcpR2.stdout.trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    const q2 = JSON.parse(r2Lines[0].result.content[0].text);
+    const pB2R2 = JSON.parse(r2Lines[1].result.content[0].text);
+    assert.ok(q2.summary.includes('SSIM=0.94'), q2.summary);
+    assert.equal(pB2R2.proposal.round, 2);
+    assert.equal(r2Lines[2].result.isError, true, 'dataDir image path must be blocked');
+
+    // 4. Batch accept-all applies all 3 atomically (auto pre_ai snapshot + original figure backup + mixed latestDoc & refreshedImage!)
+    const rAll = await (await fetch(`${srv.url}/api/proposals/accept-all`, {
+      method: 'POST', headers: hdr, body: JSON.stringify({ path: mdPath }),
+    })).json();
+    assert.equal(rAll.ok, true, JSON.stringify(rAll));
+    assert.equal(rAll.applied.length, 3, JSON.stringify(rAll));
+    assert.equal(rAll.conflicts.length, 0);
+    assert.equal(rAll.refreshedImage, true, 'Mixed batch must report refreshedImage=true');
+    assert.ok(rAll.latestDoc && rAll.latestDoc.content.includes('SSIM 达 0.94。'), 'Mixed batch must preserve latestDoc');
+    const finalMd = readFileSync(mdPath, 'utf8');
+    assert.ok(finalMd.includes('第一段经子代理精简后的学术表述。') && finalMd.includes('SSIM 达 0.94。'), finalMd);
+    assert.ok(Buffer.compare(readFileSync(fig1), candPng) === 0, 'Figure bytes not replaced on accept');
+    const hist = await (await fetch(`${srv.url}/api/history?path=${encodeURIComponent(mdPath)}`, { headers: hdr })).json();
+    assert.ok(hist.count >= 2, 'Accepting proposals must auto-snapshot before apply');
+
+    // 4b. Security regressions: non-image figure target rejected, rejecting accepted proposal blocked, resolve into dataDir blocked
+    const rNonImg = await fetch(`${srv.url}/api/proposals/submit`, {
+      method: 'POST', headers: hdr,
+      body: JSON.stringify({ mdPath, targetKind: 'figure', relSrc: 'chap_prop.md', proposedImagePath: candFile }),
+    });
+    assert.ok(rNonImg.status >= 400, 'Non-image figure target must be rejected');
+    const rRejAccepted = await fetch(`${srv.url}/api/proposals/reject`, {
+      method: 'POST', headers: hdr, body: JSON.stringify({ id: pB1.proposal.id, feedback: 'late reject' }),
+    });
+    assert.equal(rRejAccepted.status, 400, 'Rejecting already-accepted proposal must return 400');
+    const rResDataDir = await fetch(`${srv.url}/api/file/resolve`, {
+      method: 'POST', headers: hdr, body: JSON.stringify({ candidates: [join(dataDir, 'proposals.json')] }),
+    });
+    assert.ok(rResDataDir.status >= 400, 'Resolving path inside dataDir must be rejected');
+
+    // 5. Stale 409 conflict guard
+    const pStale = await (await fetch(`${srv.url}/api/proposals/submit`, {
+      method: 'POST', headers: hdr,
+      body: JSON.stringify({ mdPath, targetKind: 'block', anchor: 'deadbeef00000000', baseText: '已经不存在的旧段落', proposedText: '新内容' }),
+    })).json();
+    const rStale = await fetch(`${srv.url}/api/proposals/accept`, { method: 'POST', headers: hdr, body: JSON.stringify({ id: pStale.proposal.id }) });
+    assert.equal(rStale.status, 409, 'Stale proposal must fail with 409');
+
+    // 6. ADE link + Explorer BFS drop resolution (even after clearing lastFile!)
+    await fetch(`${srv.url}/api/file?path=${encodeURIComponent(mdPath)}`, { headers: hdr });
+    await fetch(`${srv.url}/api/state`, { method: 'POST', headers: hdr, body: JSON.stringify({ lastFile: '' }) });
+    const d1 = await (await fetch(`${srv.url}/api/file/resolve`, {
+      method: 'POST', headers: hdr,
+      body: JSON.stringify({ candidates: [JSON.stringify([`file:///${mdPath.replace(/\\/g, '/')}`])] }),
+    })).json();
+    assert.equal(d1.ok && d1.path.toLowerCase() === mdPath.toLowerCase(), true, JSON.stringify(d1));
+    const d2 = await (await fetch(`${srv.url}/api/file/resolve`, {
+      method: 'POST', headers: hdr,
+      body: JSON.stringify({ fileName: 'chap_prop.md', workspaceRoots: [workDir] }),
+    })).json();
+    assert.equal(d2.ok && d2.path.toLowerCase() === mdPath.toLowerCase(), true, JSON.stringify(d2));
+  } finally {
+    await srv.close();
+  }
+  console.log('PASS [10] Parallel subagent proposal queue + R2 reject/accept-all + 409 guard + ADE/BFS drop resolution');
+}
+
 async function main() {
   const root = mkdtempSync(join(tmpdir(), 'mdwp-composite-'));
   try {
@@ -805,6 +926,7 @@ async function main() {
     await testHistoryVaultAndPreAiProtection(root);
     await testDocxSurgicalEditingAndFormatLock(root);
     await testLatexTemplateImportAndExport(root);
+    await testSubagentProposalQueueAndDropResolution(root);
     console.log('ALL_COMPOSITE_SUITE_PASSED!');
   } finally {
     rmSync(root, { recursive: true, force: true });

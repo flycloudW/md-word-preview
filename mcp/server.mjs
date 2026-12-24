@@ -6,8 +6,11 @@ import { fileURLToPath } from 'node:url';
 import { listBlockTags, upsertBlockTag } from '../core/lib/block-tags.mjs';
 import { createBridge } from '../core/lib/bridge.mjs';
 import { isEntrypoint, resolveDataDir, resolveDataPaths } from '../core/lib/env.mjs';
-import { assertDocPath, isDocxPath, listFigureTags, upsertFigureTag } from '../core/lib/figure-tags.mjs';
+import { assertDocPath, isDocxPath, listFigureTags, normPathKey, resolveFigureAbs, upsertFigureTag } from '../core/lib/figure-tags.mjs';
 import { createSnapshotAt, listHistoryAt } from '../core/lib/history.mjs';
+import {
+  appendProposalFeedback, listProposals, submitProposal,
+} from '../core/lib/proposals.mjs';
 import { callInstanceApi, findActiveInstance } from '../core/lib/runtime-registry.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -17,10 +20,8 @@ function getDataPaths() {
   return resolveDataPaths(resolveDataDir(process.env.MD_WORD_PREVIEW_DATA_DIR || ''));
 }
 
-function assertSafeDocPath(rawPath, dataDir) {
-  const abs = assertDocPath(rawPath);
-  const dataDirReal = (() => { try { return realpathSync(dataDir); } catch { return resolve(dataDir); } })();
-  let cur = abs;
+function resolveRealWithParent(rawPath) {
+  let cur = resolve(String(rawPath || '').trim());
   const tail = [];
   while (!existsSync(cur)) {
     const parent = dirname(cur);
@@ -30,13 +31,23 @@ function assertSafeDocPath(rawPath, dataDir) {
   }
   let realBase = cur;
   try { realBase = realpathSync(cur); } catch {}
-  const cmp = tail.length ? resolve(realBase, ...tail) : realBase;
+  return tail.length ? resolve(realBase, ...tail) : realBase;
+}
+
+function assertOutsideDataDir(rawPath, dataDir) {
+  const abs = resolve(String(rawPath || '').trim());
+  const dataDirReal = resolveRealWithParent(dataDir);
+  const cmp = resolveRealWithParent(abs);
   const rel = relative(dataDirReal, cmp);
   const isOutside = rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel);
   if (!rel || !isOutside) {
     throw new Error('禁止通过 MCP 文档接口访问插件内部数据目录');
   }
   return abs;
+}
+
+function assertSafeDocPath(rawPath, dataDir) {
+  return assertOutsideDataDir(assertDocPath(rawPath), dataDir);
 }
 
 export const TOOLS = [
@@ -60,7 +71,7 @@ export const TOOLS = [
       type: 'object',
       properties: {
         file_path: { type: 'string', description: 'Optional Markdown (.md) chapter path to filter tags to a single file.' },
-        status: { type: 'string', enum: ['todo', 'doing', 'done'], description: 'Optional status filter.' },
+        status: { type: 'string', enum: ['todo', 'doing', 'review', 'done'], description: 'Optional status filter.' },
       },
     },
   },
@@ -72,7 +83,7 @@ export const TOOLS = [
       properties: {
         md_path: { type: 'string', description: 'Path to the Markdown (.md) file referencing the figure.' },
         rel_src: { type: 'string', description: 'Image path referenced in Markdown (relative to md_path or absolute path).' },
-        status: { type: 'string', enum: ['todo', 'doing', 'done', 'none'], description: 'New tag status ("none" clears the tag).' },
+        status: { type: 'string', enum: ['todo', 'doing', 'review', 'done', 'none'], description: 'New tag status ("none" clears the tag).' },
         note: { type: 'string', description: 'Revision request or completion note.' },
         alt: { type: 'string', description: 'Optional figure caption/alt text.' },
       },
@@ -86,7 +97,7 @@ export const TOOLS = [
       type: 'object',
       properties: {
         file_path: { type: 'string', description: 'Optional Markdown (.md) chapter path to filter tags to a single file.' },
-        status: { type: 'string', enum: ['todo', 'doing', 'done'], description: 'Optional status filter.' },
+        status: { type: 'string', enum: ['todo', 'doing', 'review', 'done'], description: 'Optional status filter.' },
       },
     },
   },
@@ -100,7 +111,7 @@ export const TOOLS = [
         anchor: { type: 'string', description: 'Stable block anchor ID (from list_block_tags). Optional if raw_text is provided.' },
         raw_text: { type: 'string', description: 'Optional raw Markdown block text used to compute anchor when anchor is omitted.' },
         occurrence: { type: 'integer', description: 'Optional 0-based occurrence index when multiple identical blocks exist and raw_text is used.' },
-        status: { type: 'string', enum: ['todo', 'doing', 'done', 'none'], description: 'New tag status ("none" clears the tag).' },
+        status: { type: 'string', enum: ['todo', 'doing', 'review', 'done', 'none'], description: 'New tag status ("none" clears the tag).' },
         note: { type: 'string', description: 'Revision request or completion note.' },
         block_type: { type: 'string', description: 'Optional block type (paragraph, math, table, heading, list, etc.).' },
         start_line: { type: 'integer', description: 'Optional 1-based start line number.' },
@@ -176,6 +187,62 @@ export const TOOLS = [
         preset_id: { type: 'string', description: 'Optional format preset ID (defaults to last active preset or built-in default).' },
       },
       required: ['file_path'],
+    },
+  },
+  {
+    name: 'list_revision_queue',
+    description: 'Return a unified 1-to-1 revision dispatch queue combining open block-tags and figure-tags (todo/doing/review) with any previous proposal rejection feedback and round numbers, ready for spawning parallel subagents without file conflicts.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        file_path: { type: 'string', description: 'Optional .md / .tex / .docx chapter path to filter tickets to a single document.' },
+        include_done: { type: 'boolean', description: 'Include already completed tags (default: false).' },
+      },
+    },
+  },
+  {
+    name: 'submit_revision_proposal',
+    description: 'Stage a non-destructive text or figure revision proposal into proposals.json (WITHOUT overwriting the user document). Multiple parallel subagents can call this concurrently with zero conflicts; the sidebar highlights the in-place Diff / side-by-side image preview and applies atomically only when the user clicks Accept.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        file_path: { type: 'string', description: 'Path to the target .md, .tex, or .docx document.' },
+        target_kind: { type: 'string', enum: ['block', 'figure'], description: 'Whether this proposal modifies a text/math/table block or a figure image.' },
+        anchor: { type: 'string', description: 'Stable block anchor ID (for target_kind="block", from list_revision_queue or list_block_tags).' },
+        body_index: { type: 'integer', description: 'Optional .docx bodyIndex from read_docx_blocks.' },
+        rel_src: { type: 'string', description: 'Image relative path in document (for target_kind="figure").' },
+        base_text: { type: 'string', description: 'Original block text before editing (used for safe conflict detection and inline diff).' },
+        proposed_text: { type: 'string', description: 'Revised block text (for target_kind="block").' },
+        proposed_image_path: { type: 'string', description: 'Path to newly generated candidate figure image on disk (for target_kind="figure", staged safely outside the original path until accepted).' },
+        role: { type: 'string', enum: ['paragraph', 'h1', 'h2', 'h3', 'caption', 'list'], description: 'Optional .docx semantic role.' },
+        rationale: { type: 'string', description: 'Short explanation of what changed and why.' },
+        worker_label: { type: 'string', description: 'Optional subagent/worker tag (e.g. "Subagent-B1", "Figure-Worker-F2").' },
+        ticket_id: { type: 'string', description: 'Optional ticket ID from list_revision_queue (e.g. "B1", "F1").' },
+      },
+      required: ['file_path', 'target_kind'],
+    },
+  },
+  {
+    name: 'list_proposals',
+    description: 'List staged revision proposals (pending_review / accepted / rejected / dismissed) along with their inline human rejection feedback threads.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        file_path: { type: 'string', description: 'Optional document path filter.' },
+        status: { type: 'string', enum: ['pending_review', 'accepted', 'rejected', 'dismissed', 'superseded'], description: 'Optional proposal status filter.' },
+      },
+    },
+  },
+  {
+    name: 'reply_proposal_feedback',
+    description: 'Append an agent clarifying question or reply onto a specific proposal card in the sidebar review drawer without cluttering the main chat.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        proposal_id: { type: 'string', description: 'Proposal ID (e.g. p_...).' },
+        message: { type: 'string', description: 'Concise reply or question shown directly on that proposal card.' },
+      },
+      required: ['proposal_id', 'message'],
     },
   },
 ];
@@ -484,6 +551,127 @@ async function handleApplyFormatSpecToDocx(args = {}) {
   return { ok: true, syncedLive: false, fileHash: res.fileHash, presetName: preset.name || preset.id, formattedParagraphs: res.formattedParagraphs, formattedTables: res.formattedTables };
 }
 
+async function handleListRevisionQueue(args = {}) {
+  const paths = getDataPaths();
+  const fp = args.file_path ? assertSafeDocPath(args.file_path, paths.dataDir) : '';
+  const includeDone = Boolean(args.include_done);
+  const blkItems = listBlockTags(paths.blockTagsPath, { filePath: fp }).items;
+  const figItems = listFigureTags(paths.figureTagsPath, { filePath: fp }).items;
+  const props = listProposals(paths.proposalsPath, { filePath: fp }).items;
+  const latestPropByKey = new Map();
+  for (const pr of props) {
+    if (!pr || !pr.mdPath) continue;
+    const mk = normPathKey(pr.mdPath);
+    const k = pr.targetKind === 'figure'
+      ? `fig::${mk}::${normPathKey(pr.targetAbsPath || pr.relSrc || '')}`
+      : `blk::${mk}::${pr.anchor}`;
+    if (!latestPropByKey.has(k)) latestPropByKey.set(k, pr);
+  }
+  const tickets = [];
+  let bi = 0;
+  for (const b of blkItems) {
+    if (!includeDone && b.status === 'done') continue;
+    const pr = latestPropByKey.get(`blk::${normPathKey(b.mdPath || '')}::${b.anchor}`) || null;
+    tickets.push({
+      ticketId: `B${++bi}`, targetKind: 'block', mdPath: b.mdPath, anchor: b.anchor,
+      blockType: b.blockType || 'paragraph', startLine: b.startLine || 0, endLine: b.endLine || 0,
+      snippet: b.snippet || '', status: b.status, note: b.note || '',
+      latestProposalId: pr ? pr.id : '', proposalStatus: pr ? pr.status : '',
+      round: pr ? pr.round : 0, feedbackHistory: pr ? (pr.feedbackHistory || []) : [],
+    });
+  }
+  let fi = 0;
+  for (const f of figItems) {
+    if (!includeDone && f.status === 'done') continue;
+    const pr = latestPropByKey.get(`fig::${normPathKey(f.mdPath || '')}::${normPathKey(f.absPath || f.relSrc || '')}`) || null;
+    tickets.push({
+      ticketId: `F${++fi}`, targetKind: 'figure', mdPath: f.mdPath, relSrc: f.relSrc,
+      absPath: f.absPath, alt: f.alt || '', status: f.status, note: f.note || '',
+      latestProposalId: pr ? pr.id : '', proposalStatus: pr ? pr.status : '',
+      round: pr ? pr.round : 0, feedbackHistory: pr ? (pr.feedbackHistory || []) : [],
+    });
+  }
+  const summary = tickets.length
+    ? tickets.map((t) => {
+      const loc = t.targetKind === 'figure' ? `图 ${t.alt || t.relSrc}` : `${t.blockType} L${t.startLine || '?'}-${t.endLine || '?'} anchor=${t.anchor}`;
+      const userFbs = (t.feedbackHistory || []).filter((x) => x && x.role === 'user');
+      const fb = userFbs.length ? ` | 最近打回意见: ${userFbs[userFbs.length - 1].text}` : '';
+      return `[${t.ticketId}] (${t.status}${t.round ? ` · R${t.round}` : ''}) ${loc} -> ${t.note || '(无备注)'}${fb}`;
+    }).join('\n')
+    : '当前没有待处理的修改标注队列。';
+  return { ok: true, count: tickets.length, tickets, summary };
+}
+
+async function handleSubmitRevisionProposal(args = {}) {
+  const paths = getDataPaths();
+  const abs = assertSafeDocPath(args.file_path, paths.dataDir);
+  if (!existsSync(abs)) throw new Error(`找不到目标文档: ${abs}`);
+  const kind = String(args.target_kind || '').trim().toLowerCase();
+  if (kind !== 'block' && kind !== 'figure') throw new Error('target_kind 必须为 "block" 或 "figure"');
+  let imgPath = '';
+  if (args.proposed_image_path) {
+    imgPath = assertOutsideDataDir(args.proposed_image_path, paths.dataDir);
+  }
+  if (kind === 'figure' && args.rel_src) {
+    assertOutsideDataDir(resolveFigureAbs(abs, args.rel_src).absPath, paths.dataDir);
+  }
+  const payload = {
+    mdPath: abs,
+    targetKind: kind,
+    anchor: args.anchor || '',
+    bodyIndex: Number.isInteger(args.body_index) ? args.body_index : -1,
+    relSrc: args.rel_src || '',
+    baseText: args.base_text || '',
+    proposedText: args.proposed_text || '',
+    proposedImagePath: imgPath,
+    role: args.role || '',
+    rationale: args.rationale || '',
+    workerLabel: args.worker_label || 'subagent',
+    ticketId: args.ticket_id || '',
+  };
+  const active = await findActiveInstance(paths.runtimePath);
+  if (active) {
+    try {
+      const res = await callInstanceApi(active, '/api/proposals/submit', { method: 'POST', body: payload, timeoutMs: 15000 });
+      return { ok: true, syncedLive: true, proposal: res.proposal, pendingCount: res.pendingCount };
+    } catch (err) {
+      if (err && (err.isHttpError || err.name === 'AbortError')) throw err;
+    }
+  }
+  const out = submitProposal(paths.proposalsPath, paths.stagedAssetsDir, payload);
+  const prop = out.proposal;
+  if (prop.targetKind === 'figure' && prop.relSrc) {
+    try { upsertFigureTag(paths.figureTagsPath, { mdPath: abs, relSrc: prop.relSrc, status: 'review' }); } catch {}
+  } else if (prop.anchor) {
+    try { upsertBlockTag(paths.blockTagsPath, { mdPath: abs, anchor: prop.anchor, rawText: prop.baseText || '', status: 'review' }); } catch {}
+  }
+  return { ok: true, syncedLive: false, proposal: prop, pendingCount: out.pendingCount };
+}
+
+async function handleListProposals(args = {}) {
+  const paths = getDataPaths();
+  const fp = args.file_path ? assertSafeDocPath(args.file_path, paths.dataDir) : '';
+  const out = listProposals(paths.proposalsPath, { filePath: fp, status: args.status || '' });
+  return { ok: true, count: out.items.length, ...out };
+}
+
+async function handleReplyProposalFeedback(args = {}) {
+  const paths = getDataPaths();
+  const id = String(args.proposal_id || '').trim();
+  const text = String(args.message || '').trim();
+  const active = await findActiveInstance(paths.runtimePath);
+  if (active) {
+    try {
+      const res = await callInstanceApi(active, '/api/proposals/feedback', { method: 'POST', body: { id, role: 'agent', text }, timeoutMs: 15000 });
+      return { ok: true, syncedLive: true, proposal: res.proposal };
+    } catch (err) {
+      if (err && (err.isHttpError || err.name === 'AbortError')) throw err;
+    }
+  }
+  const out = appendProposalFeedback(paths.proposalsPath, paths.stagedAssetsDir, id, 'agent', text);
+  return { ok: true, syncedLive: false, proposal: out.proposal };
+}
+
 export async function executeTool(name, args = {}) {
   if (name === 'open_in_preview') return handleOpenInPreview(args);
   if (name === 'list_figure_tags') return handleListFigureTags(args);
@@ -495,6 +683,10 @@ export async function executeTool(name, args = {}) {
   if (name === 'read_docx_blocks') return handleReadDocxBlocks(args);
   if (name === 'patch_docx_block') return handlePatchDocxBlock(args);
   if (name === 'apply_format_spec_to_docx') return handleApplyFormatSpecToDocx(args);
+  if (name === 'list_revision_queue') return handleListRevisionQueue(args);
+  if (name === 'submit_revision_proposal') return handleSubmitRevisionProposal(args);
+  if (name === 'list_proposals') return handleListProposals(args);
+  if (name === 'reply_proposal_feedback') return handleReplyProposalFeedback(args);
   throw new Error(`Unknown tool: ${name}`);
 }
 
@@ -523,7 +715,7 @@ async function handleRpcMessage(msg) {
       result: {
         protocolVersion: proto,
         capabilities: { tools: {} },
-        serverInfo: { name: 'md-word-preview-mcp', version: '2.2.0' },
+        serverInfo: { name: 'md-word-preview-mcp', version: '2.3.0' },
       },
     });
     return;

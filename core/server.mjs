@@ -1,13 +1,17 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir } from 'node:os';
-import { delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { listBlockTags, upsertBlockTag } from './lib/block-tags.mjs';
+import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { computeBlockAnchor, listBlockTags, normalizeBlockRaw, upsertBlockTag } from './lib/block-tags.mjs';
 import { createBridge, extractMarkdownImageRefs, resolveResourceCandidate } from './lib/bridge.mjs';
 import { PUBLIC_DIR, atomicWriteFileSync, isEntrypoint, normalizeConnectHost } from './lib/env.mjs';
-import { assertDocPath, assertTextPath, cleanAssetRelPath, isDocxPath, listFigureTags, upsertFigureTag } from './lib/figure-tags.mjs';
+import { assertDocPath, assertTextPath, cleanAssetRelPath, isDocxPath, listFigureTags, resolveFigureAbs, upsertFigureTag } from './lib/figure-tags.mjs';
 import { createHistoryStore } from './lib/history.mjs';
+import {
+  appendProposalFeedback, getProposalById, listProposals, locateAndSpliceTextBlock,
+  markProposalStatus, readStagedImage, rejectProposal, submitProposal,
+} from './lib/proposals.mjs';
 import { clearRuntimeInfo, writeRuntimeInfo } from './lib/runtime-registry.mjs';
 
 const STATIC_FILES = {
@@ -17,6 +21,7 @@ const STATIC_FILES = {
   '/tex-parser.js': { file: 'tex-parser.js', type: 'application/javascript; charset=utf-8' },
   '/paper-editor.js': { file: 'paper-editor.js', type: 'application/javascript; charset=utf-8' },
   '/history-panel.js': { file: 'history-panel.js', type: 'application/javascript; charset=utf-8' },
+  '/review-queue.js': { file: 'review-queue.js', type: 'application/javascript; charset=utf-8' },
   '/app.js': { file: 'app.js', type: 'application/javascript; charset=utf-8' },
 };
 
@@ -27,7 +32,7 @@ const ASSET_MIME = {
   '.css': 'text/css; charset=utf-8', '.woff2': 'font/woff2', '.woff': 'font/woff', '.ttf': 'font/ttf',
 };
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.bmp']);
-const WATCHED_UI_FILES = ['index.html', 'styles.css', 'tex-parser.js', 'paper-editor.js', 'history-panel.js', 'app.js'].map((f) => join(PUBLIC_DIR, f));
+const WATCHED_UI_FILES = ['index.html', 'styles.css', 'tex-parser.js', 'paper-editor.js', 'history-panel.js', 'review-queue.js', 'app.js'].map((f) => join(PUBLIC_DIR, f));
 
 function sha1Hex(data) {
   return createHash('sha1').update(data).digest('hex');
@@ -40,11 +45,12 @@ function computeUiAssetVersion() {
   return sha1Hex(s).slice(0, 12);
 }
 
-function computeTagsStamp(figFile, blkFile) {
+function computeTagsStamp(figFile, blkFile, propFile = '') {
   const one = (f) => {
+    if (!f) return '0:0';
     try { const st = statSync(f); return `${Math.round(st.mtimeMs)}:${st.size}`; } catch { return '0:0'; }
   };
-  return `${one(figFile)}|${one(blkFile)}`;
+  return `${one(figFile)}|${one(blkFile)}|${one(propFile)}`;
 }
 
 function computeAssetsStamp(mdPath, mdText) {
@@ -230,13 +236,14 @@ export async function startServer(options = {}) {
     const prev = docMutexMap.get(k) || Promise.resolve();
     let release;
     const gate = new Promise((r) => { release = r; });
-    docMutexMap.set(k, prev.then(() => gate));
+    const next = prev.then(() => gate);
+    docMutexMap.set(k, next);
     await prev;
     try {
       return await fn();
     } finally {
       release();
-      if (docMutexMap.get(k) === gate) docMutexMap.delete(k);
+      if (docMutexMap.get(k) === next) docMutexMap.delete(k);
     }
   }
   async function withInFlight(absPath, fn) {
@@ -305,6 +312,150 @@ export async function startServer(options = {}) {
     }
   }, 25000);
   keepalive.unref();
+
+  const currentTagsStamp = () => computeTagsStamp(bridge.paths.figureTagsPath, bridge.paths.blockTagsPath, bridge.paths.proposalsPath);
+
+  async function applySingleProposal(proposalId) {
+    const initialProp = getProposalById(bridge.paths.proposalsPath, proposalId);
+    if (initialProp.status !== 'pending_review') {
+      throw Object.assign(new Error(`该提案状态为 ${initialProp.status}，不可重复采纳`), { statusCode: 400 });
+    }
+    const abs = assertUserDocPath(initialProp.mdPath);
+    if (!existsSync(abs)) throw Object.assign(new Error(`目标文档不存在: ${abs}`), { statusCode: 404 });
+
+    return withDocMutex(abs, () => withInFlight(abs, async () => {
+      const prop = getProposalById(bridge.paths.proposalsPath, proposalId);
+      if (prop.status !== 'pending_review') {
+        throw Object.assign(new Error(`该提案状态已变更为 ${prop.status}，不可重复采纳`), { statusCode: 409, conflict: true });
+      }
+      if (prop.targetKind === 'figure') {
+        if (isDocxPath(abs)) {
+          throw Object.assign(new Error('Word 内嵌图暂不支持直接二进制替换，请先保存候选图并在 Word 中替换'), { statusCode: 400 });
+        }
+        const targetImg = assertOutsideDataDir(prop.targetAbsPath);
+        const targetExt = extname(targetImg).toLowerCase();
+        if (!IMAGE_EXTS.has(targetExt)) {
+          throw Object.assign(new Error(`拒绝覆盖非图片目标: ${targetExt || '(无扩展名)'}`), { statusCode: 403 });
+        }
+        const staged = readStagedImage(bridge.paths.proposalsPath, bridge.paths.stagedAssetsDir, prop.id);
+        if (staged.ext !== targetExt) {
+          throw Object.assign(new Error(`候选新图格式 (${staged.ext}) 与目标图片 (${targetExt}) 不一致`), { statusCode: 400 });
+        }
+        if (existsSync(targetImg)) {
+          const lst = lstatSync(targetImg);
+          if (lst.isSymbolicLink() || !lst.isFile()) {
+            throw Object.assign(new Error('禁止通过图片提案覆盖符号链接或非普通文件目标'), { statusCode: 403 });
+          }
+          const realImg = realpathSync(targetImg);
+          assertOutsideDataDir(realImg);
+          if (!IMAGE_EXTS.has(extname(realImg).toLowerCase())) {
+            throw Object.assign(new Error('目标图片真实路径非合法图片类型'), { statusCode: 403 });
+          }
+          const bakDir = join(bridge.paths.stagedAssetsDir, 'backups');
+          mkdirSync(bakDir, { recursive: true });
+          try { copyFileSync(realImg, join(bakDir, `${Date.now()}_${basename(realImg)}`)); } catch {}
+        }
+        atomicWriteFileSync(targetImg, staged.buffer, null);
+        try {
+          upsertFigureTag(bridge.paths.figureTagsPath, { mdPath: abs, relSrc: prop.relSrc, status: 'done' });
+        } catch {}
+        const updated = markProposalStatus(bridge.paths.proposalsPath, bridge.paths.stagedAssetsDir, prop.id, 'accepted', { acceptedAt: new Date().toISOString() });
+        const ts = currentTagsStamp();
+        broadcast('figure-tags-updated', { mdPath: abs, tagsStamp: ts, ts: Date.now() });
+        broadcast('proposals-updated', { mdPath: abs, id: prop.id, status: 'accepted', tagsStamp: ts, ts: Date.now() });
+        return { ok: true, proposal: updated.proposal, docKind: extname(abs).toLowerCase() === '.tex' ? 'tex' : 'md', refreshedImage: true, tagsStamp: ts };
+      }
+
+      if (isDocxPath(abs)) {
+        const parsed = await bridge.runPython('docx_bridge.py', ['parse', abs]);
+        const blks = parsed.blocks || [];
+        const occCounts = new Map();
+        const blkAnchors = blks.map((b) => {
+          const base = computeBlockAnchor(b.raw || '', 0);
+          const occ = occCounts.get(base) || 0;
+          occCounts.set(base, occ + 1);
+          return occ > 0 ? `${base}#${occ}` : base;
+        });
+        let targetBlk = prop.bodyIndex >= 0 ? blks.find((b) => b.bodyIndex === prop.bodyIndex) : null;
+        if (targetBlk && prop.baseText && normalizeBlockRaw(targetBlk.raw) !== normalizeBlockRaw(prop.baseText)) {
+          targetBlk = null;
+        }
+        if (!targetBlk && prop.anchor) {
+          const ai = blkAnchors.indexOf(prop.anchor);
+          if (ai >= 0) targetBlk = blks[ai];
+        }
+        if (!targetBlk && prop.baseText) {
+          const needle = normalizeBlockRaw(prop.baseText);
+          const hits = blks.filter((b) => b.editable !== false && normalizeBlockRaw(b.raw) === needle);
+          if (hits.length === 1) targetBlk = hits[0];
+        }
+        if (!targetBlk || targetBlk.editable === false) {
+          throw Object.assign(new Error('Word 原段落已被手动修改、受保护只读或无法唯一定位，已中止采纳以防误覆盖'), { statusCode: 409, conflict: true });
+        }
+        const prevBuf = readFileSync(abs);
+        const prevHash = sha1Hex(prevBuf);
+        history.createSnapshot(abs, {
+          source: 'pre_ai', note: `采纳提案 ${prop.id} 前自动备份`, rawBuffer: prevBuf, textMirror: parsed.plainText || '',
+        });
+        const presets = bridge.listPresets();
+        const preset = presets.find((x) => x.id === bridge.loadState().lastPresetId) || presets[0];
+        const patched = await bridge.runPython('docx_bridge.py', ['patch', abs], JSON.stringify({
+          expectedHash: prevHash, op: 'update', bodyIndex: targetBlk.bodyIndex,
+          text: prop.proposedText, role: prop.role || targetBlk.role || '', spec: preset, enforceSpec: Boolean(prop.role),
+        }));
+        if (patched && patched.conflict) throw Object.assign(new Error(patched.error || '并发冲突'), { statusCode: 409, conflict: true });
+        const nextBuf = readFileSync(abs);
+        const nextHash = sha1Hex(nextBuf);
+        history.onUserSave(abs, parsed.plainText || '', patched.plainText || '', nextHash, { prevBuffer: prevBuf, nextBuffer: nextBuf, source: 'ai_edit' });
+        if (prop.anchor) {
+          const newAnchor = computeBlockAnchor(prop.proposedText || '', 0);
+          try {
+            upsertBlockTag(bridge.paths.blockTagsPath, {
+              mdPath: abs, prevAnchor: prop.anchor, anchor: newAnchor, status: 'done',
+            });
+          } catch {}
+        }
+        const updated = markProposalStatus(bridge.paths.proposalsPath, bridge.paths.stagedAssetsDir, prop.id, 'accepted', { acceptedAt: new Date().toISOString() });
+        const hc = history.getHistoryCount(abs);
+        const ts = currentTagsStamp();
+        broadcast('docx-updated', { path: abs, contentHash: nextHash, historyCount: hc, ts: Date.now() });
+        broadcast('block-tags-updated', { mdPath: abs, tagsStamp: ts, ts: Date.now() });
+        broadcast('proposals-updated', { mdPath: abs, id: prop.id, status: 'accepted', tagsStamp: ts, ts: Date.now() });
+        return {
+          ok: true, proposal: updated.proposal, docKind: 'docx', path: abs, content: patched.plainText || '',
+          docx: patched, contentHash: nextHash, mtimeMs: patched.mtimeMs, size: patched.size,
+          historyCount: hc, assetsStamp: `docx:${nextHash.slice(0, 12)}`, tagsStamp: ts,
+        };
+      }
+
+      const prevText = readFileSync(abs, 'utf8');
+      const spliced = locateAndSpliceTextBlock(prevText, { anchor: prop.anchor, baseText: prop.baseText, proposedText: prop.proposedText });
+      if (!spliced.ok) throw Object.assign(new Error(spliced.error), { statusCode: 409, conflict: true });
+      history.createSnapshot(abs, { source: 'pre_ai', note: `采纳提案 ${prop.id} 前自动备份` });
+      atomicWriteFileSync(abs, spliced.nextText, 'utf8');
+      const nextHash = sha1Hex(spliced.nextText);
+      history.onUserSave(abs, prevText, spliced.nextText, nextHash, { source: 'ai_edit' });
+      const st = statSync(abs);
+      if (prop.anchor) {
+        try {
+          upsertBlockTag(bridge.paths.blockTagsPath, {
+            mdPath: abs, prevAnchor: prop.anchor, anchor: spliced.newAnchor, status: 'done',
+            startLine: spliced.startLine, endLine: spliced.endLine, snippet: spliced.newSnippet,
+          });
+        } catch {}
+      }
+      const updated = markProposalStatus(bridge.paths.proposalsPath, bridge.paths.stagedAssetsDir, prop.id, 'accepted', { acceptedAt: new Date().toISOString() });
+      const hc = history.getHistoryCount(abs);
+      const ts = currentTagsStamp();
+      broadcast('block-tags-updated', { mdPath: abs, tagsStamp: ts, ts: Date.now() });
+      broadcast('proposals-updated', { mdPath: abs, id: prop.id, status: 'accepted', tagsStamp: ts, ts: Date.now() });
+      return {
+        ok: true, proposal: updated.proposal, docKind: extname(abs).toLowerCase() === '.tex' ? 'tex' : 'md',
+        path: abs, content: spliced.nextText, contentHash: nextHash, mtimeMs: st.mtimeMs, size: st.size,
+        historyCount: hc, assetsStamp: computeAssetsStamp(abs, spliced.nextText), tagsStamp: ts,
+      };
+    }));
+  }
 
   async function handleApi(req, res, url, method) {
     const p = url.pathname;
@@ -375,7 +526,7 @@ export async function startServer(options = {}) {
             mtimeMs: parsed.mtimeMs, size: parsed.size, contentHash: parsed.fileHash,
             historyCount: history.getHistoryCount(abs),
             assetsStamp: `docx:${parsed.fileHash.slice(0, 12)}`,
-            tagsStamp: computeTagsStamp(bridge.paths.figureTagsPath, bridge.paths.blockTagsPath),
+            tagsStamp: currentTagsStamp(),
             assetVersion: computeUiAssetVersion(), bootId,
           });
         });
@@ -391,7 +542,7 @@ export async function startServer(options = {}) {
         contentHash,
         historyCount: history.getHistoryCount(abs),
         assetsStamp: computeAssetsStamp(abs, content),
-        tagsStamp: computeTagsStamp(bridge.paths.figureTagsPath, bridge.paths.blockTagsPath),
+        tagsStamp: currentTagsStamp(),
         assetVersion: computeUiAssetVersion(),
         bootId,
       });
@@ -420,7 +571,7 @@ export async function startServer(options = {}) {
             contentHash,
             historyCount: history.getHistoryCount(abs),
             assetsStamp: `docx:${contentHash.slice(0, 12)}`,
-            tagsStamp: computeTagsStamp(bridge.paths.figureTagsPath, bridge.paths.blockTagsPath),
+            tagsStamp: currentTagsStamp(),
             assetVersion: computeUiAssetVersion(), bootId,
           });
         });
@@ -434,7 +585,7 @@ export async function startServer(options = {}) {
         contentHash,
         historyCount: history.getHistoryCount(abs),
         assetsStamp: computeAssetsStamp(abs, content),
-        tagsStamp: computeTagsStamp(bridge.paths.figureTagsPath, bridge.paths.blockTagsPath),
+        tagsStamp: currentTagsStamp(),
         assetVersion: computeUiAssetVersion(),
         bootId,
       });
@@ -442,6 +593,7 @@ export async function startServer(options = {}) {
 
     if (method === 'POST' && p === '/api/file/resolve') {
       const out = bridge.resolveDroppedTarget((await readJson(req)) || {});
+      if (out && out.ok && out.path) assertOutsideDataDir(out.path);
       return sendJson(res, out.ok ? 200 : 404, out);
     }
 
@@ -452,7 +604,7 @@ export async function startServer(options = {}) {
         return sendJson(res, 400, { ok: false, error: '缺少字符串类型的 content 字段' });
       }
       const nextContent = body.content;
-      return await withInFlight(abs, async () => {
+      return await withDocMutex(abs, () => withInFlight(abs, async () => {
         const prevDiskContent = existsSync(abs) ? readFileSync(abs, 'utf8') : null;
         if (body.baseHash && !body.force) {
           if (prevDiskContent === null) {
@@ -480,7 +632,7 @@ export async function startServer(options = {}) {
           historyCount: history.getHistoryCount(abs),
           assetsStamp: computeAssetsStamp(abs, nextContent),
         });
-      });
+      }));
     }
 
     if (method === 'POST' && p === '/api/docx/patch') {
@@ -604,20 +756,24 @@ export async function startServer(options = {}) {
       const body = await readJson(req, 10 * 1024 * 1024);
       const abs = assertUserDocPath(body.path);
       if (!isDocxPath(abs) && typeof body.content === 'string' && body.saveBeforeRender) {
-        const prevDisk = existsSync(abs) ? readFileSync(abs, 'utf8') : null;
-        if (body.baseHash && prevDisk !== null) {
-          const diskHash = sha1Hex(prevDisk);
-          if (diskHash !== body.baseHash && prevDisk !== body.content) {
-            history.onFileObserved(abs, prevDisk, diskHash, { inFlightSaves: 0 });
-            const dst = statSync(abs);
-            return sendJson(res, 409, {
-              ok: false, conflict: true, error: '渲染前检测到磁盘文件已被外部更新',
-              path: abs, diskContent: prevDisk, diskHash, mtimeMs: dst.mtimeMs, size: dst.size,
-            });
+        const conflictResp = await withDocMutex(abs, () => withInFlight(abs, async () => {
+          const prevDisk = existsSync(abs) ? readFileSync(abs, 'utf8') : null;
+          if (body.baseHash && prevDisk !== null) {
+            const diskHash = sha1Hex(prevDisk);
+            if (diskHash !== body.baseHash && prevDisk !== body.content) {
+              history.onFileObserved(abs, prevDisk, diskHash, { inFlightSaves: 0 });
+              const dst = statSync(abs);
+              return {
+                ok: false, conflict: true, error: '渲染前检测到磁盘文件已被外部更新',
+                path: abs, diskContent: prevDisk, diskHash, mtimeMs: dst.mtimeMs, size: dst.size,
+              };
+            }
           }
-        }
-        atomicWriteFileSync(abs, body.content, 'utf8');
-        history.onUserSave(abs, prevDisk, body.content, sha1Hex(body.content));
+          atomicWriteFileSync(abs, body.content, 'utf8');
+          history.onUserSave(abs, prevDisk, body.content, sha1Hex(body.content));
+          return null;
+        }));
+        if (conflictResp) return sendJson(res, 409, conflictResp);
       }
       const presetId = body.presetId || bridge.loadState().lastPresetId || 'cn-thesis';
       const dpi = Math.max(72, Math.min(600, Math.round(Number(body.dpi) || 150)));
@@ -666,20 +822,24 @@ export async function startServer(options = {}) {
       const body = await readJson(req, 10 * 1024 * 1024);
       const abs = assertUserDocPath(body.path);
       if (!isDocxPath(abs) && typeof body.content === 'string' && body.saveBeforeExport) {
-        const prevDisk = existsSync(abs) ? readFileSync(abs, 'utf8') : null;
-        if (body.baseHash && prevDisk !== null) {
-          const diskHash = sha1Hex(prevDisk);
-          if (diskHash !== body.baseHash && prevDisk !== body.content) {
-            history.onFileObserved(abs, prevDisk, diskHash, { inFlightSaves: 0 });
-            const dst = statSync(abs);
-            return sendJson(res, 409, {
-              ok: false, conflict: true, error: '导出前检测到磁盘文件已被外部更新',
-              path: abs, diskContent: prevDisk, diskHash, mtimeMs: dst.mtimeMs, size: dst.size,
-            });
+        const conflictResp = await withDocMutex(abs, () => withInFlight(abs, async () => {
+          const prevDisk = existsSync(abs) ? readFileSync(abs, 'utf8') : null;
+          if (body.baseHash && prevDisk !== null) {
+            const diskHash = sha1Hex(prevDisk);
+            if (diskHash !== body.baseHash && prevDisk !== body.content) {
+              history.onFileObserved(abs, prevDisk, diskHash, { inFlightSaves: 0 });
+              const dst = statSync(abs);
+              return {
+                ok: false, conflict: true, error: '导出前检测到磁盘文件已被外部更新',
+                path: abs, diskContent: prevDisk, diskHash, mtimeMs: dst.mtimeMs, size: dst.size,
+              };
+            }
           }
-        }
-        atomicWriteFileSync(abs, body.content, 'utf8');
-        history.onUserSave(abs, prevDisk, body.content, sha1Hex(body.content));
+          atomicWriteFileSync(abs, body.content, 'utf8');
+          history.onUserSave(abs, prevDisk, body.content, sha1Hex(body.content));
+          return null;
+        }));
+        if (conflictResp) return sendJson(res, 409, conflictResp);
       }
       const safeExportPath = body.exportPath ? assertUserDocPath(body.exportPath) : '';
       const result = await bridge.exportDocxFile({
@@ -755,7 +915,7 @@ export async function startServer(options = {}) {
     if (method === 'POST' && p === '/api/figure-tags') {
       const body = await readJson(req);
       const out = upsertFigureTag(bridge.paths.figureTagsPath, body || {});
-      const tagsStamp = computeTagsStamp(bridge.paths.figureTagsPath, bridge.paths.blockTagsPath);
+      const tagsStamp = currentTagsStamp();
       broadcast('figure-tags-updated', { mdPath: body.mdPath || '', key: out.key, tag: out.tag, tagsStamp, ts: Date.now() });
       return sendJson(res, 200, { ok: true, tagsStamp, ...out });
     }
@@ -770,9 +930,117 @@ export async function startServer(options = {}) {
     if (method === 'POST' && p === '/api/block-tags') {
       const body = await readJson(req);
       const out = upsertBlockTag(bridge.paths.blockTagsPath, body || {});
-      const tagsStamp = computeTagsStamp(bridge.paths.figureTagsPath, bridge.paths.blockTagsPath);
+      const tagsStamp = currentTagsStamp();
       broadcast('block-tags-updated', { mdPath: body.mdPath || '', key: out.key, anchor: out.tag ? out.tag.anchor : (body.anchor || ''), tag: out.tag, tagsStamp, ts: Date.now() });
       return sendJson(res, 200, { ok: true, tagsStamp, ...out });
+    }
+
+    if (method === 'GET' && p === '/api/proposals') {
+      const fileParam = (url.searchParams.get('file') || '').trim();
+      const statusParam = (url.searchParams.get('status') || '').trim();
+      const out = listProposals(bridge.paths.proposalsPath, { filePath: fileParam, status: statusParam });
+      return sendJson(res, 200, { ok: true, ...out });
+    }
+
+    if (method === 'POST' && p === '/api/proposals/submit') {
+      const body = await readJson(req, 10 * 1024 * 1024);
+      const abs = assertUserDocPath(body.mdPath);
+      if (body.proposedImagePath) assertOutsideDataDir(body.proposedImagePath);
+      if (String(body.targetKind || '').toLowerCase() === 'figure' && body.relSrc) {
+        assertOutsideDataDir(resolveFigureAbs(abs, body.relSrc).absPath);
+      }
+      const out = submitProposal(bridge.paths.proposalsPath, bridge.paths.stagedAssetsDir, { ...body, mdPath: abs });
+      const prop = out.proposal;
+      if (prop.targetKind === 'figure' && prop.relSrc) {
+        try { upsertFigureTag(bridge.paths.figureTagsPath, { mdPath: abs, relSrc: prop.relSrc, status: 'review' }); } catch {}
+        broadcast('figure-tags-updated', { mdPath: abs, tagsStamp: currentTagsStamp(), ts: Date.now() });
+      } else if (prop.anchor) {
+        try { upsertBlockTag(bridge.paths.blockTagsPath, { mdPath: abs, anchor: prop.anchor, rawText: prop.baseText || '', status: 'review' }); } catch {}
+        broadcast('block-tags-updated', { mdPath: abs, anchor: prop.anchor, tagsStamp: currentTagsStamp(), ts: Date.now() });
+      }
+      const tagsStamp = currentTagsStamp();
+      broadcast('proposals-updated', { mdPath: abs, id: prop.id, status: prop.status, tagsStamp, ts: Date.now() });
+      return sendJson(res, 200, { ok: true, tagsStamp, ...out });
+    }
+
+    if (method === 'POST' && p === '/api/proposals/accept') {
+      const body = await readJson(req);
+      const out = await applySingleProposal(body && body.id);
+      return sendJson(res, 200, out);
+    }
+
+    if (method === 'POST' && p === '/api/proposals/accept-all') {
+      const body = await readJson(req);
+      const abs = assertUserDocPath(body && body.path);
+      const pending = listProposals(bridge.paths.proposalsPath, { filePath: abs, status: 'pending_review' }).items;
+      const applied = [];
+      const conflicts = [];
+      let latestDoc = null;
+      let refreshedImage = false;
+      for (const item of pending) {
+        try {
+          const r = await applySingleProposal(item.id);
+          if (r && r.refreshedImage) refreshedImage = true;
+          if (r && r.content !== undefined) latestDoc = r;
+          applied.push(item.id);
+        } catch (err) {
+          conflicts.push({ id: item.id, anchor: item.anchor || item.relSrc || '', error: err.message || String(err) });
+        }
+      }
+      return sendJson(res, 200, { ok: true, applied, conflicts, latest: latestDoc, latestDoc, refreshedImage, tagsStamp: currentTagsStamp() });
+    }
+
+    if (method === 'POST' && p === '/api/proposals/reject') {
+      const body = await readJson(req);
+      const out = rejectProposal(bridge.paths.proposalsPath, bridge.paths.stagedAssetsDir, body && body.id, body && body.feedback);
+      const prop = out.proposal;
+      if (prop.targetKind === 'figure' && prop.relSrc) {
+        try { upsertFigureTag(bridge.paths.figureTagsPath, { mdPath: prop.mdPath, relSrc: prop.relSrc, status: 'todo' }); } catch {}
+        broadcast('figure-tags-updated', { mdPath: prop.mdPath, tagsStamp: currentTagsStamp(), ts: Date.now() });
+      } else if (prop.anchor) {
+        try { upsertBlockTag(bridge.paths.blockTagsPath, { mdPath: prop.mdPath, anchor: prop.anchor, status: 'todo' }); } catch {}
+        broadcast('block-tags-updated', { mdPath: prop.mdPath, anchor: prop.anchor, tagsStamp: currentTagsStamp(), ts: Date.now() });
+      }
+      const tagsStamp = currentTagsStamp();
+      broadcast('proposals-updated', { mdPath: prop.mdPath, id: prop.id, status: prop.status, tagsStamp, ts: Date.now() });
+      return sendJson(res, 200, { ok: true, tagsStamp, ...out });
+    }
+
+    if (method === 'POST' && p === '/api/proposals/dismiss') {
+      const body = await readJson(req);
+      const out = markProposalStatus(bridge.paths.proposalsPath, bridge.paths.stagedAssetsDir, body && body.id, 'dismissed');
+      const prop = out.proposal;
+      if (prop.targetKind === 'figure' && prop.relSrc) {
+        try { upsertFigureTag(bridge.paths.figureTagsPath, { mdPath: prop.mdPath, relSrc: prop.relSrc, status: 'todo' }); } catch {}
+        broadcast('figure-tags-updated', { mdPath: prop.mdPath, tagsStamp: currentTagsStamp(), ts: Date.now() });
+      } else if (prop.anchor) {
+        try { upsertBlockTag(bridge.paths.blockTagsPath, { mdPath: prop.mdPath, anchor: prop.anchor, status: 'todo' }); } catch {}
+        broadcast('block-tags-updated', { mdPath: prop.mdPath, anchor: prop.anchor, tagsStamp: currentTagsStamp(), ts: Date.now() });
+      }
+      const tagsStamp = currentTagsStamp();
+      broadcast('proposals-updated', { mdPath: prop.mdPath, id: prop.id, status: prop.status, tagsStamp, ts: Date.now() });
+      return sendJson(res, 200, { ok: true, tagsStamp, ...out });
+    }
+
+    if (method === 'POST' && p === '/api/proposals/feedback') {
+      const body = await readJson(req);
+      const out = appendProposalFeedback(bridge.paths.proposalsPath, bridge.paths.stagedAssetsDir, body && body.id, body && body.role, body && body.text);
+      const tagsStamp = currentTagsStamp();
+      broadcast('proposals-updated', { mdPath: out.proposal.mdPath, id: out.proposal.id, status: out.proposal.status, tagsStamp, ts: Date.now() });
+      return sendJson(res, 200, { ok: true, tagsStamp, ...out });
+    }
+
+    if (method === 'GET' && p === '/api/proposals/asset') {
+      const id = String(url.searchParams.get('id') || '').trim();
+      const staged = readStagedImage(bridge.paths.proposalsPath, bridge.paths.stagedAssetsDir, id);
+      const headers = {
+        'Content-Type': ASSET_MIME[staged.ext] || 'application/octet-stream',
+        'Cache-Control': 'no-cache',
+        'X-Content-Type-Options': 'nosniff',
+      };
+      if (staged.ext === '.svg') headers['Content-Security-Policy'] = 'sandbox';
+      res.writeHead(200, headers);
+      return res.end(staged.buffer);
     }
 
     if (method === 'GET' && p === '/api/history') {

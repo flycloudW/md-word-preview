@@ -14,14 +14,17 @@
     <header class="topbar">
       <div class="topbar-row primary-row">
         <div class="file-pill-wrap">
-          <button id="btnPickFile" class="file-pill" title="选择或切换本地 Markdown 文件">
+          <button id="btnPickFile" class="file-pill" title="选择或切换本地 Markdown / LaTeX / Word 文件">
             <svg class="ic" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
-            <span id="fileNameLabel" class="file-name">选择 Markdown 文件…</span>
+            <span id="fileNameLabel" class="file-name">选择 .md / .tex / .docx 文件…</span>
             <span id="dirtyDot" class="dirty-dot hidden" title="有未保存改动"></span>
             <svg class="ic ic-xs muted" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
           </button>
           <button id="btnTogglePathEdit" class="icon-btn" title="手动输入文件路径">
             <svg class="ic" viewBox="0 0 24 24"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
+          </button>
+          <button id="btnCloseFile" class="icon-btn hidden" title="关闭当前文件并返回首页（自动保存未落盘改动）">
+            <svg class="ic" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
           </button>
         </div>
 
@@ -83,6 +86,11 @@
           </label>
           <button id="btnSave" class="icon-btn" title="保存原文件 (Ctrl+S)">
             <svg class="ic" viewBox="0 0 24 24"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
+          </button>
+          <button id="btnReviewQueue" class="btn btn-soft btn-sm review-trigger" title="打开并发子代理修改提案审阅队列（逐条对比 Diff / 新旧图、采纳或打回）">
+            <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+            <span>审阅</span>
+            <span id="reviewBadge" class="review-badge hidden">0</span>
           </button>
           <button id="btnHistory" class="btn btn-soft btn-sm hist-trigger" title="版本历史与 AI 修改前自动备份（查看差异并一键回退）">
             <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><polyline points="3 3 3 8 8 8"/><polyline points="12 7 12 12 15 14"/></svg>
@@ -161,10 +169,17 @@
     </main>
 
     <div id="dropOverlay" class="drop-overlay hidden">
-      <div class="drop-box">
-        <svg class="drop-ic" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
-        <div id="dropTitle" class="drop-title">松开鼠标，立即打开并编辑</div>
-        <div class="drop-sub">支持拖入任意 IDE / Agent 对话中的 .md 链接、本地 .md 文件或 .docx 格式模板</div>
+      <div class="drop-split">
+        <div id="dropZoneEdit" class="drop-zone drop-zone-edit" data-drop-zone="edit">
+          <svg class="drop-ic" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>
+          <div id="dropTitle" class="drop-title">拖到这里：打开并编辑文档</div>
+          <div class="drop-sub">支持文件夹里的本地文件或 ADE 对话文件链接<br /><code>.md</code> · <code>.tex</code> · <code>.docx</code> 原位编辑</div>
+        </div>
+        <div id="dropZoneFormat" class="drop-zone drop-zone-format" data-drop-zone="format">
+          <svg class="drop-ic" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="7" y1="9" x2="17" y2="9"/><line x1="7" y1="13" x2="13" y2="13"/></svg>
+          <div class="drop-title">拖到这里：导入为格式要求 / 官方模板</div>
+          <div class="drop-sub">文字要求 <code>.txt/.md</code> · Word 模板 <code>.docx</code> · 期刊 LaTeX <code>.tex/.cls/.zip</code></div>
+        </div>
       </div>
     </div>
 
@@ -176,8 +191,8 @@
     <div class="modal-card modal-md">
       <div class="modal-head">
         <div>
-          <h3>选择 Markdown 文件</h3>
-          <p class="modal-sub">支持工作区任意本地 .md 文件，编辑后直接保存回原路径</p>
+          <h3>选择论文文档 (.md / .tex / .docx)</h3>
+          <p class="modal-sub">支持工作区任意本地 Markdown、LaTeX 与 Word 文档，编辑后直接原位保存</p>
         </div>
         <button class="icon-btn" data-close="fileModal" title="关闭">
           <svg class="ic" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
@@ -188,6 +203,12 @@
           <input id="scanRootInput" class="field" placeholder="扫描目录路径（如论文所在文件夹）" />
           <input id="fileSearchInput" class="field" placeholder="过滤文件名…" />
           <button id="btnScanFiles" class="btn btn-primary btn-sm">扫描</button>
+        </div>
+        <div id="fileFilterBar" class="file-filter-bar">
+          <button type="button" class="filter-chip active" data-ext="all">全部</button>
+          <button type="button" class="filter-chip" data-ext="md">Markdown (.md)</button>
+          <button type="button" class="filter-chip" data-ext="tex">LaTeX (.tex)</button>
+          <button type="button" class="filter-chip" data-ext="docx">Word (.docx)</button>
         </div>
         <div id="fileList" class="file-list"></div>
       </div>
@@ -330,9 +351,35 @@
     </div>
   </div>
 
+  <!-- Collapsible Subagent Revision Review Drawer -->
+  <aside id="reviewDrawer" class="review-drawer hidden" aria-label="待验收审阅队列">
+    <div class="review-drawer-head">
+      <div>
+        <h3>待验收审阅队列</h3>
+        <p id="reviewDrawerSub" class="modal-sub">子代理修改提案暂存隔离，仅在点击采纳后原子落盘（采纳前自动进历史）</p>
+      </div>
+      <button id="btnCloseReviewDrawer" class="icon-btn" type="button" title="收起审阅抽屉 (Esc)">
+        <svg class="ic" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </div>
+    <div class="review-drawer-bar">
+      <div class="review-filter-tabs">
+        <button type="button" class="tab-btn active" data-review-tab="pending_review">待验收</button>
+        <button type="button" class="tab-btn" data-review-tab="all">全部提案</button>
+        <button type="button" class="tab-btn" data-review-tab="rejected">已打回</button>
+      </div>
+      <div class="review-drawer-acts">
+        <button id="btnCopyDispatch" class="btn btn-soft btn-sm" type="button" title="复制 1-to-1 子代理并发派单指令到剪贴板，发给主对话即可并发执行">🚀 复制派单</button>
+        <button id="btnAcceptAllProposals" class="btn btn-primary btn-sm hidden" type="button" title="两步确认后按稳定锚点顺序原子采纳全部待验收提案">✓ 全部采纳</button>
+      </div>
+    </div>
+    <div id="reviewDrawerList" class="review-drawer-list"></div>
+  </aside>
+
   <script src="/vendor/temml/temml.min.js"></script>
   <script src="/vendor/katex/katex.min.js"></script>
   <script src="/tex-parser.js"></script>
+  <script src="/review-queue.js"></script>
   <script src="/paper-editor.js"></script>
   <script src="/history-panel.js"></script>
   <script src="/app.js"></script>

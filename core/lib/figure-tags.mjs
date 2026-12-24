@@ -5,7 +5,7 @@ import { atomicWriteFileSync } from './env.mjs';
 
 export const ALLOWED_TEXT_EXTS = new Set(['.md', '.markdown', '.txt', '.tex']);
 export const ALLOWED_DOC_EXTS = new Set(['.md', '.markdown', '.txt', '.tex', '.docx']);
-export const VALID_TAG_STATUSES = new Set(['todo', 'doing', 'done', 'none']);
+export const VALID_TAG_STATUSES = new Set(['todo', 'doing', 'review', 'done', 'none']);
 
 export function isDocxPath(p) {
   return extname(String(p || '')).toLowerCase() === '.docx';
@@ -198,7 +198,7 @@ export function upsertFigureTag(storePath, { mdPath, relSrc, status, note, alt }
   const rawStatus = status === undefined ? 'todo' : status;
   const cleanStatus = typeof rawStatus === 'string' ? rawStatus.trim().toLowerCase() : '';
   if (!VALID_TAG_STATUSES.has(cleanStatus)) {
-    throw Object.assign(new Error(`非法图片标签状态: ${status}（允许 todo / doing / done / none）`), { statusCode: 400 });
+    throw Object.assign(new Error(`非法图片标签状态: ${status}（允许 todo / doing / review / done / none）`), { statusCode: 400 });
   }
   const { baseAbs, rel, absPath } = resolveFigureAbs(mdPath, relSrc);
   const key = normPathKey(absPath);

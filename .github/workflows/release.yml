@@ -41,7 +41,7 @@ jobs:
           from pathlib import Path
           stage = Path("dist/_agy_stage/md-word-preview")
           shutil.rmtree(stage.parent, ignore_errors=True)
-          ignore = shutil.ignore_patterns("__pycache__", "*.pyc", "*.lock", "*.tmp", "cache", "history", "state.json", "figure-tags.json", "block-tags.json", "runtime.json", "sync-to-agy.mjs")
+          ignore = shutil.ignore_patterns("__pycache__", "*.pyc", "*.lock", "*.tmp", "cache", "history", "staged_assets", "state.json", "figure-tags.json", "block-tags.json", "proposals.json", "runtime.json", "sync-to-agy.mjs")
           shutil.copytree("adapters/agy-plugin", stage, ignore=ignore)
           shutil.copytree("core", stage / "sidecars/word-preview/core", ignore=ignore)
           for f in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
@@ -75,7 +75,9 @@ jobs:
             - **原生支持 Markdown（`.md`）与 LaTeX（`.tex`）双格式**：`.tex` 零编译等待直出 `equation/align/cases` 自动编号公式、无扩展名 `\includegraphics`、`booktabs` 三线表与摘要，支持 `XeLaTeX/pdfLaTeX` 真 PDF 或 `Pandoc` 一键导出 `.docx`
             - 离线 `Temml 0.14.1` (原生 MathML / `Cambria Math`) + `KaTeX 0.16.22` 自动兜底
             - **AI 改前自动快照与版本时光机**：检测到外部/AI 覆盖或 409 并发冲突前自动钉选备份你的原版本至共享 `history/` 仓库，提供逐行 Diff 比对、手动里程碑快照与两步安全回退（恢复前也会自动备份当前版，绝不丢稿）
-            - **10 项标准 MCP 工具实时联动**：`open_in_preview` / 插图与段落标签 / `create_snapshot` & `list_history` / `read_docx_blocks` & `patch_docx_block` & `apply_format_spec_to_docx`（AI 改 Word 前自动拍二进制快照，零破坏模板）
+            - **1-to-1 子代理并发修改提案与双视图审阅工作台**：给多处段落/插图打标后一键复制并发派单指令，多个子代理通过 `submit_revision_proposal` 隔离暂存修改不互撞；纸面原地直出红绿 Diff / 新旧图并排对比，配合右侧可折叠审阅队列抽屉支持单条采纳、两步「一键全部采纳」、打回补意见与「拷给主对话」细聊（采纳前自动拍历史快照）
+            - **双虚线拖放分区 + 深色模式高对比度 + 关闭文件回首页**：拖入文件夹文件或 ADE 对话链接时以双虚线分区清晰区分「打开并编辑文档（`.md`/`.tex`/`.docx`）」与「导入格式要求/模板」，文件选择器新增 `MD/TEX/DOCX` 格式徽章与筛选，并彻底隔离宿主深色模式 CSS 变量冲突
+            - **14 项标准 MCP 工具实时联动**：`open_in_preview` / 图段标签 / `create_snapshot` & `list_history` / `read_docx_blocks` & `patch_docx_block` & `apply_format_spec_to_docx` / `list_revision_queue` & `submit_revision_proposal` & `list_proposals` & `reply_proposal_feedback`
             - 开源许可：`MIT + NO CLAUDE License (MITNC-1.0)`
           files: |
             dist/*.vsix

@@ -49,7 +49,9 @@
 - **期刊 LaTeX 模板（`.tex / .cls / .zip`）与 Word 模板直接导入 + 无模板默认规范**：支持粘贴学校文字规范、直接导入官方 `.docx` 模板（自动提取页边距/字体/行距/标题样式）或期刊 LaTeX 模板压缩包/类文件（自动识别文档类、双栏、页边距并支持 `.md` 一键套模板导出 `.tex`）；若没有任何学校/期刊要求，内置中文硕论（1.5 倍 / 固定值 20 磅）、科研汇报与英文期刊默认规范开箱即用。
 - **原生支持 Markdown（`.md`）与 LaTeX（`.tex`）双格式**：`.tex` 走独立无损行级解析器（`tex-parser.js`），原生识别 `\section`、`equation/align/gather` 自动编号、`figure`（支持无扩展名 `\includegraphics` 自动寻图）、`tabular` 三线表、`abstract`、`itemize/enumerate` 与 `\cite/\eqref`，零编译等待直出离线 `Cambria Math` 公式，且与插图/段落外挂标签、MCP 完全互通。
 - **AI 协同防覆盖自动同步 + 改前自动备份时光机**：其他 Agent 修改 `.md` / `.tex` / `.docx` 或原位重画插图后 1.2s 内热刷新，并发编辑自动触发 `baseHash` 409 校验 + 整行锚定三方合并；每次检测到外部/AI 覆盖或 409 冲突前，后端**自动把您修改前的原版本钉选备份**至共享历史库（`~/.md-word-preview/history/`），AI 也可通过 MCP `create_snapshot` / `patch_docx_block` 主动拍改前快照；点击顶栏「历史」即可逐行 Diff 对比、复制全文或两步安全一键回退（恢复前也会自动备份当前版，绝不丢稿）。
-- **外挂插图与段落修改标签（不污染原文件）**：既可给插图（含 Word 内嵌图）打标，也可悬停任意正文/公式/三线表点击 `🏷 标记待改`，原地标注 `待修改 / 修改中 / 已定稿`、一键删除或复制统一改稿清单，独立存于 `~/.md-word-preview/figure-tags.json` 与 `block-tags.json`（带跨进程文件锁），多 IDE 与 10 项 MCP 工具实时同步。
+- **1-to-1 子代理并发修改提案与双视图审阅工作台（v2.3）**：标注多处段落与插图后，点击「🚀 复制派单」让主对话为每项标注开启独立子代理并发修改；所有子代理通过 MCP `submit_revision_proposal` 隔离暂存提案（不抢写原文件），侧栏纸面原地直出红绿文字 Diff 与新旧图并排对比，配合右侧可折叠「待验收审阅抽屉」支持逐条采纳、两步「一键全部采纳」、打回补意见或「拷给主对话」细聊（采纳前自动拍历史快照）。
+- **双虚线拖放分区 + 多格式筛选 + 宿主深色模式隔离**：将本地文件夹里的文件或 ADE 对话文件链接拖入侧栏时，自动弹出双虚线引导框（主蓝框「打开并编辑 `.md/.tex/.docx`」、辅紫框「导入格式要求/官方模板」）；文件选择器带 `MD/TEX/DOCX` 格式徽章与筛选，并支持一键关闭当前文档返回首页。
+- **外挂插图与段落修改标签（不污染原文件）**：既可给插图（含 Word 内嵌图）打标，也可悬停任意正文/公式/三线表点击 `🏷 标记待改`，原地标注 `待修改 / 修改中 / 待验收 / 已定稿`、一键删除或复制统一改稿清单，独立存于 `~/.md-word-preview/figure-tags.json` 与 `block-tags.json`（带跨进程文件锁），多 IDE 与 14 项 MCP 工具实时同步。
 - **跨平台真文档分页预览与导出**：`.docx` 直通本机 Microsoft Word COM / LibreOffice 出真分页 PNG（跳过 Pandoc）；`.md` 自动按选定格式生成并渲染 `.docx`；`.tex` 支持本机 `XeLaTeX / pdfLaTeX`（强制 `-no-shell-escape` 安全编译）真 PDF 预览或 `Pandoc` 一键导出 `.docx`。
 
 ### 架构总览
@@ -57,10 +59,10 @@
 md-word-preview/
 ├── core/                      # 唯一共享本地服务与前端（零外部 npm 依赖）
 │   ├── server.mjs             # --port 0/3789 · --file · --data-dir · SSE /api/events
-│   ├── lib/                   # bridge · env · figure-tags · block-tags · history · runtime-registry
+│   ├── lib/                   # bridge · env · figure-tags · block-tags · proposals · history · runtime-registry
 │   ├── engine/                # docx_bridge.py (OOXML 手术刀) · latex_template.py · render_word.py · format_builder.py
-│   └── public/                # 仿 Word 纸面编辑器 + 历史时光机弹窗 + 离线 vendor/temml & vendor/katex
-├── mcp/server.mjs             # 零依赖标准 stdio MCP (10 工具：预览联动 / 图段标签 / 改前快照 / .docx 手术刀改写与套格式)
+│   └── public/                # 仿 Word 纸面编辑器 + 审阅队列抽屉 + 历史时光机 + 离线 vendor/temml & vendor/katex
+├── mcp/server.mjs             # 零依赖标准 stdio MCP (14 工具：预览联动 / 图段标签 / 1-to-1 并发提案 / 改前快照 / .docx 手术刀改写)
 ├── adapters/
 │   ├── vscode-ext/            # 1 个 .vsix 通吃 VS Code / Cursor / Windsurf / Trae
 │   ├── cli-app/               # 零 Electron 系统 Edge/Chrome --app 无边框伴侣窗
@@ -90,7 +92,7 @@ md-word-preview/
    直接从 [GitHub Releases](https://github.com/flycloudW/md-word-preview/releases) 下载 `md-word-preview-*.vsix` 安装，或本地一行构建：
    ```bash
    npm run build:vsix
-   code --install-extension dist/md-word-preview-2.2.0.vsix
+   code --install-extension dist/md-word-preview-2.3.0.vsix
    # 或在 Cursor / Windsurf / Trae 扩展面板选择 "Install from VSIX..."
    ```
    安装后在活动栏打开 **Word 论文预览** 并拖入右侧 **Secondary Side Bar（辅助侧栏）** 常驻，支持自动跟随当前 `.md` 文件。
@@ -136,7 +138,8 @@ A local-first Markdown-to-Word live paper editor & sidebar companion for **VS Co
 - **Surgical OOXML Word (`.docx`) Editing & Format-Locked Writing**: Edit `.docx` headings, paragraphs, lists, and tables directly in-place (`core/engine/docx_bridge.py`) while 100% preserving headers, footers, TOC (`<w:sdt>`), section breaks, bookmarks, and native Word OMML equations (rendered in Cambria Math). Focus solely on content and semantic roles while locking formatting to your university/journal spec — with one-click full-document format application and byte-exact binary rollback.
 - **Direct Word & Journal LaTeX Template Import + Built-in Defaults**: Paste text rules, import official `.docx` templates (auto-extracting margins, fonts, spacing, and headings), or import journal LaTeX `.tex`/`.cls`/`.zip` templates (auto-detecting class, twocolumn, margins, and exporting Markdown into the template). When no template is required, built-in Chinese thesis and English academic journal defaults work out of the box.
 - **Native Markdown (`.md`) & LaTeX (`.tex`) Editing**: Lossless line-level LaTeX block editor (`tex-parser.js`) + offline `Temml 0.14.1` (`Cambria Math`) & `KaTeX 0.16.22` fallback with zero compile wait.
-- **Conflict-Safe AI Co-Editing, Pre-AI Auto-Backup & 10-Tool MCP**: Auto-reloads external edits within 1.2s, auto-pins pre-AI snapshots (text + binary `.docx`) into `~/.md-word-preview/history/`, supports out-of-band figure & paragraph revision tags, and exposes 10 stdio MCP tools including `read_docx_blocks`, `patch_docx_block`, and `apply_format_spec_to_docx` so AI agents can edit `.docx` chapters safely without breaking templates.
+- **1-to-1 Parallel Subagent Revision Proposals & Dual-View Review Workbench (v2.3)**: Annotate multiple paragraphs/figures and dispatch parallel subagents that stage non-destructive edits via `submit_revision_proposal` without overwriting each other. Review inline red-green text diffs and side-by-side old/new figure comparisons directly on the paper or in the collapsible Review Queue Drawer, with single/batch atomic accept (auto-snapshotting first), inline rejection feedback, and dual-zone dashed drag-and-drop (Edit vs. Import Format Template).
+- **Conflict-Safe AI Co-Editing, Pre-AI Auto-Backup & 14-Tool MCP**: Auto-reloads external edits within 1.2s, auto-pins pre-AI snapshots (text + binary `.docx`) into `~/.md-word-preview/history/`, supports out-of-band figure & paragraph revision tags, and exposes 14 stdio MCP tools (`read_docx_blocks`, `patch_docx_block`, `apply_format_spec_to_docx`, `list_revision_queue`, `submit_revision_proposal`, `list_proposals`, `reply_proposal_feedback`, etc.).
 
 ### Requirements
 - **Paper Edit Mode (math, visual A4 pagination, auto-save, figure & paragraph tags, MCP)**: **Node.js ≥ 18.17** only (zero npm runtime deps, zero Python/Office needed; building `.vsix` from source uses Python `zipfile`).
@@ -159,7 +162,7 @@ A local-first Markdown-to-Word live paper editor & sidebar companion for **VS Co
    Download prebuilt `md-word-preview-*.vsix` from [GitHub Releases](https://github.com/flycloudW/md-word-preview/releases), or build locally:
    ```bash
    npm run build:vsix
-   code --install-extension dist/md-word-preview-2.2.0.vsix
+   code --install-extension dist/md-word-preview-2.3.0.vsix
    ```
    Open **Word 论文预览** in the Activity Bar and drag it into the **Secondary Side Bar** (auto-follows active `.md` files).
 2. **OpenAI Codex (In-App Browser Side Pane + MCP)**:

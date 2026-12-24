@@ -184,22 +184,26 @@ def parse_format_spec_text(raw_text):
             _apply_heading_line(spec, "h3", line, notes, "三级标题")
             continue
 
-        if "边距" in line or re.search(r"上\s*\d+(?:\.\d+)?\s*(?:cm|厘米)", line, re.I):
-            m_tb = re.search(r"上下\s*(?:各|为)?\s*(\d+(?:\.\d+)?)\s*(?:cm|厘米)", line, re.I)
-            m_lr = re.search(r"左右\s*(?:各|为)?\s*(\d+(?:\.\d+)?)\s*(?:cm|厘米)", line, re.I)
-            if m_tb:
-                spec["margin_top_cm"] = spec["margin_bottom_cm"] = float(m_tb.group(1))
-            if m_lr:
-                spec["margin_left_cm"] = spec["margin_right_cm"] = float(m_lr.group(1))
-            for side, key in [("上", "margin_top_cm"), ("下", "margin_bottom_cm"), ("左", "margin_left_cm"), ("右", "margin_right_cm")]:
-                ms = re.search(rf"{side}(?:边距)?\s*(?:为|:|：)?\s*(\d+(?:\.\d+)?)\s*(?:cm|厘米)", line, re.I)
-                if ms:
-                    spec[key] = float(ms.group(1))
-            if not (m_tb or m_lr) and "上下左右" in line:
-                ma = re.search(r"(\d+(?:\.\d+)?)\s*(?:cm|厘米)", line, re.I)
-                if ma:
-                    v = float(ma.group(1))
-                    spec["margin_top_cm"] = spec["margin_bottom_cm"] = spec["margin_left_cm"] = spec["margin_right_cm"] = v
+        if "边距" in line or re.search(r"上\s*\d+(?:\.\d+)?\s*(?:cm|厘米|mm|毫米)", line, re.I):
+            def _len_cm(val_s, unit_s):
+                v = float(val_s)
+                return round(v / 10.0, 2) if (unit_s or "").lower() in ("mm", "毫米") else v
+
+            m_all4 = re.search(r"上下左右\s*(?:各|均|均为|为|:|：)?\s*(\d+(?:\.\d+)?)\s*(cm|厘米|mm|毫米)", line, re.I)
+            if m_all4:
+                v = _len_cm(m_all4.group(1), m_all4.group(2))
+                spec["margin_top_cm"] = spec["margin_bottom_cm"] = spec["margin_left_cm"] = spec["margin_right_cm"] = v
+            else:
+                m_tb = re.search(r"上下\s*(?:各|为)?\s*(\d+(?:\.\d+)?)\s*(cm|厘米|mm|毫米)", line, re.I)
+                m_lr = re.search(r"左右\s*(?:各|为)?\s*(\d+(?:\.\d+)?)\s*(cm|厘米|mm|毫米)", line, re.I)
+                if m_tb:
+                    spec["margin_top_cm"] = spec["margin_bottom_cm"] = _len_cm(m_tb.group(1), m_tb.group(2))
+                if m_lr:
+                    spec["margin_left_cm"] = spec["margin_right_cm"] = _len_cm(m_lr.group(1), m_lr.group(2))
+                for side, key in [("上", "margin_top_cm"), ("下", "margin_bottom_cm"), ("左", "margin_left_cm"), ("右", "margin_right_cm")]:
+                    ms = re.search(rf"{side}(?:边距)?\s*(?:为|:|：)?\s*(\d+(?:\.\d+)?)\s*(cm|厘米|mm|毫米)", line, re.I)
+                    if ms:
+                        spec[key] = _len_cm(ms.group(1), ms.group(2))
             notes.append(f"页边距: 上{spec['margin_top_cm']} 下{spec['margin_bottom_cm']} 左{spec['margin_left_cm']} 右{spec['margin_right_cm']} cm")
 
         if any(k in line for k in ["正文", "行距", "缩进", "字体", "字号", "段落"]):

@@ -73,7 +73,11 @@
 
   function renderDocxBlockHtml(blk, caretPos = -1) {
     if (blk.type === 'math' && blk.mathml) {
-      return `<div class="paper-math-block"><div class="paper-math-core">${sanitizeDocxMathHtml(blk.mathml)}</div></div>`;
+      const mml = sanitizeDocxMathHtml(blk.mathml);
+      if (blk.tag) {
+        return `<div class="paper-math-block"><div class="paper-math-row"><span class="paper-math-spacer" aria-hidden="true"></span><div class="paper-math-core">${mml}</div><span class="paper-math-tag">${escHtml(blk.tag)}</span></div></div>`;
+      }
+      return `<div class="paper-math-block"><div class="paper-math-core">${mml}</div></div>`;
     }
     if (blk.type === 'image' && blk.imageRel) {
       return `<figure class="paper-figure"><img class="paper-img" data-docx-rel="${escHtml(blk.imageRel)}" alt="${escHtml(blk.imageAlt || '')}" /><figcaption class="paper-img-alt">${escHtml(blk.imageAlt || blk.imageRel)}</figcaption></figure>`;
@@ -629,9 +633,10 @@
   }
 
   const FIG_STATUS_META = {
-    todo:  { label: '待修改', cls: 'st-todo',  icon: '●' },
-    doing: { label: '修改中', cls: 'st-doing', icon: '◐' },
-    done:  { label: '已定稿', cls: 'st-done',  icon: '✓' },
+    todo:   { label: '待修改', cls: 'st-todo',   icon: '●' },
+    doing:  { label: '修改中', cls: 'st-doing',  icon: '◐' },
+    review: { label: '待验收', cls: 'st-review', icon: '✦' },
+    done:   { label: '已定稿', cls: 'st-done',   icon: '✓' },
   };
 
   function parseImageMeta(raw) {
@@ -775,6 +780,7 @@
       container, sheetEl, headerEl, pageBadgeEl, fetchBlobUrl,
       onTextChange, onLiveInput, onSaveRequest, onSaveFigureTag, onSaveBlockTag, onCopyPrompt,
       onDocxPatch, onReadOnlyNotice,
+      onAcceptProposal, onRejectProposal, onDismissProposal, onDiscussProposal, onOpenReviewDrawer,
     } = opts;
     let fullText = '';
     let filePath = '';
@@ -796,6 +802,9 @@
     let pendingFigItems = [];
     let blockTagsByAnchor = {};
     let pendingBlockItems = [];
+    let proposals = [];
+    const propBlobUrls = [];
+    let propBlobGen = 0;
     let figJumpCursor = 0;
     let openTagIdx = -1;
     let openBlockTagIdx = -1;
@@ -839,7 +848,11 @@
       const figTxt = tagLabel
         ? ` <span class="pb-fig-pill" title="点击定位下一处待修改/修改中的插图或段落">· 🏷 ${tagLabel}</span><button type="button" class="pb-copy-btn" title="复制本章所有待改插图与段落修改清单，直接粘贴给 AI 对话">复制清单</button>`
         : '';
-      pageBadgeEl.innerHTML = `<span class="pb-num">第 ${cur} / ${totalPages} 页</span>${figTxt}${warnTxt}`;
+      const revN = proposals.filter((x) => x.status === 'pending_review').length;
+      const revTxt = revN
+        ? ` <span class="pb-review-pill" title="打开待验收审阅队列抽屉">· ✦ ${revN} 待验收</span>`
+        : '';
+      pageBadgeEl.innerHTML = `<span class="pb-num">第 ${cur} / ${totalPages} 页</span>${revTxt}${figTxt}${warnTxt}`;
       pageBadgeEl.classList.remove('hidden');
     }
 
@@ -893,7 +906,7 @@
 
       const contentHeightOf = (node) => {
         let h = node.getBoundingClientRect().height;
-        node.querySelectorAll('[data-fig-ui="1"], [data-blk-ui="1"]:not(.blk-tag-btn)').forEach((ui) => {
+        node.querySelectorAll('[data-fig-ui="1"], [data-blk-ui="1"]:not(.blk-tag-btn), [data-prop-ui="1"]').forEach((ui) => {
           h -= ui.getBoundingClientRect().height + 6;
         });
         return Math.max(16, h);
@@ -1413,6 +1426,87 @@
       updatePageBadge();
     }
 
+    function clearPropBlobs() {
+      propBlobGen++;
+      while (propBlobUrls.length) URL.revokeObjectURL(propBlobUrls.pop());
+    }
+
+    function findBlockIdxForProposal(prop) {
+      if (!prop) return -1;
+      if (prop.targetKind === 'figure' && prop.relSrc) {
+        const want = normRelKey(prop.relSrc);
+        return blocks.findIndex((b) => {
+          if (!b || b.type !== 'image') return false;
+          const { src } = parseDocImageMeta(b.raw, isTexPath(filePath), b);
+          return src && normRelKey(src) === want;
+        });
+      }
+      if (docKind === 'docx' && Number.isInteger(prop.bodyIndex) && prop.bodyIndex >= 0) {
+        const bi = blocks.findIndex((b) => b && b.bodyIndex === prop.bodyIndex);
+        if (bi >= 0 && (!prop.baseText || normalizeBlockRaw(blocks[bi].raw) === normalizeBlockRaw(prop.baseText))) {
+          return bi;
+        }
+      }
+      if (prop.anchor) {
+        const ai = blockAnchors.indexOf(prop.anchor);
+        if (ai >= 0) return ai;
+      }
+      if (prop.baseText) {
+        const needle = normalizeBlockRaw(prop.baseText);
+        const hits = blocks.map((b, i) => (b && normalizeBlockRaw(b.raw) === needle ? i : -1)).filter((i) => i >= 0);
+        if (hits.length === 1) return hits[0];
+      }
+      return -1;
+    }
+
+    function refreshAllProposals() {
+      clearPropBlobs();
+      const myGen = propBlobGen;
+      sheetEl.querySelectorAll('[data-prop-ui="1"]').forEach((n) => n.remove());
+      sheetEl.querySelectorAll('.paper-block.blk-has-review').forEach((n) => n.classList.remove('blk-has-review'));
+      if (!window.ReviewQueue || !window.ReviewQueue.buildProposalCardEl) { updatePageBadge(); return; }
+      const pending = proposals.filter((x) => x && x.status === 'pending_review');
+      const loadImage = (url, imgEl) => {
+        if (!fetchBlobUrl) return;
+        fetchBlobUrl(url).then((u) => {
+          if (myGen !== propBlobGen) { URL.revokeObjectURL(u); return; }
+          propBlobUrls.push(u);
+          imgEl.src = u;
+        }).catch(() => { imgEl.alt = '图片加载失败'; });
+      };
+      for (const prop of pending) {
+        const idx = findBlockIdxForProposal(prop);
+        if (idx < 0) continue;
+        const el = sheetEl.querySelector(`.paper-block[data-idx="${idx}"]`);
+        if (!el || el.classList.contains('editing')) continue;
+        el.classList.add('blk-has-review');
+        const card = window.ReviewQueue.buildProposalCardEl(prop, {
+          isDrawer: false,
+          loadImage,
+          onAccept: onAcceptProposal,
+          onReject: onRejectProposal,
+          onDiscuss: onDiscussProposal,
+          onDismiss: onDismissProposal,
+        });
+        card.setAttribute('data-prop-ui', '1');
+        ['mousedown', 'click'].forEach((ev) => card.addEventListener(ev, (e) => e.stopPropagation()));
+        el.appendChild(card);
+      }
+      updatePageBadge();
+    }
+
+    function scrollToProposal(prop) {
+      const idx = findBlockIdxForProposal(prop);
+      if (idx < 0) return false;
+      const el = sheetEl.querySelector(`.paper-block[data-idx="${idx}"]`);
+      if (!el) return false;
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      el.classList.remove('sync-flash');
+      void el.offsetWidth;
+      el.classList.add('sync-flash');
+      return true;
+    }
+
     function renderAll(changedSet = null) {
       const scrollTop = container.scrollTop;
       const isDocx = docKind === 'docx';
@@ -1438,6 +1532,7 @@
         headerEl.textContent = chapterHeaderText;
       }
       if (!blocks.length) {
+        clearPropBlobs();
         const empty = document.createElement('div');
         empty.className = 'paper-empty';
         empty.textContent = isDocx ? '当前 Word 文档暂无可显示的段落块' : '空文档 — 点击此处开始输入正文';
@@ -1472,7 +1567,7 @@
           });
         }
         el.addEventListener('click', (e) => {
-          if (e.target.closest('a.paper-link') || e.target.closest('[data-fig-ui="1"]') || e.target.closest('[data-blk-ui="1"]') || el.classList.contains('editing')) return;
+          if (e.target.closest('a.paper-link') || e.target.closest('[data-fig-ui="1"]') || e.target.closest('[data-blk-ui="1"]') || e.target.closest('[data-prop-ui="1"]') || el.classList.contains('editing')) return;
           openBlockEditor(idx);
         });
         frag.appendChild(el);
@@ -1481,6 +1576,7 @@
       hydrateImages(sheetEl);
       refreshAllFigureTags();
       refreshAllBlockTags();
+      refreshAllProposals();
       container.scrollTop = scrollTop;
       schedulePaginate(20);
     }
@@ -1496,6 +1592,10 @@
 
     if (pageBadgeEl) {
       pageBadgeEl.addEventListener('click', (e) => {
+        if (e.target.closest('.pb-review-pill') && onOpenReviewDrawer) {
+          onOpenReviewDrawer();
+          return;
+        }
         const allPending = [...pendingFigItems, ...pendingBlockItems].sort((a, b) => a.idx - b.idx);
         if (e.target.closest('.pb-copy-btn') && allPending.length && onCopyPrompt) {
           onCopyPrompt(formatRevisionPrompt(pendingFigItems, pendingBlockItems, filePath), allPending.length);
@@ -1527,7 +1627,7 @@
 
     container.addEventListener('mousedown', (e) => {
       if (activeIdx < 0 || e.target.closest('.paper-block.editing')) return;
-      if (e.target.closest('[data-fig-ui="1"]') || e.target.closest('[data-blk-ui="1"]')) {
+      if (e.target.closest('[data-fig-ui="1"]') || e.target.closest('[data-blk-ui="1"]') || e.target.closest('[data-prop-ui="1"]')) {
         commitActive(false);
         return;
       }
@@ -1553,6 +1653,7 @@
           undoStack.length = 0;
           figureTagsByRel = {};
           blockTagsByAnchor = {};
+          proposals = [];
         }
         docKind = isTexPath(filePath) ? 'tex' : 'md';
         docxModel = null;
@@ -1585,6 +1686,7 @@
           undoStack.length = 0;
           figureTagsByRel = {};
           blockTagsByAnchor = {};
+          proposals = [];
         }
         docKind = 'docx';
         if (preset) { currentPreset = preset; applyPresetStyle(sheetEl, preset); }
@@ -1608,9 +1710,36 @@
         }
       },
       isDocxMode() { return docKind === 'docx'; },
+      clear() {
+        clearImgCache();
+        clearPropBlobs();
+        fullText = '';
+        filePath = '';
+        docKind = 'md';
+        docxModel = null;
+        blocks = [];
+        blockAnchors = [];
+        eqNums = [];
+        activeIdx = -1;
+        activeTa = null;
+        activeGetRole = null;
+        openTagIdx = -1;
+        openBlockTagIdx = -1;
+        figureTagsByRel = {};
+        blockTagsByAnchor = {};
+        proposals = [];
+        pendingFigItems = [];
+        pendingBlockItems = [];
+        undoStack.length = 0;
+        sheetEl.innerHTML = '';
+        if (headerEl) headerEl.textContent = '';
+        if (pageBadgeEl) pageBadgeEl.classList.add('hidden');
+      },
       applyPreset(preset) { currentPreset = preset; applyPresetStyle(sheetEl, preset); schedulePaginate(40); },
       setFigureTags(byRel) { figureTagsByRel = byRel || {}; refreshAllFigureTags(); schedulePaginate(40); },
       setBlockTags(byAnchor) { blockTagsByAnchor = byAnchor || {}; refreshAllBlockTags(); schedulePaginate(40); },
+      setProposals(items) { proposals = Array.isArray(items) ? items : []; refreshAllProposals(); schedulePaginate(40); },
+      scrollToProposal,
       closeTagEditors() {
         if (openTagIdx < 0 && openBlockTagIdx < 0) return false;
         openTagIdx = -1;

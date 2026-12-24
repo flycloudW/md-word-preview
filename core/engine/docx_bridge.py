@@ -388,16 +388,29 @@ def _rows_to_pipe(rows) -> str:
 
 
 def _extract_header_text(zin: zipfile.ZipFile) -> str:
-    for name in ("word/header1.xml", "word/header2.xml", "word/header3.xml"):
-        if name in zin.namelist():
-            try:
-                hroot = _parse_xml_safe(_read_zip_capped(zin, name))
-                txt = " ".join(_p_text(p).strip() for p in hroot.findall(f".//{W}p") if _p_text(p).strip())
-                if txt:
+    hdr_names = sorted(
+        (n for n in zin.namelist() if re.match(r"^word/header\d+\.xml$", n)),
+        key=lambda n: int(re.search(r"(\d+)", n).group(1)),
+    )
+    front_re = re.compile(r"^(?:摘\s*要|ABSTRACT|目\s*录|图目录|表目录|主要符号表|缩略词表|致\s*谢)$", re.I)
+    first_any = ""
+    first_body = ""
+    for name in hdr_names:
+        try:
+            hroot = _parse_xml_safe(_read_zip_capped(zin, name))
+            txt = " ".join(_p_text(p).strip() for p in hroot.findall(f".//{W}p") if _p_text(p).strip())
+            if not txt:
+                continue
+            if not first_any:
+                first_any = txt[:120]
+            if not front_re.match(txt):
+                if re.search(r"学位论文|大学|University|Thesis|Dissertation", txt, re.I):
                     return txt[:120]
-            except Exception:
-                pass
-    return ""
+                if not first_body:
+                    first_body = txt[:120]
+        except Exception:
+            pass
+    return first_body or first_any
 
 
 def parse_docx(docx_path: str) -> dict:
@@ -435,6 +448,28 @@ def parse_docx(docx_path: str) -> dict:
                 plain_lines.append(snippet or "[SDT]")
                 continue
             if loc == "tbl":
+                trs = child.findall(f"{W}tr")
+                eq_om = child.find(f".//{M}oMathPara")
+                if eq_om is None:
+                    eq_om = child.find(f".//{M}oMath")
+                if len(trs) == 1 and eq_om is not None:
+                    tag_txt = ""
+                    for tc in trs[0].findall(f"{W}tc"):
+                        if tc.find(f".//{M}oMathPara") is None and tc.find(f".//{M}oMath") is None:
+                            ct = " ".join(_p_text(p).strip() for p in tc.findall(f"{W}p") if _p_text(p).strip())
+                            if ct:
+                                tag_txt = ct
+                    raw_eq = f"[公式] {tag_txt}".strip()
+                    blocks.append({
+                        "bodyIndex": idx, "startLine": idx, "endLine": idx,
+                        "type": "math", "role": "math", "raw": raw_eq,
+                        "mathml": omml_to_mathml(eq_om, True),
+                        "tag": tag_txt,
+                        "editable": False,
+                        "protectedReason": "Word 原生公式表（保护只读，防破坏 OMML 与编号排版）",
+                    })
+                    plain_lines.append(raw_eq)
+                    continue
                 rows = []
                 complex_reason = _has_complex_table(child)
                 for tr in child.findall(f"{W}tr"):
@@ -644,7 +679,11 @@ def extract_spec_from_docx(docx_path: str) -> dict:
                 sid = st.get(f"{W}styleId", "")
                 nm_el = st.find(f"{W}name")
                 nm = (nm_el.get(f"{W}val", "") if nm_el is not None else "").lower()
-                is_normal = sid.lower() in ("normal", "a") or nm in ("normal", "正文") or st.get(f"{W}default") == "1"
+                is_normal = (
+                    st.get(f"{W}default") == "1"
+                    or nm in ("normal", "正文")
+                    or (sid.lower() == "normal" and not st.get(f"{W}customStyle"))
+                )
                 rp = _read_rpr_props(st.find(f"{W}rPr"))
                 pp = _read_ppr_props(st.find(f"{W}pPr"))
                 if is_normal:
@@ -788,8 +827,17 @@ def _apply_role_spec_to_p(p, role: str, spec: dict, style_ids: dict = None, pres
         sp = _ensure_ordered(ppr, "spacing", PPR_ORDER)
         sp.set(f"{W}before", str(sb))
         sp.set(f"{W}after", str(sa))
-        sp.set(f"{W}line", "240")
-        sp.set(f"{W}lineRule", "auto")
+        if spec.get("line_spacing_type") == "exact":
+            lv = float(spec.get("line_spacing_val", 20.0))
+            if lv >= sz_pt:
+                sp.set(f"{W}line", str(int(round(lv * 20))))
+                sp.set(f"{W}lineRule", "exact")
+            else:
+                sp.set(f"{W}line", "240")
+                sp.set(f"{W}lineRule", "auto")
+        else:
+            sp.set(f"{W}line", "240")
+            sp.set(f"{W}lineRule", "auto")
     else:
         ps = ppr.find(f"{W}pStyle")
         if not preserve_style:
@@ -806,7 +854,9 @@ def _apply_role_spec_to_p(p, role: str, spec: dict, style_ids: dict = None, pres
         _ensure_ordered(ppr, "jc", PPR_ORDER).set(f"{W}val", "center" if role == "caption" else "both")
         ind = _ensure_ordered(ppr, "ind", PPR_ORDER)
         if role == "paragraph":
-            ch = float(spec.get("first_line_indent_chars", 2.0))
+            txt_lead = _p_text(p).strip()
+            no_indent = bool(re.match(r"^(?:式中|其中[，,:：]|注[:：]|注意[:：])", txt_lead))
+            ch = 0.0 if no_indent else float(spec.get("first_line_indent_chars", 2.0))
             ind.set(f"{W}firstLineChars", str(int(round(ch * 100))))
             ind.set(f"{W}firstLine", str(int(round(ch * body_sz * 20))))
         else:
@@ -1083,7 +1133,7 @@ def apply_spec_to_docx(docx_path: str, spec: dict, expected_hash: str = "") -> d
     for child in list(body):
         loc = _local(child.tag)
         if loc == "tbl":
-            if child.find(f".//{W}tbl") is None:
+            if child.find(f".//{W}tbl") is None and child.find(f".//{M}oMathPara") is None and child.find(f".//{M}oMath") is None:
                 _apply_tbl_spec(child, spec)
                 formatted_tbl += 1
         elif loc == "p":

@@ -163,11 +163,57 @@
   }
 
   function baseName(p) {
-    return String(p || '').split(/[\\/]/).pop() || '选择 Markdown 文件…';
+    return String(p || '').split(/[\\/]/).pop() || '选择 .md / .tex / .docx 文件…';
+  }
+
+  function getDocExtTag(name) {
+    const low = String(name || '').toLowerCase();
+    if (low.endsWith('.docx')) return { key: 'docx', label: 'DOCX', cls: 'ext-badge-docx' };
+    if (low.endsWith('.tex')) return { key: 'tex', label: 'TEX', cls: 'ext-badge-tex' };
+    return { key: 'md', label: 'MD', cls: 'ext-badge-md' };
+  }
+
+  function parseCssColorLuminance(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return null;
+    let r = 0, g = 0, b = 0;
+    const hex = s.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
+    if (hex) {
+      const h = hex[1].length === 3 ? hex[1].split('').map((c) => c + c).join('') : hex[1];
+      r = parseInt(h.slice(0, 2), 16);
+      g = parseInt(h.slice(2, 4), 16);
+      b = parseInt(h.slice(4, 6), 16);
+      return (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+    }
+    const rgb = s.match(/^rgba?\(\s*([\d.]+)\s*[,\s]\s*([\d.]+)\s*[,\s]\s*([\d.]+)/i);
+    if (rgb) return (0.299 * Number(rgb[1]) + 0.587 * Number(rgb[2]) + 0.114 * Number(rgb[3])) / 255;
+    return null;
+  }
+
+  function syncHostTheme(cssVars = null) {
+    if (document.body.classList.contains('vscode-dark') || document.body.classList.contains('vscode-high-contrast')) {
+      document.documentElement.dataset.theme = 'dark';
+      return;
+    }
+    if (document.body.classList.contains('vscode-light')) {
+      document.documentElement.dataset.theme = 'light';
+      return;
+    }
+    const bgCandidate = (cssVars && (cssVars['--background'] || cssVars['--vscode-editor-background']))
+      || getComputedStyle(document.documentElement).getPropertyValue('--background')
+      || '';
+    const lum = parseCssColorLuminance(bgCandidate);
+    if (lum !== null) {
+      document.documentElement.dataset.theme = lum < 0.45 ? 'dark' : 'light';
+    }
   }
 
   let paperEditor = null;
   let historyPanel = null;
+  let reviewQueue = null;
+  let hostWorkspaceRoots = [];
+  let fileFilterExt = 'all';
+  let cachedFileList = [];
 
   async function fetchPaperAssetUrl(url) {
     const resp = await getFetcher()(url, { method: 'GET' });
@@ -194,8 +240,9 @@
 
   function syncDocxUiBar() {
     const isDocx = state.docKind === 'docx';
-    if ($('docxFormatBar')) $('docxFormatBar').classList.toggle('hidden', !isDocx);
-    if ($('btnExportTex')) $('btnExportTex').classList.toggle('hidden', state.docKind !== 'md');
+    if ($('docxFormatBar')) $('docxFormatBar').classList.toggle('hidden', !isDocx || !state.filePath);
+    if ($('btnCloseFile')) $('btnCloseFile').classList.toggle('hidden', !state.filePath);
+    if ($('btnExportTex')) $('btnExportTex').classList.toggle('hidden', !state.filePath || state.docKind !== 'md');
     if ($('mdEditor')) $('mdEditor').readOnly = isDocx;
     if ($('paperHintFoot')) {
       $('paperHintFoot').textContent = isDocx
@@ -367,6 +414,7 @@
       }
       loadFigureTagsForFile(data.path, mySeq).catch(() => {});
       loadBlockTagsForFile(data.path, mySeq).catch(() => {});
+      loadProposalsForFile(data.path, mySeq).catch(() => {});
     }
     updateMeta();
     if (recovered) {
@@ -394,6 +442,49 @@
     } finally {
       if (isSameFilePath(openingFileTarget, p)) openingFileTarget = '';
     }
+  }
+
+  async function closeCurrentFile() {
+    if (!state.filePath) { setMode('welcome'); loadRecentFiles(); return; }
+    clearTimeout(autoSaveTimer);
+    if (paperEditor && paperEditor.isEditing()) paperEditor.commitActive(false);
+    if (state.docKind === 'docx') {
+      await docxPatchChain.catch(() => {});
+    } else if (state.dirty) {
+      await saveFile({ silent: true, keepEditing: false }).catch(() => {});
+    }
+    ++fileSessionSeq;
+    openingFileTarget = '';
+    conflictForceArmedUntil = 0;
+    lastConflictDiskHash = '';
+    state.filePath = '';
+    state.docKind = 'md';
+    state.mtimeMs = 0;
+    state.contentHash = '';
+    state.assetsStamp = '';
+    state.tagsStamp = '';
+    state.dirty = false;
+    lastSavedContent = '';
+    clearBlobUrls();
+    $('filePathInput').value = '';
+    $('fileNameLabel').textContent = '选择 Markdown / LaTeX / Word 文件…';
+    $('fileNameLabel').title = '';
+    $('mdEditor').value = '';
+    $('pagesContainer').innerHTML = '';
+    $('floatingBar').classList.add('hidden');
+    $('pathInputBar').classList.add('hidden');
+    if (paperEditor && paperEditor.clear) paperEditor.clear();
+    if (historyPanel) { historyPanel.close(); historyPanel.updateBadge(0); }
+    if (reviewQueue) reviewQueue.clear();
+    syncDocxUiBar();
+    updateMeta();
+    await api('/api/state', { method: 'POST', body: { lastFile: '' } }).catch(() => {});
+    if (window.sidecar && window.sidecar.ui && typeof window.sidecar.ui.setTabTitle === 'function') {
+      try { window.sidecar.ui.setTabTitle('Word 论文预览'); } catch {}
+    }
+    setMode('welcome');
+    loadRecentFiles();
+    toast('已关闭当前文档，返回首页');
   }
 
   let conflictForceArmedUntil = 0;
@@ -660,8 +751,10 @@
   }
 
   async function renderPreview(force = false) {
-    if (!state.filePath) { toast('请先选择一个 .md 文件', true); return; }
+    if (!state.filePath) { toast('请先选择一个 .md / .tex / .docx 文件', true); return; }
     if (state.rendering) return;
+    const mySeq = fileSessionSeq;
+    const targetPath = state.filePath;
     state.rendering = true;
     setMode('preview');
     $('btnModePreview').disabled = true;
@@ -670,21 +763,20 @@
     try {
       if (state.dirty) {
         const savedOk = await saveFile({ silent: true, keepEditing: false });
-        if (!savedOk) {
-          state.rendering = false;
-          $('btnModePreview').disabled = false;
+        if (!savedOk || mySeq !== fileSessionSeq || !isSameFilePath(targetPath, state.filePath)) {
           return;
         }
       }
       const res = await api('/api/render', {
         method: 'POST',
         body: {
-          path: state.filePath,
+          path: targetPath,
           presetId: state.presetId,
           dpi: 150,
           force,
         },
       });
+      if (mySeq !== fileSessionSeq || !isSameFilePath(targetPath, state.filePath)) return;
       clearBlobUrls();
       const box = $('pagesContainer');
       box.innerHTML = '';
@@ -703,7 +795,10 @@
         box.appendChild(card);
 
         const imgUrl = `/api/page?cacheKey=${encodeURIComponent(res.cacheKey)}&file=${encodeURIComponent(pg.file)}`;
-        fetchBlobUrl(imgUrl).then((u) => { img.src = u; }).catch(() => { img.alt = '图片加载失败'; });
+        fetchBlobUrl(imgUrl).then((u) => {
+          if (mySeq !== fileSessionSeq) { URL.revokeObjectURL(u); return; }
+          img.src = u;
+        }).catch(() => { img.alt = '图片加载失败'; });
       }
       applyZoom();
       const tag = res.cached ? '缓存' : `${(res.timings_ms.total / 1000).toFixed(1)}s`;
@@ -711,6 +806,7 @@
       $('floatingBar').classList.remove('hidden');
       toast(`Word 渲染完成（共 ${res.page_count} 页，${tag}）`);
     } catch (err) {
+      if (mySeq !== fileSessionSeq) return;
       const box = $('pagesContainer');
       box.innerHTML = '';
       const card = document.createElement('div');
@@ -775,7 +871,7 @@
   let lastConflictDiskHash = '';
 
   async function syncExternalChanges() {
-    if (syncingExternal || reloadScheduled || state.rendering || activeSavePromise || openingFileTarget || docxPatchBusy > 0) return;
+    if (syncingExternal || reloadScheduled || state.rendering || activeSavePromise || openingFileTarget || docxPatchBusy > 0 || proposalBusy > 0) return;
     syncingExternal = true;
     const mySeq = fileSessionSeq;
     const targetPath = state.filePath;
@@ -805,6 +901,7 @@
         state.tagsStamp = st.tagsStamp;
         loadFigureTagsForFile(state.filePath, mySeq).catch(() => {});
         loadBlockTagsForFile(state.filePath, mySeq).catch(() => {});
+        loadProposalsForFile(state.filePath, mySeq).catch(() => {});
       }
 
       const mdChanged = Boolean(
@@ -949,10 +1046,21 @@
     sel.value = s;
   }
 
+  function appendExtName(parent, name) {
+    const tag = getDocExtTag(name);
+    const badge = document.createElement('span');
+    badge.className = `ext-badge ${tag.cls}`;
+    badge.textContent = tag.label;
+    parent.appendChild(badge);
+    const txt = document.createElement('span');
+    txt.textContent = String(name || '');
+    parent.appendChild(txt);
+  }
+
   async function loadRecentFiles() {
     try {
       const res = await api('/api/files');
-      const top = (res.files || []).slice(0, 5);
+      const top = (res.files || []).slice(0, 6);
       if (!top.length) return;
       $('recentSection').classList.remove('hidden');
       const box = $('recentList');
@@ -962,7 +1070,7 @@
         el.className = 'recent-item';
         const rn = document.createElement('div');
         rn.className = 'rname';
-        rn.textContent = String(f.name || '');
+        appendExtName(rn, f.name);
         const rp = document.createElement('div');
         rp.className = 'rpath';
         rp.textContent = String(f.path || '');
@@ -972,6 +1080,45 @@
         box.appendChild(el);
       }
     } catch {}
+  }
+
+  function renderFileListItems() {
+    const list = $('fileList');
+    if (!list) return;
+    list.innerHTML = '';
+    const filtered = fileFilterExt === 'all'
+      ? cachedFileList
+      : cachedFileList.filter((f) => getDocExtTag(f.name).key === fileFilterExt);
+    if (!filtered.length) {
+      const empty = document.createElement('div');
+      empty.className = 'file-item';
+      const fp = document.createElement('div');
+      fp.className = 'fpath';
+      fp.textContent = cachedFileList.length
+        ? `当前扫描结果中没有 .${fileFilterExt} 文件，可切换筛选或更换扫描目录`
+        : '未找到 .md / .tex / .docx 文件，请尝试更换扫描目录';
+      empty.appendChild(fp);
+      list.appendChild(empty);
+      return;
+    }
+    for (const f of filtered) {
+      const div = document.createElement('div');
+      div.className = 'file-item';
+      const d = new Date(f.mtimeMs).toLocaleString('zh-CN', { hour12: false });
+      const fn = document.createElement('div');
+      fn.className = 'fname';
+      appendExtName(fn, f.name);
+      const fp = document.createElement('div');
+      fp.className = 'fpath';
+      fp.textContent = `${f.path} · ${d}`;
+      div.appendChild(fn);
+      div.appendChild(fp);
+      div.onclick = async () => {
+        $('fileModal').classList.add('hidden');
+        await openFile(f.path, false);
+      };
+      list.appendChild(div);
+    }
   }
 
   async function loadFileList() {
@@ -984,29 +1131,8 @@
       if (root) qs.set('root', root);
       if (q) qs.set('q', q);
       const res = await api(`/api/files?${qs.toString()}`);
-      list.innerHTML = '';
-      if (!res.files.length) {
-        list.innerHTML = '<div class="file-item"><div class="fpath">未找到 .md 文件，请尝试更换扫描目录</div></div>';
-        return;
-      }
-      for (const f of res.files) {
-        const div = document.createElement('div');
-        div.className = 'file-item';
-        const d = new Date(f.mtimeMs).toLocaleString('zh-CN', { hour12: false });
-        const fn = document.createElement('div');
-        fn.className = 'fname';
-        fn.textContent = String(f.name || '');
-        const fp = document.createElement('div');
-        fp.className = 'fpath';
-        fp.textContent = `${f.path} · ${d}`;
-        div.appendChild(fn);
-        div.appendChild(fp);
-        div.onclick = async () => {
-          $('fileModal').classList.add('hidden');
-          await openFile(f.path, false);
-        };
-        list.appendChild(div);
-      }
+      cachedFileList = res.files || [];
+      renderFileListItems();
     } catch (err) {
       list.innerHTML = '';
       const item = document.createElement('div');
@@ -1083,12 +1209,22 @@
   }
 
   function bindEvents() {
-    $('btnModePaper').onclick = () => { if (state.filePath) setMode('paper'); else toast('请先选择一个 .md 文件'); };
-    $('btnModeEdit').onclick = () => { if (state.filePath) setMode('edit'); else toast('请先选择一个 .md 文件'); };
+    $('btnModePaper').onclick = () => { if (state.filePath) setMode('paper'); else toast('请先选择一个 .md / .tex / .docx 文件'); };
+    $('btnModeEdit').onclick = () => { if (state.filePath) setMode('edit'); else toast('请先选择一个 .md / .tex / .docx 文件'); };
     $('btnModePreview').onclick = () => { if (paperEditor && paperEditor.isEditing()) paperEditor.commitActive(false); renderPreview(false); };
     $('btnForceRender').onclick = () => renderPreview(true);
     $('btnSave').onclick = () => saveFile().catch((e) => toast(e.message, true));
+    if ($('btnReviewQueue')) $('btnReviewQueue').onclick = () => reviewQueue && reviewQueue.toggle();
     if ($('btnHistory')) $('btnHistory').onclick = () => historyPanel && historyPanel.open();
+    if ($('fileFilterBar')) {
+      $('fileFilterBar').addEventListener('click', (e) => {
+        const chip = e.target.closest('.filter-chip');
+        if (!chip) return;
+        fileFilterExt = chip.dataset.ext || 'all';
+        $('fileFilterBar').querySelectorAll('.filter-chip').forEach((c) => c.classList.toggle('active', c === chip));
+        renderFileListItems();
+      });
+    }
     if ($('chkDocxLockSpec')) $('chkDocxLockSpec').onchange = () => { state.docxLockSpec = Boolean($('chkDocxLockSpec').checked); };
     if ($('btnDocxApplySpec')) $('btnDocxApplySpec').onclick = () => applyCurrentSpecToDocx();
     if ($('btnDocxExtractSpec')) $('btnDocxExtractSpec').onclick = () => extractCurrentDocxSpec();
@@ -1100,6 +1236,7 @@
       $('pathInputBar').classList.toggle('hidden');
       if (!$('pathInputBar').classList.contains('hidden')) $('filePathInput').focus();
     };
+    if ($('btnCloseFile')) $('btnCloseFile').onclick = () => closeCurrentFile().catch((e) => toast(e.message, true));
     $('btnClosePathBar').onclick = () => $('pathInputBar').classList.add('hidden');
     $('btnOpenPath').onclick = () => openFile($('filePathInput').value, false).catch((e) => toast(e.message, true));
     $('filePathInput').addEventListener('keydown', (e) => {
@@ -1161,6 +1298,7 @@
         $('fileModal').classList.add('hidden');
         $('formatModal').classList.add('hidden');
         if (historyPanel) historyPanel.close();
+        if (reviewQueue) reviewQueue.close();
         if (paperEditor && paperEditor.closeTagEditors) paperEditor.closeTagEditors();
       }
     });
@@ -1310,116 +1448,161 @@
     };
   }
 
+  function extractDropCandidates(dt) {
+    const candidates = [];
+    const types = Array.from((dt && dt.types) || []);
+    for (const t of types) {
+      if (t === 'Files') continue;
+      try {
+        const val = dt.getData(t);
+        if (!val) continue;
+        if (t === 'text/html') {
+          const attrs = val.match(/(?:href|data-uri|data-path|data-href|title)=["']([^"']+)["']/gi) || [];
+          for (const a of attrs) {
+            const m = a.match(/=["']([^"']+)["']/);
+            if (m && m[1]) candidates.push(m[1]);
+          }
+          const plain = val.replace(/<[^>]+>/g, ' ').trim();
+          if (plain) candidates.push(plain);
+        } else if (t === 'resourceurls' || t === 'codeeditors' || val.trim().startsWith('[') || val.trim().startsWith('{')) {
+          candidates.push(val.trim());
+        } else {
+          for (const ln of val.split(/\r?\n/)) {
+            if (ln.trim()) candidates.push(ln.trim());
+          }
+        }
+      } catch {}
+    }
+    const file = dt && dt.files && dt.files[0] ? dt.files[0] : null;
+    if (file && file.path) candidates.unshift(file.path);
+    return { candidates, file };
+  }
+
+  async function handleFormatZoneDrop(file, candidates) {
+    let resolvedPath = '';
+    if (!file || file.path) {
+      try {
+        const res = await api('/api/file/resolve', {
+          method: 'POST',
+          body: { candidates, workspaceRoots: hostWorkspaceRoots, fileName: file ? file.name : '', fileSize: file ? file.size : 0, lastModified: file ? file.lastModified : 0 },
+        });
+        resolvedPath = res.path || '';
+      } catch {}
+    }
+    const nameRaw = (file && file.name) || (resolvedPath ? baseName(resolvedPath) : '') || (candidates[0] || '');
+    const low = String(nameRaw).toLowerCase();
+    const baseLabel = baseName(nameRaw).replace(/\.[^.]+$/, '') || '自定义格式';
+
+    if (low.endsWith('.docx')) {
+      toast(`正在导入 Word 格式模板「${baseLabel}」并自动提取样式…`);
+      const body = file && !file.path
+        ? { name: baseLabel, description: '拖入导入的 Word 格式模板', base64Data: await fileToBase64(file) }
+        : { name: baseLabel, description: '拖入导入的 Word 格式模板', sourcePath: resolvedPath || (file && file.path) || '' };
+      const res = await api('/api/presets/import-docx', { method: 'POST', body });
+      state.presets = res.presets;
+      state.presetId = res.preset.id;
+      renderPresetOptions();
+      if (paperEditor) paperEditor.applyPreset(getActivePreset());
+      $('formatModal').classList.add('hidden');
+      return toast(`已导入 Word 格式模板「${res.preset.name}」`);
+    }
+    if (/\.(tex|cls|sty|zip)$/i.test(low)) {
+      toast(`正在导入 LaTeX 期刊模板「${baseLabel}」…`);
+      const body = file && !file.path
+        ? { name: baseLabel, description: '拖入导入的 LaTeX 期刊模板', fileName: file.name, base64Data: await fileToBase64(file) }
+        : { name: baseLabel, description: '拖入导入的 LaTeX 期刊模板', sourcePath: resolvedPath || (file && file.path) || '' };
+      const res = await api('/api/presets/import-latex', { method: 'POST', body });
+      state.presets = res.presets;
+      state.presetId = res.preset.id;
+      renderPresetOptions();
+      if (paperEditor) paperEditor.applyPreset(getActivePreset());
+      $('formatModal').classList.add('hidden');
+      return toast(`已导入 LaTeX 期刊模板「${res.preset.name}」`);
+    }
+    let specText = '';
+    if (file && /\.(txt|md|markdown|json)$/i.test(file.name)) specText = await file.text();
+    else if (resolvedPath && /\.(txt|md|markdown|json)$/i.test(resolvedPath)) {
+      const fdata = await api(`/api/file?path=${encodeURIComponent(resolvedPath)}`);
+      specText = fdata.content || '';
+    }
+    if (specText) {
+      openFormatModal();
+      $('tabSpecMode').click();
+      $('specName').value = baseLabel;
+      $('specRawText').value = specText;
+      $('btnParseSpec').click();
+      return toast(`已读取「${baseLabel}」格式要求并自动解析，核对后点保存即可`);
+    }
+    toast('格式区支持 .txt/.md 格式要求、.docx Word 模板或 .tex/.cls/.zip 期刊模板', true);
+  }
+
   function bindDragAndDrop() {
     let draggingInsideEditor = false;
-    let dragDepth = 0;
+    const overlay = $('dropOverlay');
+    const zoneEdit = $('dropZoneEdit');
+    const zoneFormat = $('dropZoneFormat');
+
+    function setZoneHighlight(zone) {
+      if (zoneEdit) zoneEdit.classList.toggle('is-over', zone === 'edit');
+      if (zoneFormat) zoneFormat.classList.toggle('is-over', zone === 'format');
+    }
+    function hideOverlay() {
+      setZoneHighlight('');
+      if (overlay) overlay.classList.add('hidden');
+    }
+    function zoneAtPoint(clientX, clientY) {
+      if (zoneFormat) {
+        const r = zoneFormat.getBoundingClientRect();
+        if (clientY >= r.top && clientY <= r.bottom && clientX >= r.left && clientX <= r.right) return 'format';
+      }
+      return 'edit';
+    }
 
     $('mdEditor').addEventListener('dragstart', () => { draggingInsideEditor = true; });
-    document.addEventListener('dragend', () => {
-      draggingInsideEditor = false;
-      dragDepth = 0;
-      $('dropOverlay').classList.add('hidden');
-    });
-    window.addEventListener('blur', () => {
-      dragDepth = 0;
-      $('dropOverlay').classList.add('hidden');
-    });
-
-    function showOverlay(e) {
-      const types = Array.from((e.dataTransfer && e.dataTransfer.types) || []);
-      const isDocx = types.some((t) => /docx/i.test(t));
-      $('dropTitle').textContent = isDocx ? '松开鼠标，导入为 Word 格式模板' : '松开鼠标，立即打开并开始编辑';
-      $('dropOverlay').classList.remove('hidden');
-    }
+    document.addEventListener('dragend', () => { draggingInsideEditor = false; hideOverlay(); });
+    window.addEventListener('blur', hideOverlay);
 
     window.addEventListener('dragenter', (e) => {
       if (draggingInsideEditor) return;
       e.preventDefault();
-      dragDepth++;
-      showOverlay(e);
+      if (overlay) overlay.classList.remove('hidden');
+      const formatOpen = Boolean($('formatModal') && !$('formatModal').classList.contains('hidden'));
+      setZoneHighlight(formatOpen ? 'format' : zoneAtPoint(e.clientX, e.clientY));
     }, true);
 
     window.addEventListener('dragover', (e) => {
       if (draggingInsideEditor) return;
       e.preventDefault();
       if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+      if (overlay && overlay.classList.contains('hidden')) overlay.classList.remove('hidden');
+      setZoneHighlight(zoneAtPoint(e.clientX, e.clientY));
     }, true);
 
     window.addEventListener('dragleave', (e) => {
       if (draggingInsideEditor) return;
-      dragDepth = Math.max(0, dragDepth - 1);
-      if (dragDepth === 0) $('dropOverlay').classList.add('hidden');
+      if (e.clientX <= 0 || e.clientY <= 0 || e.clientX >= window.innerWidth || e.clientY >= window.innerHeight || !e.relatedTarget) {
+        hideOverlay();
+      }
     }, true);
 
+    let dropBusy = false;
     window.addEventListener('drop', async (e) => {
       if (draggingInsideEditor) return;
       e.preventDefault();
       e.stopPropagation();
-      dragDepth = 0;
-      $('dropOverlay').classList.add('hidden');
+      const targetZone = zoneAtPoint(e.clientX, e.clientY);
+      hideOverlay();
+      if (dropBusy) return;
 
       const dt = e.dataTransfer;
       if (!dt) return;
-
-      const candidates = [];
-      const types = Array.from(dt.types || []);
-      for (const t of types) {
-        if (t === 'Files') continue;
-        try {
-          const val = dt.getData(t);
-          if (!val) continue;
-          if (t === 'text/html') {
-            const hrefs = val.match(/href=["']([^"']+)["']/gi) || [];
-            for (const h of hrefs) candidates.push(h.replace(/^href=["']|["']$/gi, ''));
-            const plain = val.replace(/<[^>]+>/g, ' ').trim();
-            if (plain) candidates.push(plain);
-          } else {
-            for (const ln of val.split(/\r?\n/)) {
-              if (ln.trim()) candidates.push(ln.trim());
-            }
-          }
-        } catch {}
-      }
-
-      const file = dt.files && dt.files[0] ? dt.files[0] : null;
-      if (file && file.path) candidates.unshift(file.path);
+      const { candidates, file } = extractDropCandidates(dt);
+      dropBusy = true;
 
       try {
-        const isDocxFile = (file && /\.docx$/i.test(file.name)) ||
-          candidates.some((c) => /\.docx(?:[#?].*)?$/i.test(c));
-        const formatModalOpen = Boolean($('formatModal') && !$('formatModal').classList.contains('hidden'));
-
-        if (isDocxFile && formatModalOpen) {
-          openFormatModal();
-          $('tabDocxMode').click();
-          if (file) {
-            $('docxPresetName').value = file.name.replace(/\.docx$/i, '');
-            if (file.path) {
-              $('docxPathInput').value = file.path;
-              toast('已填入拖入的 Word 模板路径，点击「导入为模板预设」即可');
-            } else {
-              const b64 = await fileToBase64(file);
-              const res = await api('/api/presets/import-docx', {
-                method: 'POST',
-                body: { name: file.name.replace(/\.docx$/i, ''), description: '通过拖放导入的 Word 模板', base64Data: b64 },
-              });
-              state.presets = res.presets;
-              state.presetId = res.preset.id;
-              renderPresetOptions();
-              $('formatModal').classList.add('hidden');
-              toast(`已直接导入 Word 模板「${res.preset.name}」`);
-            }
-          } else {
-            const res = await api('/api/file/resolve', { method: 'POST', body: { candidates } });
-            $('docxPathInput').value = res.path;
-            $('docxPresetName').value = baseName(res.path).replace(/\.docx$/i, '');
-            toast('已识别拖入的 Word 模板，确认名称后点击导入');
-          }
+        if (targetZone === 'format') {
+          await handleFormatZoneDrop(file, candidates);
           return;
-        }
-
-        if (state.dirty) {
-          await saveFile({ silent: true, keepEditing: false });
         }
 
         let resolvedPath = '';
@@ -1428,6 +1611,7 @@
             method: 'POST',
             body: {
               candidates,
+              workspaceRoots: hostWorkspaceRoots,
               fileName: file ? file.name : '',
               fileSize: file ? file.size : 0,
               lastModified: file ? file.lastModified : 0,
@@ -1436,26 +1620,46 @@
           resolvedPath = res.path || '';
         } catch (resolveErr) {
           if (file && /\.(md|markdown|tex|txt)$/i.test(file.name)) {
+            if (state.dirty) await saveFile({ silent: true, keepEditing: false }).catch(() => {});
             const txt = await file.text();
+            ++fileSessionSeq;
             state.filePath = '';
+            state.docKind = /\.tex$/i.test(file.name) ? 'tex' : 'md';
+            state.contentHash = '';
+            state.mtimeMs = 0;
             state.dirty = true;
+            lastSavedContent = '';
+            if (historyPanel) { historyPanel.close(); historyPanel.updateBadge(0); }
+            if (reviewQueue) reviewQueue.clear();
+            syncDocxUiBar();
             $('fileNameLabel').textContent = `${file.name} (未绑定路径)`;
             $('mdEditor').value = txt;
-            setMode('edit');
+            if (paperEditor) paperEditor.syncFromSource(txt, { nextPath: file.name, preset: getActivePreset() });
+            setMode('paper');
             updateMeta();
-            $('mdEditor').focus();
-            toast('已读取文件内容（拖放未携带原路径，可点右上角编辑路径绑定保存）');
+            toast('已打开文件内容（浏览器未暴露原路径，点右上角铅笔粘贴路径即可绑定保存）');
+            return;
+          }
+          if (file && /\.docx$/i.test(file.name)) {
+            $('pathInputBar').classList.remove('hidden');
+            $('filePathInput').focus();
+            toast(`未在已知目录找到「${file.name}」：请点左上角「选择文件」扫描该目录一次，或在此粘贴其绝对路径`, true);
             return;
           }
           throw resolveErr;
         }
 
         if (resolvedPath) {
+          if (state.dirty && !isSameFilePath(state.filePath, resolvedPath)) {
+            await saveFile({ silent: true, keepEditing: false });
+          }
           await openFile(resolvedPath, false);
           if (state.mode === 'edit') $('mdEditor').focus();
         }
       } catch (err) {
         toast(`无法打开拖入内容: ${err.message}`, true);
+      } finally {
+        dropBusy = false;
       }
     }, true);
   }
@@ -1495,6 +1699,178 @@
     } catch (err) {
       toast(`保存段落标签失败: ${err.message}`, true);
       return null;
+    }
+  }
+
+  async function loadProposalsForFile(mdPath, expectedSeq = fileSessionSeq) {
+    if (!mdPath) return;
+    const res = await api(`/api/proposals?file=${encodeURIComponent(mdPath)}`);
+    if (expectedSeq !== fileSessionSeq || !isSameFilePath(mdPath, state.filePath)) return;
+    const items = res.items || [];
+    if (paperEditor && paperEditor.setProposals) paperEditor.setProposals(items);
+    if (reviewQueue) reviewQueue.setProposals(items);
+  }
+
+  let proposalBusy = 0;
+  let proposalChain = Promise.resolve();
+
+  function applyAcceptedDocumentResult(docRes, refreshedImage = false) {
+    if (docRes && docRes.tagsStamp) state.tagsStamp = docRes.tagsStamp;
+    if (docRes && docRes.content !== undefined) {
+      state.mtimeMs = docRes.mtimeMs || state.mtimeMs;
+      state.contentHash = docRes.contentHash || state.contentHash;
+      state.assetsStamp = docRes.assetsStamp || state.assetsStamp;
+      state.eol = String(docRes.content || '').includes('\r\n') ? '\r\n' : '\n';
+      lastSavedContent = docRes.content || '';
+      state.dirty = false;
+      clearShadowDraft();
+      $('mdEditor').value = docRes.content || '';
+      if (historyPanel && docRes.historyCount !== undefined) historyPanel.updateBadge(docRes.historyCount);
+      if (paperEditor) {
+        if (docRes.docx) paperEditor.syncFromDocx(docRes.docx, { nextPath: state.filePath, preset: getActivePreset(), highlightChanges: true });
+        else paperEditor.syncFromSource(docRes.content, { nextPath: state.filePath, preset: getActivePreset(), highlightChanges: true });
+      }
+      updateMeta();
+    }
+    if ((refreshedImage || (docRes && docRes.refreshedImage)) && paperEditor) {
+      paperEditor.refreshImages();
+    }
+  }
+
+  function runSerializedProposalOp(fn) {
+    const job = proposalChain.then(async () => {
+      proposalBusy++;
+      try { return await fn(); } finally { proposalBusy = Math.max(0, proposalBusy - 1); }
+    });
+    proposalChain = job.catch(() => {});
+    return job;
+  }
+
+  async function acceptProposal(prop) {
+    if (!prop || !prop.id) return;
+    return runSerializedProposalOp(async () => {
+      const targetPath = state.filePath;
+      const mySeq = fileSessionSeq;
+      if (!targetPath) return;
+      try {
+        if (state.dirty && state.docKind !== 'docx') {
+          const savedOk = await saveFile({ silent: true, keepEditing: false });
+          if (!savedOk) {
+            toast('当前文档存在未解决的保存冲突，请先处理冲突后再采纳提案', true);
+            return;
+          }
+        }
+        if (mySeq !== fileSessionSeq || !isSameFilePath(targetPath, state.filePath)) return;
+        const res = await api('/api/proposals/accept', { method: 'POST', body: { id: prop.id } });
+        if (mySeq !== fileSessionSeq || !isSameFilePath(targetPath, state.filePath)) return;
+        applyAcceptedDocumentResult(res, Boolean(res && res.refreshedImage));
+        await Promise.all([
+          loadFigureTagsForFile(targetPath, mySeq).catch(() => {}),
+          loadBlockTagsForFile(targetPath, mySeq).catch(() => {}),
+          loadProposalsForFile(targetPath, mySeq).catch(() => {}),
+        ]);
+        toast(`已采纳提案 ${prop.ticketId || prop.id}（采纳前原版已自动进历史）`);
+      } catch (err) {
+        toast(`采纳失败: ${err.message}`, true);
+      }
+    });
+  }
+
+  async function acceptAllProposals() {
+    if (!state.filePath) return;
+    return runSerializedProposalOp(async () => {
+      const targetPath = state.filePath;
+      const mySeq = fileSessionSeq;
+      try {
+        if (state.dirty && state.docKind !== 'docx') {
+          const savedOk = await saveFile({ silent: true, keepEditing: false });
+          if (!savedOk) {
+            toast('当前文档存在未解决的保存冲突，请先处理冲突后再批量采纳', true);
+            return;
+          }
+        }
+        if (mySeq !== fileSessionSeq || !isSameFilePath(targetPath, state.filePath)) return;
+        const res = await api('/api/proposals/accept-all', { method: 'POST', body: { path: targetPath } });
+        if (mySeq !== fileSessionSeq || !isSameFilePath(targetPath, state.filePath)) return;
+        if (res.tagsStamp) state.tagsStamp = res.tagsStamp;
+        applyAcceptedDocumentResult(res.latestDoc || res.latest, Boolean(res.refreshedImage));
+        await Promise.all([
+          loadFigureTagsForFile(targetPath, mySeq).catch(() => {}),
+          loadBlockTagsForFile(targetPath, mySeq).catch(() => {}),
+          loadProposalsForFile(targetPath, mySeq).catch(() => {}),
+        ]);
+        const okN = (res.applied || []).length;
+        const errN = (res.conflicts || []).length;
+        toast(errN ? `已采纳 ${okN} 条，${errN} 条因原文已改跳过（请在抽屉逐条确认）` : `已全部原子采纳 ${okN} 条提案`, errN > 0);
+      } catch (err) {
+        toast(`批量采纳失败: ${err.message}`, true);
+      }
+    });
+  }
+
+  async function rejectProposal(prop, feedback) {
+    if (!prop || !prop.id) return;
+    try {
+      await api('/api/proposals/reject', { method: 'POST', body: { id: prop.id, feedback: feedback || '' } });
+      if (state.filePath) {
+        await Promise.all([
+          loadFigureTagsForFile(state.filePath).catch(() => {}),
+          loadBlockTagsForFile(state.filePath).catch(() => {}),
+          loadProposalsForFile(state.filePath).catch(() => {}),
+        ]);
+      }
+      toast('已打回提案并记录退回意见，主对话/子代理可直接读取二改');
+    } catch (err) {
+      toast(`打回失败: ${err.message}`, true);
+    }
+  }
+
+  async function dismissProposal(prop) {
+    if (!prop || !prop.id) return;
+    try {
+      await api('/api/proposals/dismiss', { method: 'POST', body: { id: prop.id } });
+      if (state.filePath) {
+        await Promise.all([
+          loadFigureTagsForFile(state.filePath).catch(() => {}),
+          loadBlockTagsForFile(state.filePath).catch(() => {}),
+          loadProposalsForFile(state.filePath).catch(() => {}),
+        ]);
+      }
+      toast('已忽略该提案');
+    } catch (err) {
+      toast(`忽略失败: ${err.message}`, true);
+    }
+  }
+
+  async function copySingleToMainChat(prop) {
+    if (!prop) return;
+    const lines = [
+      `我想针对提案 \`${prop.id}\`${prop.ticketId ? ` (${prop.ticketId})` : ''} 在主对话里细聊对齐一下：`,
+      `- 所属文档：\`${prop.mdPath || state.filePath}\``,
+      prop.targetKind === 'figure' ? `- 目标插图：\`${prop.relSrc}\`` : `- 目标段落锚点：\`${prop.anchor}\``,
+      prop.rationale ? `- 子代理说明：${prop.rationale}` : '',
+      prop.proposedText ? `- 候选新稿：\n\`\`\`\n${prop.proposedText}\n\`\`\`` : '',
+      '请先不要直接覆写原文件，帮我结合上述方案讨论并给出下一版 `submit_revision_proposal`。',
+    ].filter(Boolean).join('\n');
+    const ok = await copyTextSafe(lines);
+    toast(ok ? '已复制该条提案上下文，可直接粘贴到主对话细聊' : '复制失败', !ok);
+  }
+
+  async function copyDispatchPrompt(allProposals = []) {
+    if (!state.filePath) return toast('请先打开一个论文文档', true);
+    try {
+      const [figs, blks] = await Promise.all([
+        api(`/api/figure-tags?file=${encodeURIComponent(state.filePath)}`).catch(() => ({ items: [] })),
+        api(`/api/block-tags?file=${encodeURIComponent(state.filePath)}`).catch(() => ({ items: [] })),
+      ]);
+      const openFigs = (figs.items || []).filter((x) => x.status !== 'done');
+      const openBlks = (blks.items || []).filter((x) => x.status !== 'done');
+      const rej = (allProposals || []).filter((x) => x.status === 'rejected');
+      const txt = window.ReviewQueue.buildDispatchPromptText(state.filePath, openBlks, openFigs, rej);
+      const ok = await copyTextSafe(txt);
+      toast(ok ? '已复制 1-to-1 子代理并发派单指令，粘贴给主对话即可并发修改' : '复制失败', !ok);
+    } catch (err) {
+      toast(`生成派单指令失败: ${err.message}`, true);
     }
   }
 
@@ -1545,11 +1921,29 @@
           }
         } catch {}
       });
-      es.addEventListener('figure-tags-updated', () => {
+      es.addEventListener('figure-tags-updated', (ev) => {
+        try {
+          const pl = JSON.parse(ev.data || '{}');
+          if (pl.tagsStamp) state.tagsStamp = pl.tagsStamp;
+          if (!state.filePath || (pl.mdPath && !isSameFilePath(pl.mdPath, state.filePath))) return;
+        } catch {}
         if (state.filePath) loadFigureTagsForFile(state.filePath).catch(() => {});
       });
-      es.addEventListener('block-tags-updated', () => {
+      es.addEventListener('block-tags-updated', (ev) => {
+        try {
+          const pl = JSON.parse(ev.data || '{}');
+          if (pl.tagsStamp) state.tagsStamp = pl.tagsStamp;
+          if (!state.filePath || (pl.mdPath && !isSameFilePath(pl.mdPath, state.filePath))) return;
+        } catch {}
         if (state.filePath) loadBlockTagsForFile(state.filePath).catch(() => {});
+      });
+      es.addEventListener('proposals-updated', (ev) => {
+        try {
+          const pl = JSON.parse(ev.data || '{}');
+          if (pl.tagsStamp) state.tagsStamp = pl.tagsStamp;
+          if (!state.filePath || (pl.mdPath && !isSameFilePath(pl.mdPath, state.filePath))) return;
+        } catch {}
+        if (state.filePath) loadProposalsForFile(state.filePath).catch(() => {});
       });
       es.addEventListener('history-updated', (ev) => {
         try {
@@ -1574,15 +1968,28 @@
     window.addEventListener('message', (e) => {
       const msg = e && e.data;
       if (!msg || typeof msg !== 'object') return;
-      if (msg.type === 'mdwp:open-file' && msg.path) {
+      if (msg.type === 'theme-change' && msg.payload && msg.payload.cssVariables) {
+        syncHostTheme(msg.payload.cssVariables);
+      } else if (msg.type === 'workspace-change' && msg.payload && Array.isArray(msg.payload.workspaceUris)) {
+        hostWorkspaceRoots = msg.payload.workspaceUris.filter((u) => typeof u === 'string' && u.trim());
+      } else if (msg.type === 'mdwp:workspace-roots' && Array.isArray(msg.roots)) {
+        hostWorkspaceRoots = msg.roots.filter((u) => typeof u === 'string' && u.trim());
+      } else if (msg.type === 'mdwp:open-file' && msg.path) {
         if (!isSameFilePath(msg.path, state.filePath)) {
           openFile(msg.path, false).catch((err) => toast(`打开文件失败: ${err.message}`, true));
         }
       } else if (msg.type === 'mdwp:refresh-tags' && state.filePath) {
         loadFigureTagsForFile(state.filePath).catch(() => {});
         loadBlockTagsForFile(state.filePath).catch(() => {});
+        loadProposalsForFile(state.filePath).catch(() => {});
       }
     });
+    syncHostTheme();
+    if (window.sidecar && typeof window.sidecar.getWorkspaceUris === 'function') {
+      Promise.resolve(window.sidecar.getWorkspaceUris()).then((uris) => {
+        if (Array.isArray(uris) && uris.length) hostWorkspaceRoots = uris;
+      }).catch(() => {});
+    }
   }
 
   async function init() {
@@ -1614,10 +2021,32 @@
         onSaveBlockTag: (payload) => saveBlockTagItem(payload),
         onDocxPatch: (req) => handleDocxPatch(req),
         onReadOnlyNotice: (msg) => toast(msg || '该 Word 原生对象受保护（只读）'),
+        onAcceptProposal: (p) => acceptProposal(p),
+        onRejectProposal: (p, fb) => rejectProposal(p, fb),
+        onDismissProposal: (p) => dismissProposal(p),
+        onDiscussProposal: (p) => copySingleToMainChat(p),
+        onOpenReviewDrawer: () => { if (reviewQueue) reviewQueue.open(); },
         onCopyPrompt: async (promptTxt, count) => {
           const ok = await copyTextSafe(promptTxt);
           toast(ok ? `已复制 ${count} 处待改标注清单，可直接粘贴到 AI 对话` : '复制失败，请检查剪贴板权限', !ok);
         },
+      });
+    }
+    if (window.ReviewQueue) {
+      reviewQueue = window.ReviewQueue.createReviewQueue({
+        fetchBlobUrl: fetchPaperAssetUrl,
+        onJump: (p) => {
+          if (state.mode !== 'paper') setMode('paper');
+          if (paperEditor && paperEditor.scrollToProposal) {
+            if (!paperEditor.scrollToProposal(p)) toast('未在当前视图找到该锚点，可能原文已被编辑', true);
+          }
+        },
+        onAccept: (p) => acceptProposal(p),
+        onAcceptAll: () => acceptAllProposals(),
+        onReject: (p, fb) => rejectProposal(p, fb),
+        onDismiss: (p) => dismissProposal(p),
+        onDiscuss: (p) => copySingleToMainChat(p),
+        onCopyDispatch: (items) => copyDispatchPrompt(items),
       });
     }
     if (window.HistoryPanel) {
@@ -1667,8 +2096,9 @@
       const queryFile = new URLSearchParams(window.location.search || '').get('file') || '';
       const targetFile = queryFile || (boot.state && boot.state.lastFile) || boot.initialFile || '';
       if (targetFile) {
-        await openFile(targetFile, false).catch(() => { setMode('welcome'); loadRecentFiles(); });
+        await openFile(targetFile, false).catch(() => { syncDocxUiBar(); setMode('welcome'); loadRecentFiles(); });
       } else {
+        syncDocxUiBar();
         setMode('welcome');
         loadRecentFiles();
       }

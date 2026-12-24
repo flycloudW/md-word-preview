@@ -11,7 +11,7 @@ const CORE_SRC = join(REPO_ROOT, 'core');
 const TARGET_PLUGIN = join(homedir(), '.gemini', 'config', 'plugins', 'md-word-preview');
 const DATA_DIR = resolveDataDir();
 const APPLY = process.argv.includes('--apply');
-const SKIP = new Set(['__pycache__', 'cache', 'history', 'node_modules', '.git', 'state.json', 'figure-tags.json', 'block-tags.json', 'runtime.json']);
+const SKIP = new Set(['__pycache__', 'cache', 'history', 'staged_assets', 'node_modules', '.git', 'state.json', 'figure-tags.json', 'block-tags.json', 'proposals.json', 'runtime.json']);
 
 function makeFilter(baseDir) {
   return (src) => {
@@ -97,18 +97,17 @@ if (existsSync(TARGET_PLUGIN)) {
 
 mkdirSync(TARGET_PLUGIN, { recursive: true });
 const targetSidecar = join(TARGET_PLUGIN, 'sidecars', 'word-preview');
-try {
-  rmSync(targetSidecar, { recursive: true, force: true });
-} catch (err) {
-  console.error(`[sync-to-agy] 清理旧 sidecar 失败（请先关闭占用进程或重启 Antigravity 后重试）: ${err.message}`);
-  process.exit(1);
-}
+mkdirSync(targetSidecar, { recursive: true });
+cpSync(CORE_SRC, join(targetSidecar, 'core'), { recursive: true, force: true, filter: makeFilter(CORE_SRC) });
 for (const rel of ['plugin.json', 'assets', 'skills', 'sidecars']) {
-  cpSync(join(__dirname, rel), join(TARGET_PLUGIN, rel), { recursive: true, filter: makeFilter(__dirname) });
+  cpSync(join(__dirname, rel), join(TARGET_PLUGIN, rel), { recursive: true, force: true, filter: makeFilter(__dirname) });
 }
 for (const doc of ['LICENSE', 'THIRD_PARTY_NOTICES.md']) {
   const src = join(REPO_ROOT, doc);
   if (existsSync(src)) copyFileSync(src, join(TARGET_PLUGIN, doc));
 }
-cpSync(CORE_SRC, join(targetSidecar, 'core'), { recursive: true, filter: makeFilter(CORE_SRC) });
+for (const legacy of ['engine', 'lib', 'public', 'presets']) {
+  const p = join(targetSidecar, legacy);
+  if (existsSync(p)) { try { rmSync(p, { recursive: true, force: true }); } catch {} }
+}
 console.log('[sync-to-agy] Synced thin AGY adapter + shared core successfully.');
