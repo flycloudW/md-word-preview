@@ -2,6 +2,8 @@
 
 **语言 / Language**: [简体中文](#简体中文) · [English](#english)
 
+[![Release](https://img.shields.io/github/v/release/flycloudW/md-word-preview?color=2563eb)](https://github.com/flycloudW/md-word-preview/releases)
+[![CI](https://github.com/flycloudW/md-word-preview/actions/workflows/ci.yml/badge.svg)](https://github.com/flycloudW/md-word-preview/actions/workflows/ci.yml)
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-crimson.svg)](./LICENSE)
 [![Node.js >= 18.17](https://img.shields.io/badge/Node.js-%3E%3D18.17-339933.svg)](https://nodejs.org/)
 [![Cross-Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-blue.svg)](#跨平台依赖说明)
@@ -9,6 +11,29 @@
 > **跨平台、多 ADE 通用的本地 Markdown 仿 Word 实时论文侧栏编辑器**（1 个共享核心 + 3 个薄壳 + 零依赖标准 MCP）
 >
 > **Cross-platform, multi-ADE Markdown-to-Word live paper editor & sidebar companion** (1 shared core + 3 thin adapters + zero-dep stdio MCP)
+
+### 效果预览 / Preview
+
+<p align="center">
+  <img src="./docs/screenshots/01-paper-math-pagination.png" alt="Paper mode with Cambria Math equations and A4 pagination" width="820" />
+  <br />
+  <sub>仿 Word A4 纸面排版 · 离线 Temml (Cambria Math) 多行方程组与纯视觉分页 · Paper mode &amp; offline MathML</sub>
+</p>
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="./docs/screenshots/02-live-math-edit.png" alt="Inline block editing with live math preview" />
+      <br />
+      <sub>无损行级块编辑 + 实时公式渲染预览<br />Lossless block editing &amp; live preview</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="./docs/screenshots/03-figure-tag-and-table.png" alt="Out-of-band figure modification tags and three-line table" />
+      <br />
+      <sub>外挂图片修改标签（MCP 互通 / 一键删除）+ 三线表<br />Out-of-band figure tags (MCP-synced) &amp; three-line table</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
@@ -58,6 +83,7 @@ md-word-preview/
    ```
 
 1. **VS Code / Cursor / Windsurf / Trae（单文件 `.vsix`）**：
+   直接从 [GitHub Releases](https://github.com/flycloudW/md-word-preview/releases) 下载 `md-word-preview-*.vsix` 安装，或本地一行构建：
    ```bash
    npm run build:vsix
    code --install-extension dist/md-word-preview-2.0.0.vsix
@@ -127,6 +153,7 @@ A local-first Markdown-to-Word live paper editor & sidebar companion for **VS Co
    ```
 
 1. **VS Code / Cursor / Windsurf / Trae (`.vsix`)**:
+   Download prebuilt `md-word-preview-*.vsix` from [GitHub Releases](https://github.com/flycloudW/md-word-preview/releases), or build locally:
    ```bash
    npm run build:vsix
    code --install-extension dist/md-word-preview-2.0.0.vsix

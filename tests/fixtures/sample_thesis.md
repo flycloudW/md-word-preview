@@ -1,75 +1,65 @@
-# 第二章 边值问题与正则化反演建模示例
+# 第一章 通用科学论文排版与公式渲染示例
 
-本章以经典静电边值问题与离散线性反演为例，演示跨平台纸面编辑器的多行方程组、曲面积分、行内公式、学术三线表与插图修改标签功能。
+本章以经典状态空间估计、傅里叶分析与注意力机制等通用教科书公式为例，演示跨平台 Markdown 仿 Word 纸面编辑器的多行方程组、积分、三线表与外挂图片修改标签功能。
 
-## 2.1 控制方程与边界条件
+## 1.1 离散线性状态空间模型
 
-在静态无源各向同性介质区域 $\Omega \subset \mathbb{R}^3$ 内，电场强度 $\mathbf{E}(\mathbf{r})$、电位移矢量 $\mathbf{D}(\mathbf{r})$ 与标量电势 $\varphi(\mathbf{r})$ 满足如下静态麦克斯韦方程组，如式(2-1)所示：
-
-$$
-\begin{cases}
-\nabla \times \mathbf{E}(\mathbf{r}) = \mathbf{0} \\
-\nabla \cdot \mathbf{D}(\mathbf{r}) = 0 \\
-\mathbf{E}(\mathbf{r}) = -\nabla \varphi(\mathbf{r}) \\
-\mathbf{D}(\mathbf{r}) = \varepsilon_0 \varepsilon_r(\mathbf{r}) \mathbf{E}(\mathbf{r})
-\end{cases}
-\tag{2-1}
-$$
-
-其中，$\varepsilon_0 = 8.854 \times 10^{-12}\ \text{F/m}$ 为真空介电常数，$\varepsilon_r(\mathbf{r})$ 为空间相对介电常数分布。联立式(2-1)消去场矢量可得广义拉普拉斯方程：
-
-$$
-\nabla \cdot \left[\varepsilon_0 \varepsilon_r(\mathbf{r}) \nabla \varphi(\mathbf{r})\right] = 0, \qquad \mathbf{r} \in \Omega
-\tag{2-2}
-$$
-
-在介质交界面 $\Gamma_{\text{int}}$ 上满足电势与法向通量连续条件，边界激励施加狄利克雷条件：
+考虑离散时间线性动态系统，第 $k$ 步的状态向量 $\mathbf{x}_k \in \mathbb{R}^n$、控制输入 $\mathbf{u}_k \in \mathbb{R}^m$ 与观测向量 $\mathbf{z}_k \in \mathbb{R}^p$ 满足如下方程组，如式(1-1)所示：
 
 $$
 \begin{cases}
-\left.\varphi(\mathbf{r})\right|_{\Gamma_i} = V_i \\
-\left.\varphi(\mathbf{r})\right|_{\Gamma_k} = 0, \quad k \neq i
+\mathbf{x}_k = \mathbf{F}_k \mathbf{x}_{k-1} + \mathbf{B}_k \mathbf{u}_k + \mathbf{w}_k \\
+\mathbf{z}_k = \mathbf{H}_k \mathbf{x}_k + \mathbf{v}_k \\
+\mathbf{w}_k \sim \mathcal{N}(\mathbf{0}, \mathbf{Q}_k), \quad \mathbf{v}_k \sim \mathcal{N}(\mathbf{0}, \mathbf{R}_k)
 \end{cases}
-\tag{2-3}
+\tag{1-1}
 $$
 
-利用高斯定理，第 $i$ 激励边界与第 $j$ 检测边界间的互电容 $C_{ij}$ 由曲面积分给出：
+其中，$\mathbf{F}_k$ 为状态转移矩阵，$\mathbf{B}_k$ 为控制输入矩阵，$\mathbf{H}_k$ 为观测矩阵，零均值高斯白噪 $\mathbf{w}_k$ 与 $\mathbf{v}_k$ 的协方差分别为 $\mathbf{Q}_k$ 和 $\mathbf{R}_k$。卡尔曼滤波的先验协方差预测 $\mathbf{P}_{k|k-1}$ 与最优增益 $\mathbf{K}_k$ 写为式(1-2)与式(1-3)：
 
 $$
-C_{ij} = -\frac{1}{V_i} \iint_{\Gamma_j} \varepsilon_0 \varepsilon_r(\mathbf{r}) \nabla \varphi_i(\mathbf{r}) \cdot \mathrm{d}\mathbf{S}
-\tag{2-4}
+\mathbf{P}_{k|k-1} = \mathbf{F}_k \mathbf{P}_{k-1|k-1} \mathbf{F}_k^\top + \mathbf{Q}_k
+\tag{1-2}
 $$
 
-当激励边界总数为 $N_e$ 时，独立互电容通道数满足 $M = N_e(N_e - 1)/2$。
-
-## 2.2 线性化灵敏度与正则化求解
-
-在一阶微扰假设下，归一化观测向量 $\mathbf{y} \in \mathbb{R}^M$ 与离散参数向量 $\mathbf{x} \in \mathbb{R}^N$ 满足线性模型 $\mathbf{y} = \mathbf{A}\mathbf{x} + \mathbf{e}$，其中 $\mathbf{A} \in \mathbb{R}^{M \times N}$ 为灵敏度矩阵，$\mathbf{e} \sim \mathcal{N}(\mathbf{0}, \sigma^2 \mathbf{I})$ 为测量噪声。
-
-采用带 $\ell_1$ 与 $\ell_2$ 混合正则化的目标函数求解病态反问题：
-
 $$
-\hat{\mathbf{x}} = \arg\min_{\mathbf{x} \ge \mathbf{0}} \left\{ \frac{1}{2} \|\mathbf{A}\mathbf{x} - \mathbf{y}\|_2^2 + \lambda_1 \|\mathbf{x}\|_1 + \frac{\lambda_2}{2} \|\mathbf{L}\mathbf{x}\|_2^2 \right\}
-\tag{2-5}
+\mathbf{K}_k = \mathbf{P}_{k|k-1} \mathbf{H}_k^\top \left( \mathbf{H}_k \mathbf{P}_{k|k-1} \mathbf{H}_k^\top + \mathbf{R}_k \right)^{-1}
+\tag{1-3}
 $$
 
-对应的近端梯度迭代更新格式写为式(2-6)：
+## 1.2 频域积分与缩放点积注意力
+
+对于绝对可积信号 $f(t) \in L^1(\mathbb{R})$，连续傅里叶变换及其逆变换定义如下，角频率 $\omega = 2\pi \nu$：
 
 $$
-\mathbf{x}^{(k+1)} = \operatorname{prox}_{\eta \lambda_1 \|\cdot\|_1 + \iota_{\ge 0}}\!\left(\mathbf{x}^{(k)} - \eta \left[\mathbf{A}^\top(\mathbf{A}\mathbf{x}^{(k)} - \mathbf{y}) + \lambda_2 \mathbf{L}^\top\mathbf{L}\mathbf{x}^{(k)}\right]\right)
-\tag{2-6}
+\hat{f}(\omega) = \int_{-\infty}^{+\infty} f(t) e^{-j\omega t}\,\mathrm{d}t, \qquad f(t) = \frac{1}{2\pi} \int_{-\infty}^{+\infty} \hat{f}(\omega) e^{j\omega t}\,\mathrm{d}\omega
+\tag{1-4}
 $$
 
-![图2-1 公开示例系统流程示意图](sample_fig.svg)
+在序列建模中，给定查询矩阵 $\mathbf{Q} \in \mathbb{R}^{L \times d_k}$、键矩阵 $\mathbf{K} \in \mathbb{R}^{L \times d_k}$ 与值矩阵 $\mathbf{V} \in \mathbb{R}^{L \times d_v}$，缩放点积注意力由式(1-5)给出：
 
-图2-1 公开示例系统正演与反演求解流程示意图
+$$
+\operatorname{Attention}(\mathbf{Q}, \mathbf{K}, \mathbf{V}) = \operatorname{softmax}\!\left(\frac{\mathbf{Q}\mathbf{K}^\top}{\sqrt{d_k}}\right)\mathbf{V}
+\tag{1-5}
+$$
 
-表2-1 不同正则化策略的示例数值对比
+当训练损失 $\mathcal{L}(\theta)$ 采用学习率 $\eta_t > 0$ 与权重衰减 $\lambda > 0$ 的目标函数时，迭代 $T$ 步的参数 $\theta_t$ 更新满足式(1-6)：
 
-| 算法名称 | 相对误差 $\text{RE}$ | 相关系数 $\text{CC}$ | 单次耗时 (ms) |
-| :--- | :---: | :---: | :---: |
-| 线性反投影 (LBP) | $0.421$ | $0.684$ | $1.2$ |
-| Tikhonov 正则化 | $0.285$ | $0.812$ | $8.5$ |
-| 近端稀疏展开 | $0.146$ | $0.931$ | $14.3$ |
+$$
+\theta_{t+1} = \theta_t - \eta_t \left( \nabla_\theta \mathcal{L}(\theta_t) + \lambda \theta_t \right), \qquad t = 0, 1, \dots, T-1
+\tag{1-6}
+$$
 
-由表2-1可见，引入结构先验与非负约束后，误差 $\text{RE}$ 与相关性 $\text{CC}$ 均有明显改善。
+![图1-1 md-word-preview 跨平台架构示意图](sample_fig.svg)
+
+图1-1 跨平台本地核心、离线公式渲染与多端 MCP 联动架构示意图
+
+表1-1 不同数学公式与排版渲染模式特性对比
+
+| 渲染路径 | 启动耗时 (ms) | 大括号/积分保真度 | 依赖要求 |
+| :--- | :---: | :---: | :--- |
+| 离线 Temml (MathML) | $< 5$ | 原生 `Cambria Math` | 仅浏览器内置 |
+| 离线 KaTeX 兜底 | $< 10$ | 高兼容 Web 字体 | 零外部网络 |
+| Word / LibreOffice | $1500 \sim 4000$ | 100% 真实分页 | 本机办公套件 |
+
+由表1-1可知，纸面编辑模式兼顾毫秒级交互速度与近似真 Word 排版效果，适合日常迭代写作；定稿前可一键切换真文档预览核对精确页码。

@@ -532,7 +532,7 @@
           <button type="button" class="fig-pill-btn st-none" data-st="none">清除标签</button>
         </div>
       </div>
-      <textarea class="fig-te-ta" rows="2" placeholder="记下哪里需要修改（例如：去掉子图(d)、换 COMSOL 柔和配色、字体放大、对齐基线…）"></textarea>
+      <textarea class="fig-te-ta" rows="2" placeholder="记下哪里需要修改（例如：放大坐标轴字号至 10pt、换蓝灰学术配色、对齐图例基线…）"></textarea>
       <div class="fig-te-foot">
         <span class="fig-te-hint">Ctrl+Enter 保存 · Esc 关闭</span>
         <div class="fig-te-acts">

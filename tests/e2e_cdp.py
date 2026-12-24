@@ -224,8 +224,8 @@ def verify_tags_mcp_and_editing(cdp: CDP, data_dir: Path, work_dir: Path, base_u
 
     scratch_md = work_dir / "scratch_ch.md"
     scratch_md.write_text(
-        "# 独立沙盒测试章\n\n第一段含公式 $M = N_e(N_e-1)/2$ 验证。\n\n"
-        "![图2-2 沙盒测试图](fig_sample.png)\n\n第二段用于测试两步删除。\n",
+        "# 独立沙盒测试章\n\n第一段含公式 $y = \\mathbf{w}^\\top \\mathbf{x} + b$ 验证。\n\n"
+        "![图1-2 沙盒测试图](fig_sample.png)\n\n第二段用于测试两步删除。\n",
         encoding="utf-8",
     )
     second_md = work_dir / "second_chapter.md"
@@ -244,7 +244,7 @@ def verify_tags_mcp_and_editing(cdp: CDP, data_dir: Path, work_dir: Path, base_u
     wait_for(cdp, "Boolean(document.querySelector('.fig-te-ta'))")
     assert cdp.eval("document.querySelectorAll('.paper-block.editing').length === 0")
     cdp.eval("""(() => {
-      document.querySelector('.fig-te-ta').value = '去掉(d)，换柔和COMSOL配色';
+      document.querySelector('.fig-te-ta').value = '字体放大至10pt，换柔和蓝灰配色';
       document.querySelector('.fig-tag-editor [data-act="save"]').click();
     })()""")
     wait_for(cdp, "Boolean(document.querySelector('.fig-tag-banner.st-todo'))")
@@ -256,7 +256,7 @@ def verify_tags_mcp_and_editing(cdp: CDP, data_dir: Path, work_dir: Path, base_u
     cdp.eval("window.__E2E_MARK = 1")
     cdp.send("Page.reload")
     wait_for(cdp, "window.__E2E_MARK !== 1 && Boolean(document.querySelector('.fig-tag-banner.st-todo'))")
-    assert "COMSOL" in cdp.eval("document.querySelector('.fig-note-text').textContent")
+    assert "蓝灰配色" in cdp.eval("document.querySelector('.fig-note-text').textContent")
     assert "1 图待改" in cdp.eval("document.getElementById('paperPageBadge').textContent")
 
     # 2. Real stdio MCP: initialize -> tools/list -> list_figure_tags -> update_figure_tag (SSE live!) -> open_in_preview (SSE live!)
@@ -270,7 +270,7 @@ def verify_tags_mcp_and_editing(cdp: CDP, data_dir: Path, work_dir: Path, base_u
 
         list_r = mcp.call("tools/call", {"name": "list_figure_tags", "arguments": {"file_path": str(scratch_md)}})
         list_data = json.loads(list_r["result"]["content"][0]["text"])
-        assert list_data["count"] == 1 and "COMSOL" in list_data["items"][0]["note"], list_data
+        assert list_data["count"] == 1 and "蓝灰配色" in list_data["items"][0]["note"], list_data
 
         # MCP updates tag to 'done' -> verify SSE updates live browser WITHOUT reload!
         upd_r = mcp.call("tools/call", {"name": "update_figure_tag", "arguments": {
@@ -300,11 +300,11 @@ def verify_tags_mcp_and_editing(cdp: CDP, data_dir: Path, work_dir: Path, base_u
     # 3. 3-way merge auto-save + image hot-reload + 2-step delete
     cdp.eval("document.querySelectorAll('.paper-block')[1].click()")
     wait_for(cdp, "Boolean(document.querySelector('.block-editor-ta'))")
-    cdp.eval("(() => { const ta = document.querySelector('.block-editor-ta'); ta.value = '第一段用户本地编辑并含公式 $M=66$。'; ta.dispatchEvent(new Event('input', {bubbles:true})); })()")
+    cdp.eval("(() => { const ta = document.querySelector('.block-editor-ta'); ta.value = '第一段用户本地编辑并含公式 $N=128$。'; ta.dispatchEvent(new Event('input', {bubbles:true})); })()")
     time.sleep(0.15)
     scratch_md.write_text(
-        "# 独立沙盒测试章\n\n第一段含公式 $M = N_e(N_e-1)/2$ 验证。\n\n"
-        "![图2-2 沙盒测试图](fig_sample.png)\n\n第二段已被AI更新用于测试删除。\n",
+        "# 独立沙盒测试章\n\n第一段含公式 $y = \\mathbf{w}^\\top \\mathbf{x} + b$ 验证。\n\n"
+        "![图1-2 沙盒测试图](fig_sample.png)\n\n第二段已被AI更新用于测试删除。\n",
         encoding="utf-8",
     )
     wait_for(cdp, "document.body.innerText.includes('第二段已被AI更新用于测试删除') && document.body.innerText.includes('第一段用户本地编辑')")

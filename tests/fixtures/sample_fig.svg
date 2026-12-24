@@ -1,22 +1,39 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 200" width="640" height="200">
-  <rect width="640" height="200" fill="#f8fafc" rx="8"/>
-  <g font-family="sans-serif" font-size="14" text-anchor="middle" fill="#0f172a">
-    <rect x="28" y="64" width="144" height="72" rx="10" fill="#dbeafe" stroke="#2563eb" stroke-width="2"/>
-    <text x="100" y="96" font-weight="700">Forward Model</text>
-    <text x="100" y="118" font-size="12" fill="#334155">y = A x + e</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 210" width="680" height="210">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#f8fafc"/>
+      <stop offset="100%" stop-color="#f1f5f9"/>
+    </linearGradient>
+    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 9 5 L 0 9 z" fill="#475569"/>
+    </marker>
+  </defs>
+  <rect width="680" height="210" fill="url(#bg)" rx="10" stroke="#e2e8f0" stroke-width="1.5"/>
+  <g font-family="Segoe UI, Microsoft YaHei, PingFang SC, sans-serif" text-anchor="middle" fill="#0f172a">
+    <text x="340" y="30" font-size="13" font-weight="700" fill="#334155">md-word-preview Local-First Architecture</text>
 
-    <line x1="172" y1="100" x2="236" y2="100" stroke="#475569" stroke-width="2"/>
-    <polygon points="236,94 248,100 236,106" fill="#475569"/>
+    <rect x="26" y="56" width="170" height="106" rx="10" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.8"/>
+    <text x="111" y="88" font-size="14" font-weight="700" fill="#1e3a8a">Markdown Source</text>
+    <text x="111" y="112" font-size="11.5" fill="#475569">LaTeX Math &amp; Tables</text>
+    <text x="111" y="132" font-size="11.5" fill="#475569">Zero Layout Pollution</text>
+    <text x="111" y="150" font-size="10.5" fill="#64748b">chapter.md + assets</text>
 
-    <rect x="248" y="64" width="144" height="72" rx="10" fill="#fef3c7" stroke="#d97706" stroke-width="2"/>
-    <text x="320" y="96" font-weight="700">Regularization</text>
-    <text x="320" y="118" font-size="12" fill="#334155">L1 + L2 Proximal</text>
+    <line x1="196" y1="109" x2="246" y2="109" stroke="#475569" stroke-width="2" marker-end="url(#arr)"/>
 
-    <line x1="392" y1="100" x2="456" y2="100" stroke="#475569" stroke-width="2"/>
-    <polygon points="456,94 468,100 456,106" fill="#475569"/>
+    <rect x="254" y="56" width="172" height="106" rx="10" fill="#fffbeb" stroke="#d97706" stroke-width="1.8"/>
+    <text x="340" y="88" font-size="14" font-weight="700" fill="#92400e">Shared Local Core</text>
+    <text x="340" y="112" font-size="11.5" fill="#475569">Offline Temml / MathML</text>
+    <text x="340" y="132" font-size="11.5" fill="#475569">A4 Paper + 3-Way Merge</text>
+    <text x="340" y="150" font-size="10.5" fill="#64748b">SSE &amp; figure-tags.json</text>
 
-    <rect x="468" y="64" width="144" height="72" rx="10" fill="#dcfce7" stroke="#059669" stroke-width="2"/>
-    <text x="540" y="96" font-weight="700">Reconstruction</text>
-    <text x="540" y="118" font-size="12" fill="#334155">x_hat &gt;= 0</text>
+    <line x1="426" y1="109" x2="476" y2="109" stroke="#475569" stroke-width="2" marker-end="url(#arr)"/>
+
+    <rect x="484" y="56" width="170" height="106" rx="10" fill="#ecfdf5" stroke="#059669" stroke-width="1.8"/>
+    <text x="569" y="88" font-size="14" font-weight="700" fill="#065f46">Multi-IDE &amp; Export</text>
+    <text x="569" y="112" font-size="11.5" fill="#475569">VS Code / Cursor / Codex</text>
+    <text x="569" y="132" font-size="11.5" fill="#475569">Antigravity &amp; Stdio MCP</text>
+    <text x="569" y="150" font-size="10.5" fill="#64748b">Word COM / LibreOffice</text>
+
+    <text x="340" y="192" font-size="11" fill="#64748b">One Shared Local Engine · Cross-Platform (Windows / macOS / Linux)</text>
   </g>
 </svg>

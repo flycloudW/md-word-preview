@@ -45,6 +45,24 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          generate_release_notes: true
+          body: |
+            ## md-word-preview ${{ github.ref_name }}
+
+            **跨平台、多 ADE 通用 Markdown 仿 Word 实时论文侧栏编辑器**（1 个共享核心 + 3 个薄壳 + 零依赖标准 MCP）
+            **Cross-platform, multi-ADE Markdown-to-Word live paper editor & sidebar companion** (1 shared core + 3 thin adapters + zero-dep stdio MCP)
+
+            ### 预构建安装包 / Prebuilt Artifacts
+            - **`md-word-preview-*.vsix`**：单文件支持 **VS Code / Cursor / Windsurf / Trae**（在扩展面板选择 `Install from VSIX...` 或运行 `code --install-extension`）
+            - **`md-word-preview-agy-plugin.zip`**：**Antigravity** 原生右侧栏插件（解压至 `~/.gemini/config/plugins/`）
+            - **OpenAI Codex / 独立伴侣窗**：直接克隆仓库按 README 快速开始或复制「AI 一键自动配置提示词」即可接入内置浏览器侧栏与标准 MCP。
+
+            ### 核心亮点 / Highlights
+            - 离线 `Temml 0.14.1` (原生 MathML / `Cambria Math`) + `KaTeX 0.16.22` 自动兜底
+            - 纯视觉 A4 分页 + 无损行级块编辑 + 4 层自动保存 + 两步安全删除
+            - AI 协同修改防覆盖（`baseHash` 409 校验 + 整行锚定三方合并 + 插图原位热刷新）
+            - 外挂图片修改标签（支持状态切换、一键删除、MCP 实时联动，零污染 `.md`）
+            - Windows Microsoft Word COM + macOS / Linux LibreOffice 双后端真文档渲染与 `.docx` 导出
           files: |
             dist/*.vsix
             dist/md-word-preview-agy-plugin.zip
