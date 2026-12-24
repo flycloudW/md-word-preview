@@ -428,7 +428,7 @@
       try { window.parent.postMessage({ type: 'mdwp:file-opened', path: data.path }, '*'); } catch {}
     }
     if (window.sidecar && window.sidecar.ui && typeof window.sidecar.ui.setTabTitle === 'function') {
-      try { window.sidecar.ui.setTabTitle(`${baseName(data.path)} · 论文预览`); } catch {}
+      try { window.sidecar.ui.setTabTitle(`${baseName(data.path)} · PaperPane`); } catch {}
     }
     if (autoPreview || state.mode === 'preview') {
       await renderPreview(false);
@@ -480,7 +480,7 @@
     updateMeta();
     await api('/api/state', { method: 'POST', body: { lastFile: '' } }).catch(() => {});
     if (window.sidecar && window.sidecar.ui && typeof window.sidecar.ui.setTabTitle === 'function') {
-      try { window.sidecar.ui.setTabTitle('Word 论文预览'); } catch {}
+      try { window.sidecar.ui.setTabTitle('PaperPane 论文侧栏'); } catch {}
     }
     setMode('welcome');
     loadRecentFiles();

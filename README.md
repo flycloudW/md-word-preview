@@ -1,9 +1,12 @@
-# md-word-preview
+# PaperPane
+
+> 原名 `md-word-preview` · 底层包名、插件 ID、MCP 配置与 `~/.md-word-preview` 共享目录 100% 向后兼容  
+> *Formerly `md-word-preview` — 100% backward-compatible package IDs, MCP setup, and `~/.md-word-preview` data dir*
 
 **语言 / Language**: [简体中文](#简体中文) · [English](#english)
 
-[![Release](https://img.shields.io/github/v/release/flycloudW/md-word-preview?color=2563eb)](https://github.com/flycloudW/md-word-preview/releases)
-[![CI](https://github.com/flycloudW/md-word-preview/actions/workflows/ci.yml/badge.svg)](https://github.com/flycloudW/md-word-preview/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/flycloudW/paper-pane?color=2563eb)](https://github.com/flycloudW/paper-pane/releases)
+[![CI](https://github.com/flycloudW/paper-pane/actions/workflows/ci.yml/badge.svg)](https://github.com/flycloudW/paper-pane/actions/workflows/ci.yml)
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-crimson.svg)](./LICENSE)
 [![Node.js >= 18.17](https://img.shields.io/badge/Node.js-%3E%3D18.17-339933.svg)](https://nodejs.org/)
 [![Cross-Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-blue.svg)](#跨平台依赖说明)
@@ -56,7 +59,7 @@
 
 ### 架构总览
 ```text
-md-word-preview/
+paper-pane/ (package: md-word-preview)
 ├── core/                      # 唯一共享本地服务与前端（零外部 npm 依赖）
 │   ├── server.mjs             # --port 0/3789 · --file · --data-dir · SSE /api/events
 │   ├── lib/                   # bridge · env · figure-tags · block-tags · proposals · history · runtime-registry
@@ -80,7 +83,7 @@ md-word-preview/
 0. **最省事：复制下面这段话，让你的 AI 一键自动配置（推荐）**
    直接发给您正在用的 AI Agent（Codex / Antigravity / Cursor / Windsurf / Trae），它会自动克隆、自检并按您当前的软件装好侧栏与 MCP：
    ```text
-   请帮我把 https://github.com/flycloudW/md-word-preview 克隆到本地合适目录，并根据我当前使用的 IDE / Agent 自动完成一站式配置：
+   请帮我把 https://github.com/flycloudW/paper-pane 克隆到本地合适目录，并根据我当前使用的 IDE / Agent 自动完成一站式配置：
    1. 检查 Node.js (>=18.17) 并运行 `npm run test:composite` 验证环境正常；
    2. 若我用 VS Code / Cursor / Windsurf / Trae：运行 `npm run build:vsix` 并安装生成的 `dist/md-word-preview-*.vsix`；
    3. 若我用 OpenAI Codex：在 `~/.codex/config.toml` 注册 `mcp/server.mjs`（加环境变量 `MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW=1`，使界面直接嵌在 Codex 内置浏览器侧栏）并复制 `adapters/codex-skill/SKILL.md` 到 `~/.codex/skills/md-word-preview/SKILL.md`；
@@ -89,13 +92,13 @@ md-word-preview/
    ```
 
 1. **VS Code / Cursor / Windsurf / Trae（单文件 `.vsix`）**：
-   直接从 [GitHub Releases](https://github.com/flycloudW/md-word-preview/releases) 下载 `md-word-preview-*.vsix` 安装，或本地一行构建：
+   直接从 [GitHub Releases](https://github.com/flycloudW/paper-pane/releases) 下载 `md-word-preview-*.vsix` 安装，或本地一行构建：
    ```bash
    npm run build:vsix
    code --install-extension dist/md-word-preview-2.3.0.vsix
    # 或在 Cursor / Windsurf / Trae 扩展面板选择 "Install from VSIX..."
    ```
-   安装后在活动栏打开 **Word 论文预览** 并拖入右侧 **Secondary Side Bar（辅助侧栏）** 常驻，支持自动跟随当前 `.md` 文件。
+   安装后在活动栏打开 **PaperPane 论文侧栏** 并拖入右侧 **Secondary Side Bar（辅助侧栏）** 常驻，支持自动跟随当前 `.md` / `.tex` 文件，也支持右键 `.docx` 直接打开。
 
 2. **OpenAI Codex（桌面端内置浏览器侧栏 + MCP）**：
    - 在 `~/.codex/config.toml` 注册 MCP（`MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW = "1"` 避免弹外部窗，直接嵌进 Codex 内置 `@browser` 侧栏）：
@@ -132,7 +135,7 @@ md-word-preview/
 
 ## English
 
-A local-first Markdown-to-Word live paper editor & sidebar companion for **VS Code, Cursor, Windsurf, Trae, OpenAI Codex, Antigravity, and standalone terminals** — powered by one shared local server and one shared data directory (`~/.md-word-preview`).
+A local-first **Markdown (`.md`), LaTeX (`.tex`), and Word (`.docx`)** live paper editor & AI co-editing sidebar for **VS Code, Cursor, Windsurf, Trae, OpenAI Codex, Antigravity, and standalone terminals** — powered by one shared local server and one shared data directory (`~/.md-word-preview`).
 
 ### Key Features
 - **Surgical OOXML Word (`.docx`) Editing & Format-Locked Writing**: Edit `.docx` headings, paragraphs, lists, and tables directly in-place (`core/engine/docx_bridge.py`) while 100% preserving headers, footers, TOC (`<w:sdt>`), section breaks, bookmarks, and native Word OMML equations (rendered in Cambria Math). Focus solely on content and semantic roles while locking formatting to your university/journal spec — with one-click full-document format application and byte-exact binary rollback.
@@ -150,7 +153,7 @@ A local-first Markdown-to-Word live paper editor & sidebar companion for **VS Co
 0. **Easiest Way: One-Prompt Setup by Your AI Agent (Recommended)**
    Paste this prompt into your AI Agent (Codex / Antigravity / Cursor / Windsurf / Trae) to clone, verify, and install the right adapter + MCP automatically:
    ```text
-   Clone https://github.com/flycloudW/md-word-preview to a clean local folder and configure it automatically for my current IDE / Agent:
+   Clone https://github.com/flycloudW/paper-pane to a clean local folder and configure it automatically for my current IDE / Agent:
    1. Verify Node.js (>=18.17) and run `npm run test:composite` to confirm the environment works;
    2. If I'm using VS Code / Cursor / Windsurf / Trae: run `npm run build:vsix` and install the generated `dist/md-word-preview-*.vsix`;
    3. If I'm using OpenAI Codex: register `mcp/server.mjs` in `~/.codex/config.toml` (with `MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW=1` so it opens inside Codex's built-in browser sidebar) and copy `adapters/codex-skill/SKILL.md` to `~/.codex/skills/md-word-preview/SKILL.md`;
@@ -159,12 +162,12 @@ A local-first Markdown-to-Word live paper editor & sidebar companion for **VS Co
    ```
 
 1. **VS Code / Cursor / Windsurf / Trae (`.vsix`)**:
-   Download prebuilt `md-word-preview-*.vsix` from [GitHub Releases](https://github.com/flycloudW/md-word-preview/releases), or build locally:
+   Download prebuilt `md-word-preview-*.vsix` from [GitHub Releases](https://github.com/flycloudW/paper-pane/releases), or build locally:
    ```bash
    npm run build:vsix
    code --install-extension dist/md-word-preview-2.3.0.vsix
    ```
-   Open **Word 论文预览** in the Activity Bar and drag it into the **Secondary Side Bar** (auto-follows active `.md` files).
+   Open **PaperPane 论文侧栏** in the Activity Bar and drag it into the **Secondary Side Bar** (auto-follows active `.md` / `.tex` files, and right-click `.docx` to open in-place).
 2. **OpenAI Codex (In-App Browser Side Pane + MCP)**:
    Register `mcp/server.mjs` in `~/.codex/config.toml` with `MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW = "1"` (see config snippet above) and optionally copy `adapters/codex-skill/SKILL.md` to `~/.codex/skills/md-word-preview/SKILL.md`, or run `node core/server.mjs --port 3789` and open `http://127.0.0.1:3789` in Codex's right-side Browser pane.
 3. **Antigravity**: Unzip `md-word-preview-agy-plugin.zip` into `~/.gemini/config/plugins/` or run `node adapters/agy-plugin/sync-to-agy.mjs --apply`.

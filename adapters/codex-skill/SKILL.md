@@ -1,11 +1,11 @@
 ---
 name: md-word-preview
-description: Open Markdown documents inside Codex Desktop App's built-in In-App Browser side pane as a Word-style paper editor, read out-of-band figure & paragraph modification notes (todo/doing/done), and update review statuses via the md-word-preview MCP server.
+description: Open Markdown (.md), LaTeX (.tex), and Word (.docx) papers inside Codex Desktop App's built-in In-App Browser side pane with PaperPane (md-word-preview), read out-of-band figure & paragraph revision notes, and dispatch 1-to-1 parallel subagent revision proposals via MCP.
 ---
 
-# Word 论文侧栏预览与改稿/改图清单联动 (`md-word-preview`)
+# PaperPane 论文侧栏与 1-to-1 子代理审阅联动 (`md-word-preview`)
 
-通过 `md-word-preview` MCP 服务，将本地 Word 风格 Markdown 论文编辑器直接嵌入 Codex 内置浏览器侧栏，并与 VS Code / Cursor / Antigravity 共享 `~/.md-word-preview` 数据目录（绝不污染 `.md` 源码）。
+通过 `md-word-preview` MCP 服务，将本地 PaperPane 论文侧栏编辑器（支持 `.md` / `.tex` / `.docx`）直接嵌入 Codex 内置浏览器侧栏，并与 VS Code / Cursor / Antigravity 共享 `~/.md-word-preview` 数据目录（绝不污染原文档）。
 
 ## 在 Codex 侧栏中打开预览
 1. 调用 `open_in_preview(file_path)`，获取带鉴权的本地 `url` 与已连接客户端数 `listeners`。

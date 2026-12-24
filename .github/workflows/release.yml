@@ -59,10 +59,10 @@ jobs:
         with:
           generate_release_notes: true
           body: |
-            ## md-word-preview ${{ github.ref_name }}
+            ## PaperPane ${{ github.ref_name }} *(formerly `md-word-preview`)*
 
-            **跨平台、多 ADE 通用 Markdown 仿 Word 实时论文侧栏编辑器**（1 个共享核心 + 3 个薄壳 + 零依赖标准 MCP）
-            **Cross-platform, multi-ADE Markdown-to-Word live paper editor & sidebar companion** (1 shared core + 3 thin adapters + zero-dep stdio MCP)
+            **跨平台、多 ADE 通用 Markdown / LaTeX / Word 论文实时编辑与 AI 子代理审阅侧栏**（1 个共享核心 + 3 个薄壳 + 14 项标准 MCP）
+            **Cross-platform, multi-ADE live paper editor & AI review sidebar for Markdown (`.md`), LaTeX (`.tex`), and Word (`.docx`)** (1 shared core + 3 thin adapters + 14-tool stdio MCP)
 
             ### 预构建安装包 / Prebuilt Artifacts
             - **`md-word-preview-*.vsix`**：单文件支持 **VS Code / Cursor / Windsurf / Trae**（在扩展面板选择 `Install from VSIX...` 或运行 `code --install-extension`）

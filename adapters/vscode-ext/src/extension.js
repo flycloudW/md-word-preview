@@ -217,7 +217,7 @@ class MdWordPreviewViewProvider {
       this.view.webview.html = await buildWebviewHtml(info, activeMd);
     } catch (err) {
       const msg = escHtmlAttr(err && err.message ? err.message : String(err));
-      this.view.webview.html = `<!DOCTYPE html><html><head><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';" /></head><body style="padding:16px;font-family:sans-serif;color:#ef4444;"><h3>Word 论文预览启动失败</h3><p>${msg}</p></body></html>`;
+      this.view.webview.html = `<!DOCTYPE html><html><head><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';" /></head><body style="padding:16px;font-family:sans-serif;color:#ef4444;"><h3>PaperPane 论文侧栏启动失败</h3><p>${msg}</p></body></html>`;
     }
   }
 
@@ -285,7 +285,7 @@ function activate(context) {
       }
       splitPanel = vscode.window.createWebviewPanel(
         'mdWordPreviewPanel',
-        'Word 论文预览',
+        'PaperPane 论文侧栏',
         { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true },
         { enableScripts: true, retainContextWhenHidden: true },
       );
@@ -300,7 +300,7 @@ function activate(context) {
       const cfg = vscode.workspace.getConfiguration('mdWordPreview');
       const next = !cfg.get('followActiveMarkdown', true);
       await cfg.update('followActiveMarkdown', next, vscode.ConfigurationTarget.Global);
-      vscode.window.showInformationMessage(`Word 论文预览：${next ? '已开启' : '已关闭'}自动跟随当前 Markdown`);
+      vscode.window.showInformationMessage(`PaperPane 论文侧栏：${next ? '已开启' : '已关闭'}自动跟随当前文档`);
     }),
   );
 

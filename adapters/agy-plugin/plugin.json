@@ -1,12 +1,12 @@
 {
   "name": "md-word-preview",
-  "displayName": "Word 论文预览",
+  "displayName": "PaperPane 论文侧栏",
   "version": "2.3.0",
   "description": "跨平台 Markdown / LaTeX (.tex) / Word (.docx) 按规范锁定格式实时论文侧栏（OOXML 手术刀直改、期刊 LaTeX 模板导入、1-to-1 子代理并发提案审阅队列、版本时光机与 14 项 MCP 联动）。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "在侧栏打开 Word 论文预览面板",
-    "用通用中文硕博论文格式预览当前 Markdown 文档",
-    "读取当前章节的待修改插图与段落清单"
+    "在侧栏打开 PaperPane 论文编辑面板",
+    "用学校格式规范预览并编辑当前论文（.md / .tex / .docx）",
+    "读取当前章节的待修改插图与段落队列并启动子代理并发修改"
   ]
 }
