@@ -65,7 +65,7 @@ function buildVsixManifest(pkg) {
 </PackageManifest>\n`;
 }
 
-const SKIP_NAMES = new Set(['__pycache__', 'cache', 'node_modules', '.git', 'state.json', 'figure-tags.json', 'block-tags.json', 'runtime.json']);
+const SKIP_NAMES = new Set(['__pycache__', 'cache', 'history', 'node_modules', '.git', 'state.json', 'figure-tags.json', 'block-tags.json', 'runtime.json']);
 
 function makeCopyFilter(baseDir) {
   return (srcPath) => {

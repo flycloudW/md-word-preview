@@ -479,6 +479,94 @@ async function testLatexSupport(root) {
   console.log('PASS [6] Native LaTeX (.tex) scan + extensionless \\includegraphics + out-of-band figure/block tags');
 }
 
+async function testHistoryVaultAndPreAiProtection(root) {
+  const dataDir = join(root, 'hist_data');
+  const workDir = join(root, 'hist_work');
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(workDir, { recursive: true });
+  const mdPath = join(workDir, 'chapter_hist.md');
+  const texPath = join(workDir, 'chapter_hist.tex');
+  const v0 = '# 第一章\n\n初始基线段落。\n';
+  const vUser = '# 第一章\n\n用户认真手改后的核心推导段落。\n';
+  const vAi1 = '# 第一章\n\nAI 覆盖改写后的版本 1。\n';
+  const vAi2 = '# 第一章\n\nAI 再次并发改写后的版本 2。\n';
+  writeFileSync(mdPath, v0, 'utf8');
+  writeFileSync(texPath, '\\section{Intro}\nOriginal LaTeX sentence.\n', 'utf8');
+
+  const srv = await startServer({ port: 0, dataDir, token: 'hist_tok_777', registerRuntime: true });
+  const hdr = { 'X-Sidecar-Token': srv.token, 'Content-Type': 'application/json' };
+  try {
+    // 1. Open creates baseline
+    const rOpen = await (await fetch(`${srv.url}/api/file?path=${encodeURIComponent(mdPath)}`, { headers: hdr })).json();
+    assert.equal(rOpen.ok, true);
+    assert.equal(rOpen.historyCount, 1);
+
+    // 2. User saves -> user_save
+    const rSave = await (await fetch(`${srv.url}/api/file/save`, {
+      method: 'POST', headers: hdr,
+      body: JSON.stringify({ path: mdPath, content: vUser, baseHash: rOpen.contentHash }),
+    })).json();
+    assert.equal(rSave.ok, true);
+    assert.equal(rSave.historyCount, 2);
+
+    // 3. External AI overwrites disk -> /api/file/stat auto-pins user_before_ai + ai_edit
+    writeFileSync(mdPath, vAi1, 'utf8');
+    const rStat = await (await fetch(`${srv.url}/api/file/stat?path=${encodeURIComponent(mdPath)}`, { headers: hdr })).json();
+    assert.equal(rStat.ok, true);
+    assert.equal(rStat.historyCount, 3, `Expected 3 entries (baseline, user_before_ai, ai_edit), got ${rStat.historyCount}`);
+
+    const h1 = await (await fetch(`${srv.url}/api/history?path=${encodeURIComponent(mdPath)}`, { headers: hdr })).json();
+    const userSnap = h1.entries.find((e) => e.source === 'user_before_ai');
+    const aiSnap = h1.entries.find((e) => e.source === 'ai_edit');
+    assert.ok(userSnap && userSnap.pinned, 'user_before_ai must be pinned');
+    assert.ok(aiSnap && aiSnap.pinned, 'ai_edit must be pinned');
+
+    // 4. Diff check (prev & current)
+    const dCur = await (await fetch(`${srv.url}/api/history/diff?path=${encodeURIComponent(mdPath)}&id=${encodeURIComponent(userSnap.id)}&compare=current`, { headers: hdr })).json();
+    assert.equal(dCur.snapshotContent, vUser);
+    assert.ok(dCur.hunks.length >= 1 && dCur.added >= 1 && dCur.removed >= 1, JSON.stringify(dCur));
+
+    // 5. 409 conflict also captures AI disk update into history immediately
+    writeFileSync(mdPath, vAi2, 'utf8');
+    const r409 = await fetch(`${srv.url}/api/file/save`, {
+      method: 'POST', headers: hdr,
+      body: JSON.stringify({ path: mdPath, content: vUser + '冲突编辑\n', baseHash: rSave.contentHash }),
+    });
+    assert.equal(r409.status, 409);
+    const j409 = await r409.json();
+    assert.ok(j409.historyCount >= 4, `409 must preserve disk AI update in history, got ${j409.historyCount}`);
+
+    // 6. Restore user_before_ai -> restores exact human text + creates restore_backup/restore
+    const rRes = await (await fetch(`${srv.url}/api/history/restore`, {
+      method: 'POST', headers: hdr,
+      body: JSON.stringify({ path: mdPath, id: userSnap.id }),
+    })).json();
+    assert.equal(rRes.ok, true);
+    assert.equal(readFileSync(mdPath, 'utf8'), vUser, 'Restore did not recover exact user text');
+    const h2 = await (await fetch(`${srv.url}/api/history?path=${encodeURIComponent(mdPath)}`, { headers: hdr })).json();
+    assert.equal(h2.entries[0].source, 'restore');
+    assert.ok(h2.entries.some((e) => e.hash === j409.diskHash), 'Pre-restore AI version must remain recoverable');
+
+    // 7. MCP create_snapshot (pre_ai) + list_history on .tex + security check on dataDir
+    const mcpOut = await runMcpRaw(dataDir, [
+      JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'create_snapshot', arguments: { file_path: texPath, source: 'pre_ai', note: 'AI润色前自动保底' } } }) + '\n',
+      JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'list_history', arguments: { file_path: texPath } } }) + '\n',
+    ]);
+    assert.equal(mcpOut.code, 0, mcpOut.stderr);
+    const [m1, m2] = mcpOut.stdout.trim().split(/\r?\n/).map((l) => JSON.parse(JSON.parse(l).result.content[0].text));
+    assert.equal(m1.ok, true);
+    assert.equal(m1.syncedLive, true);
+    assert.equal(m1.entry.source, 'pre_ai');
+    assert.equal(m2.count, 1);
+
+    const rBad = await fetch(`${srv.url}/api/history?path=${encodeURIComponent(join(dataDir, 'state.json'))}`, { headers: hdr });
+    assert.ok(rBad.status === 400 || rBad.status === 403, `History endpoint leaked dataDir: ${rBad.status}`);
+  } finally {
+    await srv.close();
+  }
+  console.log('PASS [7] Pre-AI auto-snapshot vault + 409 preservation + diff + safe restore + MCP pre_ai (.tex)');
+}
+
 async function main() {
   const root = mkdtempSync(join(tmpdir(), 'mdwp-composite-'));
   try {
@@ -488,6 +576,7 @@ async function main() {
     await testUnpackedVsixMockHost(root);
     await testSecurityHardeningAndBlockTags(root);
     await testLatexSupport(root);
+    await testHistoryVaultAndPreAiProtection(root);
     console.log('ALL_COMPOSITE_SUITE_PASSED!');
   } finally {
     rmSync(root, { recursive: true, force: true });

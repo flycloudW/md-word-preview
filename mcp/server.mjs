@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { listBlockTags, upsertBlockTag } from '../core/lib/block-tags.mjs';
 import { isEntrypoint, resolveDataDir, resolveDataPaths } from '../core/lib/env.mjs';
 import { assertTextPath, listFigureTags, upsertFigureTag } from '../core/lib/figure-tags.mjs';
+import { createSnapshotAt, listHistoryAt } from '../core/lib/history.mjs';
 import { callInstanceApi, findActiveInstance } from '../core/lib/runtime-registry.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -84,6 +85,30 @@ export const TOOLS = [
         snippet: { type: 'string', description: 'Optional short excerpt of the block.' },
       },
       required: ['md_path', 'status'],
+    },
+  },
+  {
+    name: 'create_snapshot',
+    description: 'Create a version snapshot of a local Markdown (.md) or LaTeX (.tex) file in the shared history vault BEFORE AI edits, guaranteeing human edits can never be lost on overwrite.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        file_path: { type: 'string', description: 'Path to the .md or .tex file to snapshot.' },
+        source: { type: 'string', enum: ['pre_ai', 'manual', 'user_before_ai'], description: 'Snapshot tag (default: "pre_ai").' },
+        note: { type: 'string', description: 'Optional short note describing the upcoming edit.' },
+      },
+      required: ['file_path'],
+    },
+  },
+  {
+    name: 'list_history',
+    description: 'List saved version history snapshots for a local Markdown (.md) or LaTeX (.tex) file (newest first).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        file_path: { type: 'string', description: 'Path to the .md or .tex file.' },
+      },
+      required: ['file_path'],
     },
   },
 ];
@@ -272,12 +297,41 @@ async function handleUpdateBlockTag(args = {}) {
   return { ok: true, syncedLive: false, key: res.key, tag: res.tag, store_path: res.storePath };
 }
 
+async function handleCreateSnapshot(args = {}) {
+  const paths = getDataPaths();
+  const abs = assertTextPath(args.file_path);
+  if (!existsSync(abs)) throw new Error(`找不到目标文件: ${abs}`);
+  const payload = {
+    path: abs,
+    source: args.source || 'pre_ai',
+    note: args.note !== undefined ? String(args.note) : '',
+  };
+  const active = await findActiveInstance(paths.runtimePath);
+  if (active) {
+    try {
+      const res = await callInstanceApi(active, '/api/history/snapshot', { method: 'POST', body: payload });
+      return { ok: true, syncedLive: true, entry: res.entry, count: res.history ? res.history.count : res.count };
+    } catch {}
+  }
+  const res = createSnapshotAt(paths.historyDir, abs, { source: payload.source, note: payload.note });
+  return { ok: true, syncedLive: false, entry: res.entry, count: res.count };
+}
+
+async function handleListHistory(args = {}) {
+  const paths = getDataPaths();
+  const abs = assertTextPath(args.file_path);
+  const out = listHistoryAt(paths.historyDir, abs);
+  return { ok: true, ...out };
+}
+
 export async function executeTool(name, args = {}) {
   if (name === 'open_in_preview') return handleOpenInPreview(args);
   if (name === 'list_figure_tags') return handleListFigureTags(args);
   if (name === 'update_figure_tag') return handleUpdateFigureTag(args);
   if (name === 'list_block_tags') return handleListBlockTags(args);
   if (name === 'update_block_tag') return handleUpdateBlockTag(args);
+  if (name === 'create_snapshot') return handleCreateSnapshot(args);
+  if (name === 'list_history') return handleListHistory(args);
   throw new Error(`Unknown tool: ${name}`);
 }
 
@@ -347,13 +401,17 @@ async function handleRpcMessage(msg) {
   }
 }
 
+let rpcQueue = Promise.resolve();
+
 function dispatchJson(rawText) {
   let msg;
   try { msg = JSON.parse(rawText); } catch {
-    writeMessage({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+    rpcQueue = rpcQueue.then(() => {
+      writeMessage({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+    });
     return;
   }
-  handleRpcMessage(msg).catch((err) => {
+  rpcQueue = rpcQueue.then(() => handleRpcMessage(msg)).catch((err) => {
     process.stderr.write(`[md-word-preview-mcp] rpc error: ${err && err.message ? err.message : err}\n`);
   });
 }

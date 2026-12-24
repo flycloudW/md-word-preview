@@ -47,7 +47,7 @@
 ### 核心特性
 - **离线 Cambria Math 级公式排版**：内置离线 `Temml 0.14.1`（原生 MathML）+ `KaTeX 0.16.22` 单条自动兜底，Windows 优先 `Cambria Math`，macOS / Linux 自动回退 `STIX Two Math` / `KaTeX`，毫秒级渲染大括号方程组与多重积分。
 - **纯视觉 A4 分页 + 无损行级块编辑**：奇偶页眉、底部页码、偏宽公式检测、实时排版蓝线光标、4 层自动保存与两步安全删除（绝不向 `.md` 写入分页符或脏标记）。
-- **AI 协同防覆盖自动同步**：其他 Agent 修改 `.md` 或原位重画插图后 1.2s 内热刷新；若您同时在编辑其他段落，自动触发 `baseHash` 409 校验 + 整行锚定三方合并并自动保存，保留原始 CRLF/LF 换行符。
+- **AI 协同防覆盖自动同步 + 改前自动备份时光机**：其他 Agent 修改 `.md` / `.tex` 或原位重画插图后 1.2s 内热刷新，并发编辑自动触发 `baseHash` 409 校验 + 整行锚定三方合并；每次检测到外部/AI 覆盖或 409 冲突前，后端**自动把您修改前的原版本钉选备份**至共享历史库（`~/.md-word-preview/history/`），AI 也可通过 MCP `create_snapshot` 主动拍改前快照；点击顶栏「历史」即可逐行 Diff 对比、复制全文或两步安全一键回退（恢复前也会自动备份当前版，绝不丢稿）。
 - **外挂插图与段落修改标签（不污染 `.md`）**：既可给插图打标，也可悬停任意正文/公式/三线表点击 `🏷 标记待改`，原地标注 `待修改 / 修改中 / 已定稿`、一键删除或复制统一改稿清单，独立存于 `~/.md-word-preview/figure-tags.json` 与 `block-tags.json`（带跨进程文件锁），多 IDE 与 MCP 实时同步。
 - **原生支持 Markdown（`.md`）与 LaTeX（`.tex`）双格式**：`.tex` 走独立无损行级解析器（`tex-parser.js`），原生识别 `\section`、`equation/align/gather` 自动编号、`figure`（支持无扩展名 `\includegraphics` 自动寻图）、`tabular` 三线表、`abstract`、`itemize/enumerate` 与 `\cite/\eqref`，零编译等待直出离线 `Cambria Math` 公式，且与插图/段落外挂标签、MCP 完全互通。
 - **跨平台真文档分页预览与 `.docx` 导出**：`.md` 在 Windows 优先本机 Microsoft Word COM、macOS / Linux 自动回退 `LibreOffice (soffice) + PyMuPDF`；`.tex` 支持本机 `XeLaTeX / pdfLaTeX`（强制 `-no-shell-escape` 安全编译）真 PDF 预览，无 TeX 套件时自动回退 `Pandoc (-f latex -t docx)` 并支持一键把 `.tex` 导出为排版好的 `.docx`。
@@ -57,10 +57,10 @@
 md-word-preview/
 ├── core/                      # 唯一共享本地服务与前端（零外部 npm 依赖）
 │   ├── server.mjs             # --port 0/3789 · --file · --data-dir · SSE /api/events
-│   ├── lib/                   # bridge · env · figure-tags · block-tags · runtime-registry
+│   ├── lib/                   # bridge · env · figure-tags · block-tags · history · runtime-registry
 │   ├── engine/                # render_word.py (Word COM / LibreOffice) · format_builder.py
-│   └── public/                # 仿 Word 纸面编辑器 + 离线 vendor/temml & vendor/katex
-├── mcp/server.mjs             # 零依赖标准 stdio MCP (open_in_preview / list_figure_tags / update_figure_tag / list_block_tags / update_block_tag)
+│   └── public/                # 仿 Word 纸面编辑器 + 历史时光机弹窗 + 离线 vendor/temml & vendor/katex
+├── mcp/server.mjs             # 零依赖标准 stdio MCP (open_in_preview / figure & block tags / create_snapshot / list_history)
 ├── adapters/
 │   ├── vscode-ext/            # 1 个 .vsix 通吃 VS Code / Cursor / Windsurf / Trae
 │   ├── cli-app/               # 零 Electron 系统 Edge/Chrome --app 无边框伴侣窗
@@ -135,7 +135,7 @@ A local-first Markdown-to-Word live paper editor & sidebar companion for **VS Co
 ### Key Features
 - **Offline Word-Grade Math Rendering**: Bundled offline `Temml 0.14.1` (native MathML) + automatic per-equation `KaTeX 0.16.22` fallback (`Cambria Math` on Windows; `STIX Two Math` / `KaTeX` on macOS & Linux).
 - **Visual-Only A4 Pagination & Lossless Block Editing**: Odd/even running headers, page numbers, wide-equation warnings, live preview caret, 4-layer auto-save, and safe 2-step delete — never modifies `.md` with layout markup.
-- **Conflict-Safe AI Co-Editing**: Auto-reloads external `.md` edits and in-place figure redraws within 1.2s; when you are actively editing another paragraph, `baseHash` 409 concurrency protection triggers whole-line 3-way merge & auto-save while preserving original CRLF/LF endings.
+- **Conflict-Safe AI Co-Editing & Pre-AI Auto-Backup Time-Machine**: Auto-reloads external `.md`/`.tex` edits and figure redraws within 1.2s with `baseHash` 409 protection + whole-line 3-way merge. Before any detected AI/external overwrite (or via MCP `create_snapshot`), your prior version is **automatically pinned into a content-addressed history vault** (`~/.md-word-preview/history/`), with side-by-side line diffing and 2-step safe restore (which also auto-backs up the current file before restoring).
 - **Out-of-Band Figure & Paragraph Modification Tags**: Annotate figures or hover any paragraph/equation/table to tag (`todo / doing / done`), one-click delete, or copy a unified AI revision prompt — stored in shared `~/.md-word-preview/figure-tags.json` & `block-tags.json` (with cross-process file locking) and synced live via SSE & MCP.
 - **Native Markdown (`.md`) & LaTeX (`.tex`) Editing**: Lossless line-level LaTeX block editor (`tex-parser.js`) supporting `\section`, auto-numbered `equation`/`align`/`gather`, extensionless `\includegraphics`, `booktabs` tables, `abstract`, lists, `\cite`/`\eqref`, and full out-of-band figure/paragraph tag + MCP parity with zero compile wait.
 - **Multi-Backend Real Document Preview & `.docx` Export**: Uses Microsoft Word COM on Windows and `LibreOffice + PyMuPDF` on macOS/Linux; for `.tex`, compiles native PDF safely via `XeLaTeX`/`pdfLaTeX` (`-no-shell-escape`) when installed or automatically falls back to `Pandoc (-f latex -t docx)` — enabling one-click `.tex` → `.docx` export.

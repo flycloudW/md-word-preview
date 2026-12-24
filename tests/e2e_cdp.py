@@ -278,7 +278,7 @@ def verify_tags_mcp_and_editing(cdp: CDP, data_dir: Path, work_dir: Path, base_u
         assert init_r["result"]["serverInfo"]["name"] == "md-word-preview-mcp", init_r
         tools_r = mcp.call("tools/list")
         tnames = [t["name"] for t in tools_r["result"]["tools"]]
-        assert set(tnames) == {"open_in_preview", "list_figure_tags", "update_figure_tag", "list_block_tags", "update_block_tag"}, tnames
+        assert set(tnames) == {"open_in_preview", "list_figure_tags", "update_figure_tag", "list_block_tags", "update_block_tag", "create_snapshot", "list_history"}, tnames
 
         list_r = mcp.call("tools/call", {"name": "list_figure_tags", "arguments": {"file_path": str(scratch_md)}})
         list_data = json.loads(list_r["result"]["content"][0]["text"])
@@ -357,7 +357,34 @@ def verify_tags_mcp_and_editing(cdp: CDP, data_dir: Path, work_dir: Path, base_u
     cdp.send("Page.reload")
     wait_for(cdp, "window.__E2E_MARK !== 2 && document.querySelectorAll('.paper-block').length === 3")
     assert "第二段已被AI更新" not in scratch_md.read_text(encoding="utf-8")
-    print("EDIT_MERGE_DELETE_PASSED")
+
+    # 4. Version History Modal: inspect auto-captured snapshots, manual snapshot, diff & 2-step restore
+    wait_for(cdp, "Number(document.getElementById('historyBadge').textContent || 0) >= 2")
+    cdp.eval("document.getElementById('btnHistory').click()")
+    wait_for(cdp, "!document.getElementById('historyModal').classList.contains('hidden') && document.querySelectorAll('#historyList .hist-item').length >= 2")
+    cdp.eval("""(() => {
+      document.getElementById('historyNoteInput').value = 'E2E 手动里程碑快照';
+      document.getElementById('btnTakeSnapshot').click();
+    })()""")
+    wait_for(cdp, "document.getElementById('historyList').innerText.includes('E2E 手动里程碑快照')")
+    # Select oldest (baseline) snapshot and switch compareMode -> current so diff shows hunks
+    cdp.eval("""(() => {
+      const items = document.querySelectorAll('#historyList .hist-item');
+      items[items.length - 1].click();
+      document.getElementById('btnDiffCurrent').click();
+    })()""")
+    wait_for(cdp, "document.querySelectorAll('#historyDiffBody .diff-line').length >= 2 && !document.getElementById('btnRestoreSnap').disabled")
+    time.sleep(0.25)
+    cdp.shot(SHOT_DIR / "05_history_modal.png")
+    # 2-step safe restore (no window.confirm) recovers the deleted 2nd paragraph!
+    cdp.eval("document.getElementById('btnRestoreSnap').click()")
+    wait_for(cdp, "document.getElementById('btnRestoreSnap').classList.contains('btn-danger-armed')")
+    cdp.eval("document.getElementById('btnRestoreSnap').click()")
+    wait_for(cdp, "document.body.innerText.includes('第二段用于测试两步删除') && document.querySelectorAll('.paper-block').length === 4")
+    assert "第二段用于测试两步删除" in scratch_md.read_text(encoding="utf-8")
+    cdp.eval("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))")
+    wait_for(cdp, "document.getElementById('historyModal').classList.contains('hidden')")
+    print("EDIT_MERGE_DELETE_HISTORY_PASSED")
 
 def verify_real_word_render(base_url: str, work_dir: Path):
     mini_md = work_dir / "render_mini.md"

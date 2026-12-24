@@ -13,5 +13,5 @@ Emit the one-click pill to open or toggle the side pane:
 `[Word 论文预览](sidecar://md-word-preview/word-preview/)`
 
 ## Shared cross-ADE state & MCP
-- State, custom presets, `figure-tags.json`, and `block-tags.json` are shared under `~/.md-word-preview` (configurable via `MD_WORD_PREVIEW_DATA_DIR`), so Antigravity, OpenAI Codex, VS Code, and Cursor stay automatically in sync without modifying `.md` files.
-- Agents can call all 5 MCP tools (`open_in_preview`, `list_figure_tags`, `update_figure_tag`, `list_block_tags`, `update_block_tag`) to switch chapters or read/update figure and paragraph revision tags in real time.
+- State, custom presets, `figure-tags.json`, `block-tags.json`, and the `history/` pre-AI snapshot vault are shared under `~/.md-word-preview` (configurable via `MD_WORD_PREVIEW_DATA_DIR`), so Antigravity, OpenAI Codex, VS Code, and Cursor stay automatically in sync without modifying `.md` or `.tex` files.
+- Agents can call all 7 MCP tools (`open_in_preview`, `list_figure_tags`, `update_figure_tag`, `list_block_tags`, `update_block_tag`, `create_snapshot`, `list_history`) to switch chapters, back up files before AI edits (`source="pre_ai"`), or read/update figure and paragraph revision tags in real time.

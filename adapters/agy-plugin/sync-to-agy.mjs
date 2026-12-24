@@ -11,7 +11,7 @@ const CORE_SRC = join(REPO_ROOT, 'core');
 const TARGET_PLUGIN = join(homedir(), '.gemini', 'config', 'plugins', 'md-word-preview');
 const DATA_DIR = resolveDataDir();
 const APPLY = process.argv.includes('--apply');
-const SKIP = new Set(['__pycache__', 'cache', 'node_modules', '.git', 'state.json', 'figure-tags.json', 'block-tags.json', 'runtime.json']);
+const SKIP = new Set(['__pycache__', 'cache', 'history', 'node_modules', '.git', 'state.json', 'figure-tags.json', 'block-tags.json', 'runtime.json']);
 
 function makeFilter(baseDir) {
   return (src) => {
@@ -60,6 +60,12 @@ function migrateLegacyData() {
     if (existsSync(src) && mergeTagJsonFiles(src, dst)) {
       console.log(`[sync-to-agy] migrated/merged ${fname} -> ${dst}`);
     }
+  }
+  const oldHistory = join(oldSidecar, 'history');
+  if (existsSync(oldHistory)) {
+    const dstHistory = join(DATA_DIR, 'history');
+    cpSync(oldHistory, dstHistory, { recursive: true, force: false, errorOnExist: false });
+    console.log(`[sync-to-agy] migrated history vault -> ${dstHistory}`);
   }
   const oldPresets = join(oldSidecar, 'presets');
   if (existsSync(oldPresets)) {

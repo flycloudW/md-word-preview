@@ -25,6 +25,7 @@ export function resolveDataPaths(dataDir) {
     statePath: join(root, 'state.json'),
     figureTagsPath: join(root, 'figure-tags.json'),
     blockTagsPath: join(root, 'block-tags.json'),
+    historyDir: join(root, 'history'),
     runtimePath: join(root, 'runtime.json'),
   };
 }

@@ -165,6 +165,7 @@
   }
 
   let paperEditor = null;
+  let historyPanel = null;
 
   async function fetchPaperAssetUrl(url) {
     const resp = await getFetcher()(url, { method: 'GET' });
@@ -329,6 +330,7 @@
     state.contentHash = data.contentHash || '';
     state.assetsStamp = data.assetsStamp || '';
     state.tagsStamp = data.tagsStamp || '';
+    if (historyPanel && data.historyCount !== undefined) historyPanel.updateBadge(data.historyCount);
     if (data.bootId) state.bootId = data.bootId;
     if (data.assetVersion) state.assetVersion = data.assetVersion;
     state.dirty = recovered;
@@ -418,6 +420,7 @@
           });
         } catch (err) {
           if (err.status === 409 && err.data && err.data.conflict && typeof err.data.diskContent === 'string') {
+            if (historyPanel && err.data.historyCount !== undefined) historyPanel.updateBadge(err.data.historyCount);
             const m = tryThreeWayMerge(lastSavedContent, contentToSave, err.data.diskContent);
             if (m.ok) {
               finalContent = m.merged;
@@ -440,6 +443,7 @@
         conflictForceArmedUntil = 0;
         state.mtimeMs = data.mtimeMs;
         state.contentHash = data.contentHash || state.contentHash;
+        if (historyPanel && data.historyCount !== undefined) historyPanel.updateBadge(data.historyCount);
         if (data.assetsStamp) {
           const imgChanged = Boolean(state.assetsStamp && data.assetsStamp !== state.assetsStamp);
           state.assetsStamp = data.assetsStamp;
@@ -636,6 +640,8 @@
 
       if (!state.autoRefresh || !state.filePath || !st.exists) return;
 
+      if (historyPanel && st.historyCount !== undefined) historyPanel.updateBadge(st.historyCount);
+
       if (st.tagsStamp !== undefined && st.tagsStamp !== state.tagsStamp) {
         state.tagsStamp = st.tagsStamp;
         loadFigureTagsForFile(state.filePath, mySeq).catch(() => {});
@@ -657,6 +663,10 @@
           state.contentHash = f.contentHash || '';
           state.assetsStamp = f.assetsStamp || state.assetsStamp;
           state.tagsStamp = f.tagsStamp || state.tagsStamp;
+          if (historyPanel && f.historyCount !== undefined) {
+            historyPanel.updateBadge(f.historyCount);
+            if (historyPanel.isOpen && historyPanel.isOpen()) historyPanel.reload().catch(() => {});
+          }
           lastSavedContent = f.content;
           lastConflictDiskHash = '';
           clearShadowDraft();
@@ -886,6 +896,7 @@
     $('btnModePreview').onclick = () => { if (paperEditor && paperEditor.isEditing()) paperEditor.commitActive(false); renderPreview(false); };
     $('btnForceRender').onclick = () => renderPreview(true);
     $('btnSave').onclick = () => saveFile().catch((e) => toast(e.message, true));
+    if ($('btnHistory')) $('btnHistory').onclick = () => historyPanel && historyPanel.open();
     $('btnExportDocx').onclick = () => doExport(false);
     $('btnOpenWord').onclick = () => doExport(true);
 
@@ -953,6 +964,7 @@
       } else if (e.key === 'Escape') {
         $('fileModal').classList.add('hidden');
         $('formatModal').classList.add('hidden');
+        if (historyPanel) historyPanel.close();
         if (paperEditor && paperEditor.closeTagEditors) paperEditor.closeTagEditors();
       }
     });
@@ -1307,6 +1319,14 @@
       es.addEventListener('block-tags-updated', () => {
         if (state.filePath) loadBlockTagsForFile(state.filePath).catch(() => {});
       });
+      es.addEventListener('history-updated', (ev) => {
+        try {
+          const payload = JSON.parse(ev.data || '{}');
+          if (!state.filePath || !payload.path || !isSameFilePath(payload.path, state.filePath)) return;
+          if (historyPanel && payload.count !== undefined) historyPanel.updateBadge(payload.count);
+          if (historyPanel && historyPanel.isOpen && historyPanel.isOpen()) historyPanel.reload().catch(() => {});
+        } catch {}
+      });
     } catch {}
   }
 
@@ -1355,6 +1375,32 @@
         onCopyPrompt: async (promptTxt, count) => {
           const ok = await copyTextSafe(promptTxt);
           toast(ok ? `已复制 ${count} 处待改标注清单，可直接粘贴到 AI 对话` : '复制失败，请检查剪贴板权限', !ok);
+        },
+      });
+    }
+    if (window.HistoryPanel) {
+      historyPanel = window.HistoryPanel.createHistoryPanel({
+        api,
+        toast,
+        copyText: copyTextSafe,
+        getFilePath: () => state.filePath,
+        ensureSaved: () => (state.dirty ? saveFile({ silent: true, keepEditing: false }) : Promise.resolve(true)),
+        onRestored: (res) => {
+          state.mtimeMs = res.mtimeMs;
+          state.eol = String(res.content || '').includes('\r\n') ? '\r\n' : '\n';
+          state.contentHash = res.contentHash || '';
+          state.assetsStamp = res.assetsStamp || state.assetsStamp;
+          if (res.historyCount !== undefined) historyPanel.updateBadge(res.historyCount);
+          lastSavedContent = res.content;
+          lastConflictDiskHash = '';
+          state.dirty = false;
+          clearShadowDraft();
+          $('mdEditor').value = res.content;
+          if (paperEditor) {
+            paperEditor.syncFromSource(res.content, { nextPath: state.filePath, preset: getActivePreset(), highlightChanges: true });
+          }
+          updateMeta();
+          if (state.mode === 'preview') renderPreview(false);
         },
       });
     }

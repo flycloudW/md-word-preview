@@ -73,6 +73,11 @@
           <button id="btnSave" class="icon-btn" title="保存原文件 (Ctrl+S)">
             <svg class="ic" viewBox="0 0 24 24"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
           </button>
+          <button id="btnHistory" class="btn btn-soft btn-sm hist-trigger" title="版本历史与 AI 修改前自动备份（查看差异并一键回退）">
+            <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><polyline points="3 3 3 8 8 8"/><polyline points="12 7 12 12 15 14"/></svg>
+            <span>历史</span>
+            <span id="historyBadge" class="hist-badge hidden">0</span>
+          </button>
           <button id="btnExportDocx" class="icon-btn" title="导出 .docx 到同目录">
             <svg class="ic" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
           </button>
@@ -259,10 +264,47 @@
     </div>
   </div>
 
+  <!-- Version History Modal -->
+  <div id="historyModal" class="modal hidden">
+    <div class="modal-card modal-xl">
+      <div class="modal-head">
+        <div>
+          <h3>版本历史与 AI 改前备份 · <span id="historyFileTitle"></span></h3>
+          <p class="modal-sub">AI 或外部修改前自动保存你的原版本；恢复任意历史前也会自动备份当前版，绝不丢稿</p>
+        </div>
+        <button class="icon-btn" data-close="historyModal" title="关闭">
+          <svg class="ic" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="hist-toolbar">
+        <input id="historyNoteInput" class="field" placeholder="给当前版本写句备注（可选，如：改完第二章公式）" />
+        <button id="btnTakeSnapshot" class="btn btn-primary btn-sm">立即拍快照</button>
+      </div>
+      <div class="hist-layout">
+        <div id="historyList" class="hist-list"></div>
+        <div class="hist-diff-pane">
+          <div class="hist-diff-head">
+            <div class="hist-diff-tabs">
+              <button id="btnDiffPrev" class="tab-btn active" type="button">相对上一版改动</button>
+              <button id="btnDiffCurrent" class="tab-btn" type="button">与当前文件对比</button>
+            </div>
+            <span id="historyDiffMeta" class="hist-diff-meta"></span>
+          </div>
+          <div id="historyDiffBody" class="hist-diff-body"></div>
+          <div class="hist-diff-foot">
+            <button id="btnCopySnapText" class="btn btn-soft btn-sm" type="button" disabled>复制该版全文</button>
+            <button id="btnRestoreSnap" class="btn btn-primary btn-sm" type="button" disabled>恢复此版本</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <script src="/vendor/temml/temml.min.js"></script>
   <script src="/vendor/katex/katex.min.js"></script>
   <script src="/tex-parser.js"></script>
   <script src="/paper-editor.js"></script>
+  <script src="/history-panel.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

@@ -7,6 +7,7 @@ import { listBlockTags, upsertBlockTag } from './lib/block-tags.mjs';
 import { createBridge, extractMarkdownImageRefs, resolveResourceCandidate } from './lib/bridge.mjs';
 import { PUBLIC_DIR, atomicWriteFileSync, isEntrypoint, normalizeConnectHost } from './lib/env.mjs';
 import { assertTextPath, cleanAssetRelPath, listFigureTags, upsertFigureTag } from './lib/figure-tags.mjs';
+import { createHistoryStore } from './lib/history.mjs';
 import { clearRuntimeInfo, writeRuntimeInfo } from './lib/runtime-registry.mjs';
 
 const STATIC_FILES = {
@@ -15,6 +16,7 @@ const STATIC_FILES = {
   '/styles.css': { file: 'styles.css', type: 'text/css; charset=utf-8' },
   '/tex-parser.js': { file: 'tex-parser.js', type: 'application/javascript; charset=utf-8' },
   '/paper-editor.js': { file: 'paper-editor.js', type: 'application/javascript; charset=utf-8' },
+  '/history-panel.js': { file: 'history-panel.js', type: 'application/javascript; charset=utf-8' },
   '/app.js': { file: 'app.js', type: 'application/javascript; charset=utf-8' },
 };
 
@@ -25,7 +27,7 @@ const ASSET_MIME = {
   '.css': 'text/css; charset=utf-8', '.woff2': 'font/woff2', '.woff': 'font/woff', '.ttf': 'font/ttf',
 };
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.bmp']);
-const WATCHED_UI_FILES = ['index.html', 'styles.css', 'tex-parser.js', 'paper-editor.js', 'app.js'].map((f) => join(PUBLIC_DIR, f));
+const WATCHED_UI_FILES = ['index.html', 'styles.css', 'tex-parser.js', 'paper-editor.js', 'history-panel.js', 'app.js'].map((f) => join(PUBLIC_DIR, f));
 
 function sha1Hex(data) {
   return createHash('sha1').update(data).digest('hex');
@@ -226,6 +228,7 @@ export async function startServer(options = {}) {
     renderBackend: options.renderBackend,
   });
   await bridge.ensureInit();
+  const history = createHistoryStore(bridge.paths.historyDir);
   const dataDirReal = (() => { try { return realpathSync(bridge.paths.dataDir); } catch { return resolve(bridge.paths.dataDir); } })();
   function assertUserTextPath(p) {
     const abs = assertTextPath(p);
@@ -314,10 +317,13 @@ export async function startServer(options = {}) {
       if (!existsSync(abs)) return sendJson(res, 404, { ok: false, error: `文件不存在: ${abs}` });
       const content = readFileSync(abs, 'utf8');
       const st = statSync(abs);
+      const contentHash = sha1Hex(content);
+      history.onFileObserved(abs, content, contentHash, { inFlightSaves });
       bridge.saveState({ lastFile: abs });
       return sendJson(res, 200, {
         ok: true, path: abs, content, mtimeMs: st.mtimeMs, size: st.size,
-        contentHash: sha1Hex(content),
+        contentHash,
+        historyCount: history.getHistoryCount(abs),
         assetsStamp: computeAssetsStamp(abs, content),
         tagsStamp: computeTagsStamp(bridge.paths.figureTagsPath, bridge.paths.blockTagsPath),
         assetVersion: computeUiAssetVersion(),
@@ -332,9 +338,12 @@ export async function startServer(options = {}) {
       }
       const content = readFileSync(abs, 'utf8');
       const st = statSync(abs);
+      const contentHash = sha1Hex(content);
+      history.onFileObserved(abs, content, contentHash, { inFlightSaves });
       return sendJson(res, 200, {
         ok: true, exists: true, mtimeMs: st.mtimeMs, size: st.size,
-        contentHash: sha1Hex(content),
+        contentHash,
+        historyCount: history.getHistoryCount(abs),
         assetsStamp: computeAssetsStamp(abs, content),
         tagsStamp: computeTagsStamp(bridge.paths.figureTagsPath, bridge.paths.blockTagsPath),
         assetVersion: computeUiAssetVersion(),
@@ -356,26 +365,31 @@ export async function startServer(options = {}) {
       const nextContent = body.content;
       inFlightSaves++;
       try {
+        const prevDiskContent = existsSync(abs) ? readFileSync(abs, 'utf8') : null;
         if (body.baseHash && !body.force) {
-          if (!existsSync(abs)) {
+          if (prevDiskContent === null) {
             return sendJson(res, 409, { ok: false, conflict: true, error: '目标文件已在磁盘上被删除', path: abs, diskContent: '', diskHash: '' });
           }
-          const diskContent = readFileSync(abs, 'utf8');
-          const diskHash = sha1Hex(diskContent);
-          if (diskHash !== body.baseHash && diskContent !== nextContent) {
+          const diskHash = sha1Hex(prevDiskContent);
+          if (diskHash !== body.baseHash && prevDiskContent !== nextContent) {
+            history.onFileObserved(abs, prevDiskContent, diskHash, { inFlightSaves: 0 });
             const dst = statSync(abs);
             return sendJson(res, 409, {
               ok: false, conflict: true, error: '磁盘文件已被外部或 AI 更新',
-              path: abs, diskContent, diskHash, mtimeMs: dst.mtimeMs, size: dst.size,
+              path: abs, diskContent: prevDiskContent, diskHash, mtimeMs: dst.mtimeMs, size: dst.size,
+              historyCount: history.getHistoryCount(abs),
             });
           }
         }
         atomicWriteFileSync(abs, nextContent, 'utf8');
+        const nextHash = sha1Hex(nextContent);
+        history.onUserSave(abs, prevDiskContent, nextContent, nextHash);
         const st = statSync(abs);
         bridge.saveState({ lastFile: abs });
         return sendJson(res, 200, {
           ok: true, path: abs, mtimeMs: st.mtimeMs, size: st.size,
-          contentHash: sha1Hex(nextContent),
+          contentHash: nextHash,
+          historyCount: history.getHistoryCount(abs),
           assetsStamp: computeAssetsStamp(abs, nextContent),
         });
       } finally {
@@ -387,18 +401,20 @@ export async function startServer(options = {}) {
       const body = await readJson(req, 10 * 1024 * 1024);
       const abs = assertUserTextPath(body.path);
       if (typeof body.content === 'string' && body.saveBeforeRender) {
-        if (body.baseHash && existsSync(abs)) {
-          const diskContent = readFileSync(abs, 'utf8');
-          const diskHash = sha1Hex(diskContent);
-          if (diskHash !== body.baseHash && diskContent !== body.content) {
+        const prevDisk = existsSync(abs) ? readFileSync(abs, 'utf8') : null;
+        if (body.baseHash && prevDisk !== null) {
+          const diskHash = sha1Hex(prevDisk);
+          if (diskHash !== body.baseHash && prevDisk !== body.content) {
+            history.onFileObserved(abs, prevDisk, diskHash, { inFlightSaves: 0 });
             const dst = statSync(abs);
             return sendJson(res, 409, {
               ok: false, conflict: true, error: '渲染前检测到磁盘文件已被外部更新',
-              path: abs, diskContent, diskHash, mtimeMs: dst.mtimeMs, size: dst.size,
+              path: abs, diskContent: prevDisk, diskHash, mtimeMs: dst.mtimeMs, size: dst.size,
             });
           }
         }
         atomicWriteFileSync(abs, body.content, 'utf8');
+        history.onUserSave(abs, prevDisk, body.content, sha1Hex(body.content));
       }
       const presetId = body.presetId || bridge.loadState().lastPresetId || 'cn-thesis';
       const dpi = Math.max(72, Math.min(600, Math.round(Number(body.dpi) || 150)));
@@ -447,18 +463,20 @@ export async function startServer(options = {}) {
       const body = await readJson(req, 10 * 1024 * 1024);
       const abs = assertUserTextPath(body.path);
       if (typeof body.content === 'string' && body.saveBeforeExport) {
-        if (body.baseHash && existsSync(abs)) {
-          const diskContent = readFileSync(abs, 'utf8');
-          const diskHash = sha1Hex(diskContent);
-          if (diskHash !== body.baseHash && diskContent !== body.content) {
+        const prevDisk = existsSync(abs) ? readFileSync(abs, 'utf8') : null;
+        if (body.baseHash && prevDisk !== null) {
+          const diskHash = sha1Hex(prevDisk);
+          if (diskHash !== body.baseHash && prevDisk !== body.content) {
+            history.onFileObserved(abs, prevDisk, diskHash, { inFlightSaves: 0 });
             const dst = statSync(abs);
             return sendJson(res, 409, {
               ok: false, conflict: true, error: '导出前检测到磁盘文件已被外部更新',
-              path: abs, diskContent, diskHash, mtimeMs: dst.mtimeMs, size: dst.size,
+              path: abs, diskContent: prevDisk, diskHash, mtimeMs: dst.mtimeMs, size: dst.size,
             });
           }
         }
         atomicWriteFileSync(abs, body.content, 'utf8');
+        history.onUserSave(abs, prevDisk, body.content, sha1Hex(body.content));
       }
       const result = await bridge.exportDocxFile({
         mdPath: abs,
@@ -523,6 +541,50 @@ export async function startServer(options = {}) {
       const tagsStamp = computeTagsStamp(bridge.paths.figureTagsPath, bridge.paths.blockTagsPath);
       broadcast('block-tags-updated', { mdPath: body.mdPath || '', key: out.key, anchor: out.tag ? out.tag.anchor : (body.anchor || ''), tag: out.tag, tagsStamp, ts: Date.now() });
       return sendJson(res, 200, { ok: true, tagsStamp, ...out });
+    }
+
+    if (method === 'GET' && p === '/api/history') {
+      const abs = assertUserTextPath(url.searchParams.get('path'));
+      return sendJson(res, 200, { ok: true, ...history.listHistory(abs) });
+    }
+
+    if (method === 'GET' && p === '/api/history/diff') {
+      const abs = assertUserTextPath(url.searchParams.get('path'));
+      const id = String(url.searchParams.get('id') || '').trim();
+      const compare = String(url.searchParams.get('compare') || 'prev').trim();
+      return sendJson(res, 200, { ok: true, ...history.getSnapshotDiff(abs, id, compare) });
+    }
+
+    if (method === 'POST' && p === '/api/history/snapshot') {
+      const body = await readJson(req);
+      const abs = assertUserTextPath(body.path);
+      const out = history.createSnapshot(abs, {
+        source: String(body.source || 'manual'),
+        label: String(body.label || ''),
+        note: String(body.note || ''),
+      });
+      const hist = history.listHistory(abs);
+      broadcast('history-updated', { path: abs, count: hist.count, source: out.entry?.source || 'manual', ts: Date.now() });
+      return sendJson(res, 200, { ok: true, ...out, history: hist });
+    }
+
+    if (method === 'POST' && p === '/api/history/restore') {
+      const body = await readJson(req);
+      const abs = assertUserTextPath(body.path);
+      const id = String(body.id || '').trim();
+      inFlightSaves++;
+      try {
+        const out = history.restoreSnapshot(abs, id);
+        const st = statSync(abs);
+        broadcast('history-updated', { path: abs, count: out.count, source: 'restore', ts: Date.now() });
+        return sendJson(res, 200, {
+          ok: true, path: abs, content: out.content, contentHash: out.contentHash,
+          mtimeMs: st.mtimeMs, size: st.size, historyCount: out.count,
+          assetsStamp: computeAssetsStamp(abs, out.content),
+        });
+      } finally {
+        inFlightSaves = Math.max(0, inFlightSaves - 1);
+      }
     }
 
     if (method === 'POST' && p === '/api/state') {
