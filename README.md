@@ -1,91 +1,122 @@
 # md-word-preview
 
-**Language / 语言**: **English** | [简体中文](./README.zh-CN.md)
+**语言 / Language**: [简体中文](#简体中文) · [English](#english)
 
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-crimson.svg)](./LICENSE)
 [![Node.js >= 18.17](https://img.shields.io/badge/Node.js-%3E%3D18.17-339933.svg)](https://nodejs.org/)
-[![Cross-Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-blue.svg)](#cross-platform-requirements)
+[![Cross-Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-blue.svg)](#跨平台依赖说明)
 
-> **Cross-platform, multi-ADE Markdown-to-Word live paper editor & sidebar companion** (**1 shared core + 3 thin adapters + zero-dependency stdio MCP**) for **VS Code, Cursor, Windsurf, Trae, OpenAI Codex, Antigravity, and standalone terminals**.
+> **跨平台、多 ADE 通用的本地 Markdown 仿 Word 实时论文侧栏编辑器**（1 个共享核心 + 3 个薄壳 + 零依赖标准 MCP）
+>
+> **Cross-platform, multi-ADE Markdown-to-Word live paper editor & sidebar companion** (1 shared core + 3 thin adapters + zero-dep stdio MCP)
 
-## Key Features
-- **Offline Word-Grade Math Rendering**: Bundled offline `Temml 0.14.1` (native MathML) + automatic per-equation `KaTeX 0.16.22` fallback. Uses `Cambria Math` on Windows and gracefully falls back to `STIX Two Math` / `KaTeX` on macOS & Linux for crisp curly-brace systems and integrals.
-- **Visual-Only A4 Pagination & Lossless Block Editing**: Odd/even running headers, page numbers, wide-equation detector, live preview caret, 4-layer auto-save, and safe 2-step delete — never pollutes `.md` source files.
-- **Conflict-Safe AI Co-Editing**: Automatically hot-reloads external `.md` edits and in-place figure redraws within 1.2s; when you are actively editing another block, `baseHash` 409 concurrency protection triggers whole-line 3-way merge & auto-save while preserving original CRLF/LF endings.
-- **Out-of-Band Figure Modification Tags**: Mark figures inline as `todo / doing / done`, add revision notes, one-click delete tags, or copy revision prompts — stored in shared `~/.md-word-preview/figure-tags.json` (with cross-process file locking), synced live across IDEs & MCP without touching `.md`.
-- **Dual-Backend Real Document Preview & `.docx` Export**: Uses local Microsoft Word COM on Windows and automatically falls back to `LibreOffice (soffice) + PyMuPDF` on macOS & Linux, with image-aware render cache invalidation.
+---
 
-## Architecture
+## 简体中文
+
+支持 **VS Code、Cursor、Windsurf、Trae、OpenAI Codex、Antigravity 与独立伴侣窗**，一套本地服务 + 同一份共享数据，在所有 IDE / Agent 中无缝并行编辑论文。
+
+### 核心特性
+- **离线 Cambria Math 级公式排版**：内置离线 `Temml 0.14.1`（原生 MathML）+ `KaTeX 0.16.22` 单条自动兜底，Windows 优先 `Cambria Math`，macOS / Linux 自动回退 `STIX Two Math` / `KaTeX`，毫秒级渲染大括号方程组与多重积分。
+- **纯视觉 A4 分页 + 无损行级块编辑**：奇偶页眉、底部页码、偏宽公式检测、实时排版蓝线光标、4 层自动保存与两步安全删除（绝不向 `.md` 写入分页符或脏标记）。
+- **AI 协同防覆盖自动同步**：其他 Agent 修改 `.md` 或原位重画插图后 1.2s 内热刷新；若您同时在编辑其他段落，自动触发 `baseHash` 409 校验 + 整行锚定三方合并并自动保存，保留原始 CRLF/LF 换行符。
+- **外挂图片修改标签（不污染 `.md`）**：原地标注 `待修改 / 修改中 / 已定稿`、一键删除标签、复制改图提示词，独立存于 `~/.md-word-preview/figure-tags.json`（带跨进程文件锁），多 IDE 与 MCP 实时同步。
+- **跨平台真文档分页预览与 `.docx` 导出**：Windows 优先本机 Microsoft Word COM，macOS / Linux 自动回退 `LibreOffice (soffice) + PyMuPDF`，插图变更自动失效渲染缓存。
+
+### 架构总览
 ```text
 md-word-preview/
-├── core/                      # Shared local server & offline web UI (zero npm runtime deps)
+├── core/                      # 唯一共享本地服务与前端（零外部 npm 依赖）
 │   ├── server.mjs             # --port 0/3789 · --file · --data-dir · SSE /api/events
 │   ├── lib/                   # bridge · env · figure-tags · runtime-registry
 │   ├── engine/                # render_word.py (Word COM / LibreOffice) · format_builder.py
-│   └── public/                # Paper block editor + offline vendor/temml & vendor/katex
-├── mcp/server.mjs             # Zero-dep stdio MCP (open_in_preview / list_figure_tags / update_figure_tag)
+│   └── public/                # 仿 Word 纸面编辑器 + 离线 vendor/temml & vendor/katex
+├── mcp/server.mjs             # 零依赖标准 stdio MCP (open_in_preview / list_figure_tags / update_figure_tag)
 ├── adapters/
-│   ├── vscode-ext/            # Single .vsix for VS Code / Cursor / Windsurf / Trae
-│   ├── cli-app/               # Zero-Electron Edge/Chrome --app frameless companion window
-│   ├── codex-skill/           # Codex Desktop App in-app browser sidebar skill
-│   └── agy-plugin/            # Antigravity native aux-pane thin wrapper
-└── tests/                     # 3-OS composite stress suite + headless Chromium CDP E2E suite
+│   ├── vscode-ext/            # 1 个 .vsix 通吃 VS Code / Cursor / Windsurf / Trae
+│   ├── cli-app/               # 零 Electron 系统 Edge/Chrome --app 无边框伴侣窗
+│   ├── codex-skill/           # Codex 桌面端内置浏览器侧栏联动技能
+│   └── agy-plugin/            # Antigravity 原生右侧栏薄壳
+└── tests/                     # 跨三平台复合测试套件 + 无头浏览器 CDP 端到端回归
 ```
 
-## Cross-Platform Requirements
-- **Paper Edit Mode (math, visual A4 pagination, auto-save, figure tags, MCP)**: **Node.js ≥ 18.17** only (zero Python/Office requirements).
+### 跨平台依赖说明
+- **纸面编辑模式（公式、分页、自动保存、图片标签、MCP 联动）**：仅需 **Node.js ≥ 18.17**（零 Python / Office 依赖，三平台开箱即用）。
+- **真文档分页预览 / `.docx` 导出（可选）**：Python 3.10+（`lxml`、`pymupdf`）+ `Pandoc`，以及 Windows 本机 Microsoft Word 或 macOS / Linux `LibreOffice`。
+
+### 快速上手（按软件选对应薄壳）
+
+1. **VS Code / Cursor / Windsurf / Trae（单文件 `.vsix`）**：
+   ```bash
+   npm run build:vsix
+   code --install-extension dist/md-word-preview-2.0.0.vsix
+   # 或在 Cursor / Windsurf / Trae 扩展面板选择 "Install from VSIX..."
+   ```
+   安装后在活动栏打开 **Word 论文预览** 并拖入右侧 **Secondary Side Bar（辅助侧栏）** 常驻，支持自动跟随当前 `.md` 文件。
+
+2. **OpenAI Codex（桌面端内置浏览器侧栏 + MCP）**：
+   - 在 `~/.codex/config.toml` 注册 MCP（`MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW = "1"` 避免弹外部窗，直接嵌进 Codex 内置 `@browser` 侧栏）：
+   ```toml
+   [mcp_servers.md-word-preview]
+   type = "stdio"
+   command = "node"
+   args = ["<path-to-repo>/mcp/server.mjs"]
+   cwd = "<path-to-repo>"
+
+   [mcp_servers.md-word-preview.env]
+   MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW = "1"
+   ```
+   - 可选：将 `adapters/codex-skill/SKILL.md` 复制到 `~/.codex/skills/md-word-preview/SKILL.md`。
+   - 或在 Codex 内置终端跑 `node core/server.mjs --port 3789`，再于 Codex 右侧内置浏览器打开 `http://127.0.0.1:3789`。
+
+3. **Antigravity（原生右侧栏插件）**：
+   - 解压 Release 中的 `md-word-preview-agy-plugin.zip` 到 `~/.gemini/config/plugins/`，或运行 `node adapters/agy-plugin/sync-to-agy.mjs --apply`。
+
+4. **独立无边框伴侣窗（任意终端）**：
+   ```bash
+   node adapters/cli-app/index.mjs path/to/chapter.md
+   ```
+
+### 常用环境变量与本地测试
+- `MD_WORD_PREVIEW_DATA_DIR`：共享数据目录（默认 `~/.md-word-preview`）
+- `MD_WORD_PREVIEW_PYTHON` / `MD_WORD_PREVIEW_RENDER_BACKEND`（`auto`/`word`/`libreoffice`） / `MD_WORD_PREVIEW_SOFFICE`
+- 测试命令：`npm run test:check` · `npm run build:vsix` · `npm run test:composite` · `python tests/e2e_cdp.py`
+
+### 开源许可
+采用 **[MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE)**（`LicenseRef-MITNC-1.0`）：允许全球独立开发者、学者与非排除机构自由使用、修改、分发和商用；明确排除 Anthropic, PBC 及其关联方与 Claude 系列模型/爬虫的任何授权。第三方离线公式库声明见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。
+
+---
+
+## English
+
+A local-first Markdown-to-Word live paper editor & sidebar companion for **VS Code, Cursor, Windsurf, Trae, OpenAI Codex, Antigravity, and standalone terminals** — powered by one shared local server and one shared data directory (`~/.md-word-preview`).
+
+### Key Features
+- **Offline Word-Grade Math Rendering**: Bundled offline `Temml 0.14.1` (native MathML) + automatic per-equation `KaTeX 0.16.22` fallback (`Cambria Math` on Windows; `STIX Two Math` / `KaTeX` on macOS & Linux).
+- **Visual-Only A4 Pagination & Lossless Block Editing**: Odd/even running headers, page numbers, wide-equation warnings, live preview caret, 4-layer auto-save, and safe 2-step delete — never modifies `.md` with layout markup.
+- **Conflict-Safe AI Co-Editing**: Auto-reloads external `.md` edits and in-place figure redraws within 1.2s; when you are actively editing another paragraph, `baseHash` 409 concurrency protection triggers whole-line 3-way merge & auto-save while preserving original CRLF/LF endings.
+- **Out-of-Band Figure Modification Tags**: Annotate figures inline (`todo / doing / done`), one-click delete tags, or copy revision prompts — stored in shared `~/.md-word-preview/figure-tags.json` (with cross-process file locking) and synced live via SSE & MCP.
+- **Dual-Backend Real Document Preview & `.docx` Export**: Uses Microsoft Word COM on Windows and automatically falls back to `LibreOffice (soffice) + PyMuPDF` on macOS & Linux, with image-aware render cache invalidation.
+
+### Requirements
+- **Paper Edit Mode (math, visual A4 pagination, auto-save, figure tags, MCP)**: **Node.js ≥ 18.17** only (zero npm runtime deps, zero Python/Office needed).
 - **Real Document Preview / `.docx` Export (optional)**: Python 3.10+ (`lxml`, `pymupdf`) + `Pandoc`, plus Microsoft Word (Windows) or `LibreOffice` (macOS / Linux).
 
-## Quick Start
+### Quick Start
+1. **VS Code / Cursor / Windsurf / Trae (`.vsix`)**:
+   ```bash
+   npm run build:vsix
+   code --install-extension dist/md-word-preview-2.0.0.vsix
+   ```
+   Open **Word 论文预览** in the Activity Bar and drag it into the **Secondary Side Bar** (auto-follows active `.md` files).
+2. **OpenAI Codex (In-App Browser Side Pane + MCP)**:
+   Register `mcp/server.mjs` in `~/.codex/config.toml` with `MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW = "1"` (see config snippet above) and optionally copy `adapters/codex-skill/SKILL.md` to `~/.codex/skills/md-word-preview/SKILL.md`, or run `node core/server.mjs --port 3789` and open `http://127.0.0.1:3789` in Codex's right-side Browser pane.
+3. **Antigravity**: Unzip `md-word-preview-agy-plugin.zip` into `~/.gemini/config/plugins/` or run `node adapters/agy-plugin/sync-to-agy.mjs --apply`.
+4. **Standalone Frameless Companion**: `node adapters/cli-app/index.mjs path/to/chapter.md`
 
-### 1. VS Code / Cursor / Windsurf / Trae (Standalone `.vsix`)
-```bash
-npm run build:vsix
-code --install-extension dist/md-word-preview-2.0.0.vsix
-# Or choose "Install from VSIX..." in Cursor / Windsurf / Trae
-```
-Open **Word 论文预览** in the Activity Bar and drag the view into the **Secondary Side Bar** (or click the Markdown editor title icon) with automatic active-file following.
+### Testing & Environment
+- Env vars: `MD_WORD_PREVIEW_DATA_DIR`, `MD_WORD_PREVIEW_PYTHON`, `MD_WORD_PREVIEW_RENDER_BACKEND` (`auto`/`word`/`libreoffice`), `MD_WORD_PREVIEW_SOFFICE`.
+- Tests: `npm run test:check` · `npm run build:vsix` · `npm run test:composite` · `python tests/e2e_cdp.py`.
 
-### 2. OpenAI Codex (In-App Browser Side Pane + MCP)
-1. Register the MCP server in `~/.codex/config.toml` (setting `MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW = "1"` keeps the UI inside Codex's built-in `@browser` side pane instead of spawning an external browser window):
-```toml
-[mcp_servers.md-word-preview]
-type = "stdio"
-command = "node"
-args = ["<path-to-repo>/mcp/server.mjs"]
-cwd = "<path-to-repo>"
-
-[mcp_servers.md-word-preview.env]
-MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW = "1"
-```
-2. Optional: copy `adapters/codex-skill/SKILL.md` to `~/.codex/skills/md-word-preview/SKILL.md`.
-3. Or start `node core/server.mjs --port 3789` in Codex's built-in terminal and open `http://127.0.0.1:3789` in Codex's right-side Browser pane.
-
-### 3. Antigravity (Native Aux-Pane Plugin)
-Unzip `md-word-preview-agy-plugin.zip` from Releases into `~/.gemini/config/plugins/`, or sync from the repo:
-```bash
-node adapters/agy-plugin/sync-to-agy.mjs          # dry-run preview
-node adapters/agy-plugin/sync-to-agy.mjs --apply  # backup & sync
-```
-
-### 4. Standalone Frameless Companion Window (Any Terminal)
-```bash
-node adapters/cli-app/index.mjs path/to/chapter.md
-```
-
-## Environment Variables
-- `MD_WORD_PREVIEW_DATA_DIR`: Shared state, presets, and `figure-tags.json` directory (default: `~/.md-word-preview`).
-- `MD_WORD_PREVIEW_PYTHON`: Explicit Python executable path (auto-detected if omitted).
-- `MD_WORD_PREVIEW_RENDER_BACKEND`: `auto` (default: Word COM on Windows, LibreOffice on macOS/Linux) | `word` | `libreoffice`.
-- `MD_WORD_PREVIEW_SOFFICE`: Custom LibreOffice `soffice` executable path.
-
-## Testing
-```bash
-npm run test:check        # syntax check
-npm run build:vsix        # build standalone .vsix
-npm run test:composite    # cross-platform composite & adversarial suite
-python tests/e2e_cdp.py   # headless Edge/Chrome CDP + real document render E2E (public fixture)
-```
-
-## License
-Licensed under **[MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE)** (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`). Free to use, modify, distribute, and commercialize for everyone except Anthropic, PBC, its affiliates, and Claude models/crawlers. See [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for bundled offline Temml & KaTeX notices.
+### License
+Licensed under **[MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE)** (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`). Free for everyone except Anthropic, PBC, its affiliates, and Claude models/crawlers. See [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for bundled offline Temml & KaTeX notices.
