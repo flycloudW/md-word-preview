@@ -1,0 +1,122 @@
+{
+  "name": "md-word-preview",
+  "displayName": "Word 论文预览 (MD Word Preview)",
+  "description": "跨平台 Markdown 仿 Word 纸面实时编辑与真文档排版侧栏（Temml Cambria Math 离线公式、图片修改标签、Word/LibreOffice 双后端、MCP 联动）。",
+  "version": "2.0.0",
+  "license": "LicenseRef-MITNC-1.0",
+  "publisher": "md-word-preview",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "extensionKind": [
+    "workspace"
+  ],
+  "categories": [
+    "Other",
+    "Visualization"
+  ],
+  "keywords": [
+    "markdown",
+    "word",
+    "thesis",
+    "latex",
+    "mathml",
+    "preview"
+  ],
+  "main": "./src/extension.js",
+  "activationEvents": [
+    "onView:mdWordPreview.sidebar",
+    "onCommand:mdWordPreview.openCurrentFile",
+    "onCommand:mdWordPreview.openInColumn",
+    "onCommand:mdWordPreview.toggleFollow"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "mdWordPreviewContainer",
+          "title": "Word 论文预览",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "mdWordPreviewContainer": [
+        {
+          "type": "webview",
+          "id": "mdWordPreview.sidebar",
+          "name": "纸面编辑与预览"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "mdWordPreview.openCurrentFile",
+        "title": "在 Word 论文侧栏中打开当前 Markdown",
+        "icon": "$(book)"
+      },
+      {
+        "command": "mdWordPreview.openInColumn",
+        "title": "在分屏面板打开 Word 论文预览",
+        "icon": "$(split-horizontal)"
+      },
+      {
+        "command": "mdWordPreview.toggleFollow",
+        "title": "切换自动跟随当前 Markdown 文件",
+        "icon": "$(sync)"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "mdWordPreview.openCurrentFile",
+          "when": "editorLangId == markdown",
+          "group": "navigation"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "mdWordPreview.openCurrentFile",
+          "when": "view == mdWordPreview.sidebar",
+          "group": "navigation@1"
+        },
+        {
+          "command": "mdWordPreview.openInColumn",
+          "when": "view == mdWordPreview.sidebar",
+          "group": "navigation@2"
+        },
+        {
+          "command": "mdWordPreview.toggleFollow",
+          "when": "view == mdWordPreview.sidebar",
+          "group": "navigation@3"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "MD Word Preview",
+      "properties": {
+        "mdWordPreview.followActiveMarkdown": {
+          "type": "boolean",
+          "default": true,
+          "description": "切换 Markdown 标签页时自动同步到 Word 论文预览侧栏"
+        },
+        "mdWordPreview.dataDir": {
+          "type": "string",
+          "default": "",
+          "description": "共享状态、图片修改标签与格式预设目录（留空默认 ~/.md-word-preview，与 MCP/其他 IDE 互通）"
+        },
+        "mdWordPreview.pythonPath": {
+          "type": "string",
+          "default": "",
+          "description": "可选：指定 Python 可执行文件路径（留空自动探测）"
+        },
+        "mdWordPreview.renderBackend": {
+          "type": "string",
+          "enum": ["auto", "word", "libreoffice"],
+          "default": "auto",
+          "description": "真文档排版渲染后端（Windows 默认优先 Microsoft Word，macOS/Linux 自动用 LibreOffice）"
+        }
+      }
+    }
+  }
+}

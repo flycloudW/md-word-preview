@@ -1,0 +1,315 @@
+#!/usr/bin/env node
+import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { dirname, join, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { isEntrypoint, resolveDataDir, resolveDataPaths } from '../core/lib/env.mjs';
+import { assertTextPath, listFigureTags, upsertFigureTag } from '../core/lib/figure-tags.mjs';
+import { callInstanceApi, findActiveInstance } from '../core/lib/runtime-registry.mjs';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const CLI_APP_ENTRY = resolve(__dirname, '..', 'adapters', 'cli-app', 'index.mjs');
+
+function getDataPaths() {
+  return resolveDataPaths(resolveDataDir(process.env.MD_WORD_PREVIEW_DATA_DIR || ''));
+}
+
+export const TOOLS = [
+  {
+    name: 'open_in_preview',
+    description: 'Open a local Markdown (.md) file in the running md-word-preview sidebar or companion window (VS Code / Cursor / Antigravity / CLI app). Auto-launches the frameless companion window if no preview instance is open.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        file_path: { type: 'string', description: 'Absolute or relative path to the Markdown (.md) file to open.' },
+        launch_if_closed: { type: 'boolean', description: 'Launch the standalone frameless companion window if no sidebar instance is running (default: true).' },
+      },
+      required: ['file_path'],
+    },
+  },
+  {
+    name: 'list_figure_tags',
+    description: 'Read out-of-band figure modification tags (todo / doing / done) and revision notes created in the paper preview sidebar, without mutating Markdown files.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        file_path: { type: 'string', description: 'Optional Markdown (.md) chapter path to filter tags to a single file.' },
+        status: { type: 'string', enum: ['todo', 'doing', 'done'], description: 'Optional status filter.' },
+      },
+    },
+  },
+  {
+    name: 'update_figure_tag',
+    description: 'Create, update, or clear a figure modification tag in shared figure-tags.json and immediately refresh any open preview sidebar.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        md_path: { type: 'string', description: 'Path to the Markdown (.md) file referencing the figure.' },
+        rel_src: { type: 'string', description: 'Image path referenced in Markdown (relative to md_path or absolute path).' },
+        status: { type: 'string', enum: ['todo', 'doing', 'done', 'none'], description: 'New tag status ("none" clears the tag).' },
+        note: { type: 'string', description: 'Revision request or completion note.' },
+        alt: { type: 'string', description: 'Optional figure caption/alt text.' },
+      },
+      required: ['md_path', 'rel_src', 'status'],
+    },
+  },
+];
+
+function formatTagsMarkdown(items) {
+  if (!items.length) return '当前没有符合条件的插图修改标签。';
+  const labels = { todo: '待修改', doing: '修改中', done: '已定稿' };
+  return items.map((it, i) => [
+    `${i + 1}. [${labels[it.status] || it.status}] ${it.alt || it.relSrc}`,
+    `   - 图片路径: ${it.absPath}`,
+    `   - 所属章节: ${it.mdPath || '(未知)'}`,
+    `   - 修改说明: ${it.note || '(无备注)'}`,
+  ].join('\n')).join('\n');
+}
+
+async function handleOpenInPreview(args) {
+  const abs = assertTextPath(args && args.file_path);
+  if (!existsSync(abs)) {
+    throw new Error(`找不到目标 Markdown 文件: ${abs}`);
+  }
+  const paths = getDataPaths();
+  const active = await findActiveInstance(paths.runtimePath);
+  if (active) {
+    const res = await callInstanceApi(active, '/api/open-file', {
+      method: 'POST',
+      body: { path: abs, source: 'mcp' },
+    });
+    const openUrl = new URL('/', active.baseUrl);
+    if (active.token) openUrl.searchParams.set('token', active.token);
+    openUrl.searchParams.set('file', abs);
+    return {
+      ok: true,
+      action: 'switched_live',
+      file_path: abs,
+      url: openUrl.toString(),
+      base_url: active.baseUrl,
+      mode: active.mode,
+      listeners: res.listeners ?? 0,
+    };
+  }
+  if (args && args.launch_if_closed === false) {
+    return {
+      ok: false,
+      action: 'not_running',
+      file_path: abs,
+      hint: '当前未检测到运行中的 md-word-preview 侧栏或伴侣窗，可设 launch_if_closed=true 自动拉起。',
+    };
+  }
+  const noExternalWin = process.env.MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW === '1' || Boolean(args && args.no_external_window);
+  const cliArgs = [CLI_APP_ENTRY, '--file', abs, '--data-dir', paths.dataDir];
+  if (noExternalWin) cliArgs.push('--no-browser');
+  const child = spawn(process.execPath, cliArgs, {
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
+  });
+  child.unref();
+  let launched = null;
+  for (let i = 0; i < 60; i++) {
+    await new Promise((r) => setTimeout(r, 200));
+    launched = await findActiveInstance(paths.runtimePath, 600);
+    if (launched) break;
+  }
+  if (!launched) {
+    return {
+      ok: false,
+      action: 'launch_timeout',
+      file_path: abs,
+      pid: child.pid,
+      error: '已触发启动本地预览服务，但在 12 秒内未检测到服务就绪',
+    };
+  }
+  const openUrl = new URL('/', launched.baseUrl);
+  if (launched.token) openUrl.searchParams.set('token', launched.token);
+  openUrl.searchParams.set('file', abs);
+  return {
+    ok: true,
+    action: noExternalWin ? 'server_ready_for_in_app_browser' : 'launched_companion',
+    file_path: abs,
+    url: openUrl.toString(),
+    base_url: launched.baseUrl,
+    pid: child.pid,
+    ...(noExternalWin ? { next_step: '请使用 Codex 内置浏览器 (@browser / in-app browser) 打开 url，直接在 Codex 侧栏中显示。' } : {}),
+  };
+}
+
+async function handleListFigureTags(args = {}) {
+  const paths = getDataPaths();
+  const out = listFigureTags(paths.figureTagsPath, {
+    filePath: args.file_path || '',
+    status: args.status || '',
+  });
+  return {
+    ok: true,
+    count: out.items.length,
+    store_path: out.storePath,
+    items: out.items,
+    summary: formatTagsMarkdown(out.items),
+  };
+}
+
+async function handleUpdateFigureTag(args = {}) {
+  const paths = getDataPaths();
+  const mdAbs = assertTextPath(args.md_path);
+  let relSrc = String(args.rel_src || '').trim();
+  if (relSrc && (relSrc.startsWith('/') || /^[A-Za-z]:[\\/]/.test(relSrc))) {
+    relSrc = relative(dirname(mdAbs), resolve(relSrc)).replace(/\\/g, '/');
+  }
+  const payload = {
+    mdPath: mdAbs,
+    relSrc,
+    status: args.status || 'todo',
+  };
+  if (args.note !== undefined) payload.note = args.note;
+  if (args.alt !== undefined) payload.alt = args.alt;
+  const active = await findActiveInstance(paths.runtimePath);
+  if (active) {
+    try {
+      const res = await callInstanceApi(active, '/api/figure-tags', { method: 'POST', body: payload });
+      return { ok: true, syncedLive: true, key: res.key, tag: res.tag, store_path: res.storePath };
+    } catch {}
+  }
+  const res = upsertFigureTag(paths.figureTagsPath, payload);
+  return { ok: true, syncedLive: false, key: res.key, tag: res.tag, store_path: res.storePath };
+}
+
+export async function executeTool(name, args = {}) {
+  if (name === 'open_in_preview') return handleOpenInPreview(args);
+  if (name === 'list_figure_tags') return handleListFigureTags(args);
+  if (name === 'update_figure_tag') return handleUpdateFigureTag(args);
+  throw new Error(`Unknown tool: ${name}`);
+}
+
+let useContentLength = false;
+
+function writeMessage(obj) {
+  const json = JSON.stringify(obj);
+  if (useContentLength) {
+    const len = Buffer.byteLength(json, 'utf8');
+    process.stdout.write(`Content-Length: ${len}\r\n\r\n${json}`);
+  } else {
+    process.stdout.write(`${json}\n`);
+  }
+}
+
+async function handleRpcMessage(msg) {
+  if (!msg || typeof msg !== 'object') return;
+  const { id, method, params } = msg;
+  const hasId = id !== undefined && id !== null;
+
+  if (method === 'initialize') {
+    const proto = (params && params.protocolVersion) || '2024-11-05';
+    writeMessage({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        protocolVersion: proto,
+        capabilities: { tools: {} },
+        serverInfo: { name: 'md-word-preview-mcp', version: '2.0.0' },
+      },
+    });
+    return;
+  }
+  if (method === 'notifications/initialized' || method === 'notifications/cancelled') return;
+  if (method === 'ping') {
+    if (hasId) writeMessage({ jsonrpc: '2.0', id, result: {} });
+    return;
+  }
+  if (method === 'tools/list') {
+    writeMessage({ jsonrpc: '2.0', id, result: { tools: TOOLS } });
+    return;
+  }
+  if (method === 'tools/call') {
+    const toolName = params && params.name;
+    const toolArgs = (params && params.arguments) || {};
+    try {
+      const out = await executeTool(toolName, toolArgs);
+      writeMessage({
+        jsonrpc: '2.0',
+        id,
+        result: { content: [{ type: 'text', text: JSON.stringify(out, null, 2) }], isError: false },
+      });
+    } catch (err) {
+      writeMessage({
+        jsonrpc: '2.0',
+        id,
+        result: { content: [{ type: 'text', text: JSON.stringify({ ok: false, error: err.message || String(err) }) }], isError: true },
+      });
+    }
+    return;
+  }
+  if (hasId) {
+    writeMessage({ jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } });
+  }
+}
+
+function dispatchJson(rawText) {
+  let msg;
+  try { msg = JSON.parse(rawText); } catch { return; }
+  handleRpcMessage(msg).catch((err) => {
+    process.stderr.write(`[md-word-preview-mcp] rpc error: ${err && err.message ? err.message : err}\n`);
+  });
+}
+
+function isHeaderPrefix(text, hasNewline) {
+  if (/^content-(?:length|type)\s*:/i.test(text)) return true;
+  if (hasNewline) return false;
+  const low = text.toLowerCase();
+  return 'content-length:'.startsWith(low) || 'content-type:'.startsWith(low);
+}
+
+function startStdioServer() {
+  let buf = Buffer.alloc(0);
+  const drain = (isEof = false) => {
+    while (buf.length > 0) {
+      const head = buf.slice(0, Math.min(buf.length, 64)).toString('utf8');
+      const ws = head.match(/^\s+/);
+      if (ws) {
+        buf = buf.slice(Buffer.byteLength(ws[0], 'utf8'));
+        continue;
+      }
+      const nl = buf.indexOf('\n');
+      const lead = buf.slice(0, Math.min(buf.length, 64)).toString('utf8');
+      if (isHeaderPrefix(lead, nl >= 0)) {
+        const sep = buf.indexOf('\r\n\r\n');
+        if (sep < 0) {
+          if (isEof) buf = Buffer.alloc(0);
+          return;
+        }
+        const hdr = buf.slice(0, sep).toString('utf8');
+        const m = hdr.match(/Content-Length:\s*(\d+)/i);
+        if (m) {
+          useContentLength = true;
+          const len = Number.parseInt(m[1], 10);
+          const total = sep + 4 + len;
+          if (buf.length < total) return;
+          const body = buf.slice(sep + 4, total).toString('utf8');
+          buf = buf.slice(total);
+          dispatchJson(body);
+          continue;
+        }
+        buf = buf.slice(sep + 4);
+        continue;
+      }
+      if (nl < 0) {
+        if (isEof) {
+          const tail = buf.toString('utf8').trim();
+          buf = Buffer.alloc(0);
+          if (tail) dispatchJson(tail);
+        }
+        return;
+      }
+      const line = buf.slice(0, nl).toString('utf8').trim();
+      buf = buf.slice(nl + 1);
+      if (line) dispatchJson(line);
+    }
+  };
+  process.stdin.on('data', (chunk) => { buf = Buffer.concat([buf, chunk]); drain(false); });
+  process.stdin.on('end', () => drain(true));
+}
+
+if (isEntrypoint(import.meta.url)) startStdioServer();

@@ -1,0 +1,23 @@
+{
+  "name": "md-word-preview",
+  "version": "2.0.0",
+  "description": "Cross-platform Markdown-to-Word live paper editor & multi-ADE sidebar companion (1 core + 3 thin adapters + standard MCP)",
+  "license": "LicenseRef-MITNC-1.0",
+  "type": "module",
+  "engines": {
+    "node": ">=18.17.0"
+  },
+  "bin": {
+    "md-word-preview": "./adapters/cli-app/index.mjs",
+    "md-word-preview-server": "./core/server.mjs",
+    "md-word-preview-mcp": "./mcp/server.mjs"
+  },
+  "scripts": {
+    "start": "node ./core/server.mjs --port 3789",
+    "app": "node ./adapters/cli-app/index.mjs",
+    "mcp": "node ./mcp/server.mjs",
+    "build:vsix": "node ./adapters/vscode-ext/scripts/build-vsix.mjs",
+    "test:check": "node --check ./core/server.mjs && node --check ./mcp/server.mjs && node --check ./adapters/cli-app/index.mjs",
+    "test:composite": "node ./tests/composite_suite.mjs"
+  }
+}

@@ -1,0 +1,1053 @@
+(function () {
+  const TYPE_LABELS = {
+    heading: '标题',
+    math: '公式',
+    image: '插图',
+    table: '三线表',
+    caption: '图题/表题',
+    list: '列表',
+    blockquote: '引用',
+    code: '代码块',
+    hr: '分隔线',
+    paragraph: '正文',
+  };
+
+  function detectEol(text) {
+    return text.includes('\r\n') ? '\r\n' : '\n';
+  }
+
+  function isTableSep(line) {
+    return /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(line || '');
+  }
+
+  function isListLine(line) {
+    return /^\s*(?:[-*+]\s+|\d+\.\s+)/.test(line || '');
+  }
+
+  function isBlockBoundary(lines, i) {
+    const t = (lines[i] || '').trim();
+    if (!t) return true;
+    if (/^#{1,6}\s+/.test(t)) return true;
+    if (/^```/.test(t) || t.startsWith('$$')) return true;
+    if (/^!\[[^\]]*\]\([^)]+\)\s*$/.test(t)) return true;
+    if (/^(?:---|\*\*\*|___)\s*$/.test(t)) return true;
+    if (t.startsWith('>') || isListLine(lines[i])) return true;
+    if (t.includes('|') && isTableSep(lines[i + 1])) return true;
+    return false;
+  }
+
+  function parseBlocks(text) {
+    const rawLines = String(text || '').split(/\r?\n/);
+    const blocks = [];
+    let i = 0;
+    while (i < rawLines.length) {
+      const line = rawLines[i];
+      const t = line.trim();
+      if (!t) { i++; continue; }
+
+      const start = i;
+      if (/^```/.test(t)) {
+        i++;
+        while (i < rawLines.length && !/^```/.test(rawLines[i].trim())) i++;
+        if (i < rawLines.length) i++;
+        blocks.push({ startLine: start, endLine: i - 1, type: 'code', raw: rawLines.slice(start, i).join('\n') });
+        continue;
+      }
+      if (t.startsWith('$$')) {
+        if (t.length > 4 && t.endsWith('$$')) {
+          i++;
+        } else {
+          i++;
+          while (i < rawLines.length && !rawLines[i].trim().endsWith('$$')) i++;
+          if (i < rawLines.length) i++;
+        }
+        blocks.push({ startLine: start, endLine: i - 1, type: 'math', raw: rawLines.slice(start, i).join('\n') });
+        continue;
+      }
+      if (/^#{1,6}\s+/.test(t)) {
+        i++;
+        blocks.push({ startLine: start, endLine: start, type: 'heading', raw: line });
+        continue;
+      }
+      if (/^(?:---|\*\*\*|___)\s*$/.test(t)) {
+        i++;
+        blocks.push({ startLine: start, endLine: start, type: 'hr', raw: line });
+        continue;
+      }
+      if (/^!\[[^\]]*\]\([^)]+\)\s*$/.test(t)) {
+        i++;
+        blocks.push({ startLine: start, endLine: start, type: 'image', raw: line });
+        continue;
+      }
+      if (t.includes('|') && isTableSep(rawLines[i + 1])) {
+        i += 2;
+        while (i < rawLines.length && rawLines[i].trim() && rawLines[i].includes('|')) i++;
+        blocks.push({ startLine: start, endLine: i - 1, type: 'table', raw: rawLines.slice(start, i).join('\n') });
+        continue;
+      }
+      if (t.startsWith('>')) {
+        i++;
+        while (i < rawLines.length && rawLines[i].trim().startsWith('>')) i++;
+        blocks.push({ startLine: start, endLine: i - 1, type: 'blockquote', raw: rawLines.slice(start, i).join('\n') });
+        continue;
+      }
+      if (isListLine(line)) {
+        i++;
+        while (i < rawLines.length && rawLines[i].trim() && (isListLine(rawLines[i]) || /^\s{2,}\S/.test(rawLines[i]))) i++;
+        blocks.push({ startLine: start, endLine: i - 1, type: 'list', raw: rawLines.slice(start, i).join('\n') });
+        continue;
+      }
+      i++;
+      while (i < rawLines.length && !isBlockBoundary(rawLines, i)) i++;
+      const raw = rawLines.slice(start, i).join('\n');
+      const isCaption = (i - start === 1) && /^(?:图|表)\s*[0-9A-Za-z]+[-—.][0-9A-Za-z]+/.test(t);
+      blocks.push({ startLine: start, endLine: i - 1, type: isCaption ? 'caption' : 'paragraph', raw });
+    }
+    return { blocks, lines: rawLines, eol: detectEol(String(text || '')) };
+  }
+
+  function spliceBlockText(fullText, block, newRaw) {
+    const eol = detectEol(fullText);
+    const lines = String(fullText || '').split(/\r?\n/);
+    const replacement = String(newRaw || '').replace(/\r\n/g, '\n').split('\n');
+    lines.splice(block.startLine, block.endLine - block.startLine + 1, ...replacement);
+    return lines.join(eol);
+  }
+
+  function insertAfterBlockText(fullText, block, newRaw) {
+    const eol = detectEol(fullText);
+    const lines = String(fullText || '').split(/\r?\n/);
+    const insertLines = ['', ...String(newRaw || '').replace(/\r\n/g, '\n').split('\n')];
+    lines.splice(block.endLine + 1, 0, ...insertLines);
+    return lines.join(eol);
+  }
+
+  function deleteBlockText(fullText, block) {
+    const eol = detectEol(fullText);
+    const lines = String(fullText || '').split(/\r?\n/);
+    let delStart = block.startLine;
+    let delCount = block.endLine - block.startLine + 1;
+    if (delStart + delCount < lines.length && !lines[delStart + delCount].trim()) delCount++;
+    else if (delStart > 0 && !lines[delStart - 1].trim()) { delStart--; delCount++; }
+    lines.splice(delStart, delCount);
+    return lines.join(eol);
+  }
+
+  function escHtml(s) {
+    return String(s || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function renderKatex(tex, displayMode) {
+    const clean = String(tex || '').trim();
+    if (!clean) return '';
+    if (window.temml && typeof window.temml.renderToString === 'function') {
+      try {
+        let tagText = '';
+        let bodyTex = clean;
+        if (displayMode) {
+          const tm = bodyTex.match(/\\tag(\*)?\{([^{}]+)\}\s*$/);
+          if (tm) {
+            tagText = tm[1] ? tm[2].trim() : `(${tm[2].trim()})`;
+            bodyTex = bodyTex.slice(0, tm.index).trim();
+          }
+        }
+        const mml = window.temml.renderToString(bodyTex, {
+          displayMode: Boolean(displayMode),
+          xml: false,
+          annotate: false,
+          throwOnError: true,
+          strict: false,
+          trust: false,
+          colorIsTextColor: true,
+        });
+        if (!displayMode) return mml;
+        if (tagText) {
+          return `<div class="paper-math-row"><span class="paper-math-spacer" aria-hidden="true"></span><div class="paper-math-core">${mml}</div><span class="paper-math-tag">${escHtml(tagText)}</span></div>`;
+        }
+        return `<div class="paper-math-core">${mml}</div>`;
+      } catch {}
+    }
+    if (window.katex && typeof window.katex.renderToString === 'function') {
+      try {
+        return window.katex.renderToString(clean, {
+          displayMode: Boolean(displayMode),
+          throwOnError: false,
+          strict: false,
+          trust: false,
+        });
+      } catch {}
+    }
+    return `<code class="math-fallback">${escHtml(clean)}</code>`;
+  }
+
+  function renderInline(text, caretPos = -1) {
+    const src = String(text || '');
+    const hasCaret = Number.isInteger(caretPos) && caretPos >= 0 && caretPos <= src.length;
+    const tokens = [];
+    const stash = (html) => {
+      const idx = tokens.length;
+      tokens.push(html);
+      return `\u0000T${idx}\u0000`;
+    };
+    const CARET_HTML = '<span class="preview-caret" aria-hidden="true"></span>';
+    let caretEmitted = false;
+    let out = '';
+
+    for (let i = 0; i < src.length; i++) {
+      if (hasCaret && !caretEmitted && i === caretPos) {
+        out += stash(CARET_HTML);
+        caretEmitted = true;
+      }
+      if (src[i] === '`') {
+        const end = src.indexOf('`', i + 1);
+        if (end > i + 1) {
+          const active = hasCaret && caretPos > i && caretPos <= end + 1;
+          if (active) caretEmitted = true;
+          out += stash(`<code class="paper-code-inline${active ? ' caret-active' : ''}">${escHtml(src.slice(i + 1, end))}</code>`);
+          i = end;
+          continue;
+        }
+      }
+      if (src[i] === '\\' && src[i + 1] === '$') {
+        out += stash('$');
+        if (hasCaret && caretPos === i + 1) { out += stash(CARET_HTML); caretEmitted = true; }
+        i++;
+        continue;
+      }
+      if (src[i] === '$' && src[i + 1] !== '$') {
+        let j = i + 1;
+        let found = -1;
+        while (j < src.length) {
+          if (src[j] === '\\') { j += 2; continue; }
+          if (src[j] === '$') { found = j; break; }
+          j++;
+        }
+        if (found > i + 1) {
+          const active = hasCaret && caretPos > i && caretPos <= found + 1;
+          if (active) caretEmitted = true;
+          const tex = src.slice(i + 1, found);
+          out += stash(`<span class="paper-math-inline${active ? ' caret-active' : ''}">${renderKatex(tex, false)}</span>`);
+          i = found;
+          continue;
+        }
+      }
+      out += src[i];
+    }
+    if (hasCaret && !caretEmitted) out += stash(CARET_HTML);
+
+    let html = escHtml(out);
+    html = html.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a class="paper-link" href="$2" target="_blank" rel="noopener">$1</a>');
+    html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    html = html.replace(/(?<!\*)\*([^*]+)\*(?!\*)/g, '<em>$1</em>');
+    html = html.replace(/\[(\d+(?:\s*[-–,，]\s*\d+)*)\]/g, '<sup class="paper-cite">[$1]</sup>');
+    return html.replace(/\u0000T(\d+)\u0000/g, (_, k) => tokens[Number(k)]);
+  }
+
+  function splitTableRow(line) {
+    let s = String(line || '').trim();
+    if (s.startsWith('|')) s = s.slice(1);
+    if (s.endsWith('|')) s = s.slice(0, -1);
+    const cells = [];
+    let cur = '';
+    let inMath = false;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      if (ch === '\\' && i + 1 < s.length) { cur += ch + s[i + 1]; i++; continue; }
+      if (ch === '$') inMath = !inMath;
+      if (ch === '|' && !inMath) { cells.push(cur.trim()); cur = ''; continue; }
+      cur += ch;
+    }
+    cells.push(cur.trim());
+    return cells;
+  }
+
+  function renderTableHtml(raw, caretPos = -1) {
+    const rawLines = raw.split(/\r?\n/);
+    let caretRow = -1;
+    let caretCol = -1;
+    if (caretPos >= 0) {
+      let acc = 0;
+      for (let r = 0; r < rawLines.length; r++) {
+        const len = rawLines[r].length;
+        if (caretPos >= acc && caretPos <= acc + len) {
+          caretRow = r;
+          const prefix = rawLines[r].slice(0, caretPos - acc).replace(/^\s*\|/, '');
+          caretCol = splitTableRow(prefix).length - 1;
+          break;
+        }
+        acc += len + 1;
+      }
+    }
+    const lines = rawLines.filter((l) => l.trim());
+    if (lines.length < 2) return `<p class="paper-p">${renderInline(raw, caretPos)}</p>`;
+    const headers = splitTableRow(lines[0]);
+    const aligns = splitTableRow(lines[1]).map((c) => {
+      if (c.startsWith(':') && c.endsWith(':')) return 'center';
+      if (c.endsWith(':')) return 'right';
+      return 'left';
+    });
+    const ths = headers.map((h, i) => {
+      const act = caretRow === 0 && caretCol === i ? ' class="caret-cell"' : '';
+      return `<th${act} style="text-align:${aligns[i] || 'center'}">${renderInline(h)}</th>`;
+    }).join('');
+    const rows = lines.slice(2).map((ln, rIdx) => {
+      const cols = splitTableRow(ln);
+      const tds = headers.map((_, i) => {
+        const act = caretRow === rIdx + 2 && caretCol === i ? ' class="caret-cell"' : '';
+        return `<td${act} style="text-align:${aligns[i] || 'left'}">${renderInline(cols[i] || '')}</td>`;
+      }).join('');
+      return `<tr>${tds}</tr>`;
+    }).join('');
+    return `<div class="paper-table-wrap"><table class="paper-table"><thead><tr>${ths}</tr></thead><tbody>${rows}</tbody></table></div>`;
+  }
+
+  function renderBlockHtml(block, caretPos = -1) {
+    const raw = block.raw;
+    if (block.type === 'heading') {
+      const m = raw.match(/^(#{1,6}\s+)(.*)$/);
+      const lvl = m ? Math.min(4, m[1].trim().length) : 2;
+      const body = m ? m[2] : raw;
+      const adj = caretPos >= 0 && m ? Math.max(0, caretPos - m[1].length) : caretPos;
+      return `<h${lvl} class="paper-h paper-h${lvl}">${renderInline(body, adj)}</h${lvl}>`;
+    }
+    if (block.type === 'math') {
+      let inner = raw.trim().replace(/^\$\$/, '').replace(/\$\$$/, '').trim();
+      return `<div class="paper-math-block">${renderKatex(inner, true)}</div>`;
+    }
+    if (block.type === 'image') {
+      const m = raw.trim().match(/^!\[([^\]]*)\]\(([^)]+)\)\s*$/);
+      const alt = m ? m[1] : '';
+      const src = m ? m[2].trim() : '';
+      return `<figure class="paper-figure"><img class="paper-img" data-rel-src="${escHtml(src)}" alt="${escHtml(alt)}" /><figcaption class="paper-img-alt">${escHtml(alt || src)}</figcaption></figure>`;
+    }
+    if (block.type === 'table') return renderTableHtml(raw, caretPos);
+    if (block.type === 'caption') {
+      const lead = raw.length - raw.trimStart().length;
+      const adj = caretPos >= 0 ? Math.max(0, caretPos - lead) : -1;
+      return `<div class="paper-caption">${renderInline(raw.trim(), adj)}</div>`;
+    }
+    if (block.type === 'hr') return '<hr class="paper-hr" />';
+    if (block.type === 'code') {
+      const code = raw.replace(/^```[^\n]*\n?/, '').replace(/\n?```\s*$/, '');
+      return `<pre class="paper-pre"><code>${escHtml(code)}</code></pre>`;
+    }
+    if (block.type === 'blockquote') {
+      const inner = raw.split(/\r?\n/).map((l) => l.replace(/^\s*>\s?/, '')).join('<br/>');
+      return `<blockquote class="paper-quote">${renderInline(inner)}</blockquote>`;
+    }
+    if (block.type === 'list') {
+      const lines = raw.split(/\r?\n/);
+      const ordered = /^\s*\d+\.\s+/.test(lines[0] || '');
+      const items = lines.map((l) => `<li>${renderInline(l.replace(/^\s*(?:[-*+]|\d+\.)\s+/, ''))}</li>`).join('');
+      return ordered ? `<ol class="paper-list">${items}</ol>` : `<ul class="paper-list">${items}</ul>`;
+    }
+    const noIndent = /^(?:式中|其中|注[:：]|注意[:：])/.test(raw.trim());
+    return `<p class="paper-p${noIndent ? ' no-indent' : ''}">${renderInline(raw.replace(/\n/g, ' '), caretPos)}</p>`;
+  }
+
+  function mapFontFamily(cn, en) {
+    const enPart = en ? `"${en}"` : '"Times New Roman"';
+    const cnName = cn || 'SimSun';
+    const isSans = /Hei|YaHei|DengXian|PingFang/i.test(cnName);
+    const fallback = isSans
+      ? '"SimHei", "Heiti SC", "PingFang SC", "Noto Sans CJK SC", sans-serif'
+      : '"SimSun", "Songti SC", "Noto Serif CJK SC", "Source Han Serif SC", serif';
+    return `${enPart}, "${cnName}", ${fallback}`;
+  }
+
+  function applyPresetStyle(sheetEl, preset) {
+    if (!sheetEl) return;
+    const p = preset || {};
+    const bodySz = Number(p.body_size_pt) || 12;
+    const bodyPx = (bodySz * 96) / 72;
+    const lh = p.line_spacing_type === 'exact'
+      ? `${((Number(p.line_spacing_val) || 20) * 96) / 72}px`
+      : String(Number(p.line_spacing_val) || 1.5);
+    const indent = `${p.first_line_indent_chars ?? 2}em`;
+
+    sheetEl.style.setProperty('--paper-font-body', mapFontFamily(p.body_font_cn || 'SimSun', p.body_font_en || 'Times New Roman'));
+    sheetEl.style.setProperty('--paper-font-h1', mapFontFamily((p.h1 && p.h1.font_cn) || 'SimHei', p.body_font_en || 'Times New Roman'));
+    sheetEl.style.setProperty('--paper-font-h2', mapFontFamily((p.h2 && p.h2.font_cn) || 'SimHei', p.body_font_en || 'Times New Roman'));
+    sheetEl.style.setProperty('--paper-font-h3', mapFontFamily((p.h3 && p.h3.font_cn) || 'SimHei', p.body_font_en || 'Times New Roman'));
+    sheetEl.style.setProperty('--paper-body-size', `${bodyPx.toFixed(2)}px`);
+    sheetEl.style.setProperty('--paper-line-height', lh);
+    sheetEl.style.setProperty('--paper-indent', indent);
+    sheetEl.style.setProperty('--paper-h1-size', `${(((p.h1 && p.h1.size_pt) || 16) * 96 / 72).toFixed(2)}px`);
+    sheetEl.style.setProperty('--paper-h2-size', `${(((p.h2 && p.h2.size_pt) || 14) * 96 / 72).toFixed(2)}px`);
+    sheetEl.style.setProperty('--paper-h3-size', `${(((p.h3 && p.h3.size_pt) || 12) * 96 / 72).toFixed(2)}px`);
+    sheetEl.style.setProperty('--paper-h1-align', (p.h1 && p.h1.align) || 'center');
+    sheetEl.style.setProperty('--paper-h2-align', (p.h2 && p.h2.align) || 'left');
+    sheetEl.style.setProperty('--paper-h3-align', (p.h3 && p.h3.align) || 'left');
+  }
+
+  function autoResize(ta) {
+    ta.style.height = 'auto';
+    ta.style.height = `${Math.max(44, ta.scrollHeight + 4)}px`;
+  }
+
+  function buildEditorBox(block, callbacks) {
+    const wrap = document.createElement('div');
+    wrap.className = 'block-editor-box';
+
+    const bar = document.createElement('div');
+    bar.className = 'block-editor-bar';
+    bar.innerHTML = `
+      <span class="block-editor-tag">${TYPE_LABELS[block.type] || '段落'} · 第 ${block.startLine + 1} 行</span>
+      <div class="block-editor-actions">
+        <button type="button" class="be-btn be-primary" data-act="done" title="应用修改 (Ctrl+Enter)">完成</button>
+        <button type="button" class="be-btn be-save" data-act="save" title="应用并保存到原文件 (Ctrl+S)">保存</button>
+        <button type="button" class="be-btn" data-act="insert" title="在此块下方新增一个段落">+ 下方插段</button>
+        <button type="button" class="be-btn be-danger" data-act="delete" title="删除当前块">删除</button>
+        <button type="button" class="be-btn" data-act="cancel" title="放弃本次修改 (Esc)">取消</button>
+      </div>`;
+
+    const ta = document.createElement('textarea');
+    ta.className = `block-editor-ta${block.type === 'math' || block.type === 'table' || block.type === 'code' ? ' mono' : ''}`;
+    ta.spellcheck = false;
+    ta.value = block.raw;
+
+    const livePreview = document.createElement('div');
+    livePreview.className = 'block-live-preview hidden';
+
+    function updateLivePreview() {
+      const val = ta.value;
+      const shouldShow = block.type === 'math' || block.type === 'table' || block.type === 'caption'
+        || /\$[^$\n]+\$|\*\*[^*]+\*\*|\[\d+(?:\s*[-–,，]\s*\d+)*\]/.test(val);
+      if (!shouldShow) { livePreview.classList.add('hidden'); return; }
+      livePreview.classList.remove('hidden');
+      const pos = typeof ta.selectionStart === 'number' ? ta.selectionStart : -1;
+      const fake = { ...block, raw: val };
+      const lineNo = pos >= 0 ? val.slice(0, pos).split('\n').length : 1;
+      const posHint = pos >= 0
+        ? (block.type === 'math' ? ` · 光标在第 ${lineNo} 行` : ` · 光标位置已蓝线标出`)
+        : '';
+      livePreview.innerHTML = `<div class="live-preview-label">实时排版预览${posHint}</div>${renderBlockHtml(fake, pos)}`;
+    }
+
+    ta.addEventListener('input', () => {
+      autoResize(ta);
+      updateLivePreview();
+      if (callbacks.onLiveInput) callbacks.onLiveInput(ta.value);
+    });
+    ['click', 'keyup', 'mouseup', 'select', 'focus'].forEach((ev) => {
+      ta.addEventListener(ev, () => requestAnimationFrame(updateLivePreview));
+    });
+    ta.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault(); e.stopPropagation(); callbacks.onCommit(ta.value, false);
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault(); e.stopPropagation(); callbacks.onCommit(ta.value, true);
+      } else if (e.key === 'Escape') {
+        e.preventDefault(); e.stopPropagation(); callbacks.onCancel();
+      }
+    });
+
+    let deleteArmed = false;
+    let deleteArmTimer = null;
+    const delBtn = bar.querySelector('[data-act="delete"]');
+    function disarmDelete() {
+      deleteArmed = false;
+      clearTimeout(deleteArmTimer);
+      if (delBtn) { delBtn.textContent = '删除'; delBtn.classList.remove('arming'); }
+    }
+
+    bar.addEventListener('mousedown', (e) => e.preventDefault());
+    bar.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-act]');
+      if (!btn) return;
+      const act = btn.dataset.act;
+      if (act !== 'delete') disarmDelete();
+      if (act === 'done') callbacks.onCommit(ta.value, false);
+      else if (act === 'save') callbacks.onCommit(ta.value, true);
+      else if (act === 'cancel') callbacks.onCancel();
+      else if (act === 'insert') callbacks.onInsertAfter(ta.value);
+      else if (act === 'delete') {
+        if (!deleteArmed) {
+          deleteArmed = true;
+          btn.textContent = '确认删除？';
+          btn.classList.add('arming');
+          clearTimeout(deleteArmTimer);
+          deleteArmTimer = setTimeout(disarmDelete, 3200);
+        } else {
+          disarmDelete();
+          callbacks.onDelete();
+        }
+      }
+    });
+
+    wrap.appendChild(bar);
+    wrap.appendChild(ta);
+    wrap.appendChild(livePreview);
+    requestAnimationFrame(() => { autoResize(ta); updateLivePreview(); ta.focus(); });
+    return { wrap, ta };
+  }
+
+  const FIG_STATUS_META = {
+    todo:  { label: '待修改', cls: 'st-todo',  icon: '●' },
+    doing: { label: '修改中', cls: 'st-doing', icon: '◐' },
+    done:  { label: '已定稿', cls: 'st-done',  icon: '✓' },
+  };
+
+  function parseImageMeta(raw) {
+    const m = String(raw || '').trim().match(/^!\[([^\]]*)\]\(([^)]+)\)\s*$/);
+    return { alt: m ? m[1].trim() : '', src: m ? m[2].trim() : '' };
+  }
+
+  function normRelKey(src) {
+    let s = String(src || '').trim();
+    const m = s.match(/^(.*?\.(?:png|jpe?g|gif|webp|svg|bmp))(?:[?#].*)?$/i);
+    s = m ? m[1] : s.split(/[?#]/)[0];
+    try { s = decodeURIComponent(s); } catch {}
+    return s.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+  }
+
+  function formatFigurePrompt(items, mdPath) {
+    const lines = ['# 待修改插图清单（来自侧栏论文标注）', mdPath ? `- 对应章节：\`${mdPath}\`` : '', ''];
+    items.forEach((it, i) => {
+      const meta = FIG_STATUS_META[it.status] || FIG_STATUS_META.todo;
+      lines.push(`## ${i + 1}. ${it.alt || it.relSrc} [${meta.label}]`);
+      lines.push(`- 图片路径：\`${it.absPath || it.relSrc}\``);
+      lines.push(`- 修改要求：${it.note || '（未填写具体修改说明）'}`);
+      lines.push('');
+    });
+    return lines.filter((x, i, a) => !(x === '' && a[i - 1] === '')).join('\n').trim();
+  }
+
+  function buildFigureTagEditor(curTag, { onSave, onClose }) {
+    let chosen = (curTag && curTag.status) || 'todo';
+    const box = document.createElement('div');
+    box.className = 'fig-tag-editor';
+    box.setAttribute('data-fig-ui', '1');
+    box.innerHTML = `
+      <div class="fig-te-row">
+        <span class="fig-te-title">图片修改标注（不写入 .md 源码）</span>
+        <div class="fig-te-pills">
+          <button type="button" class="fig-pill-btn st-todo" data-st="todo">● 待修改</button>
+          <button type="button" class="fig-pill-btn st-doing" data-st="doing">◐ 修改中</button>
+          <button type="button" class="fig-pill-btn st-done" data-st="done">✓ 已定稿</button>
+          <button type="button" class="fig-pill-btn st-none" data-st="none">清除标签</button>
+        </div>
+      </div>
+      <textarea class="fig-te-ta" rows="2" placeholder="记下哪里需要修改（例如：去掉子图(d)、换 COMSOL 柔和配色、字体放大、对齐基线…）"></textarea>
+      <div class="fig-te-foot">
+        <span class="fig-te-hint">Ctrl+Enter 保存 · Esc 关闭</span>
+        <div class="fig-te-acts">
+          <button type="button" class="be-btn" data-act="cancel">取消</button>
+          <button type="button" class="be-btn be-primary" data-act="save">保存标签</button>
+        </div>
+      </div>`;
+
+    const ta = box.querySelector('.fig-te-ta');
+    ta.value = (curTag && curTag.note) || '';
+    const syncPills = () => {
+      box.querySelectorAll('.fig-pill-btn').forEach((b) => {
+        b.classList.toggle('active', b.dataset.st === chosen);
+      });
+    };
+    syncPills();
+
+    ['mousedown', 'click'].forEach((ev) => box.addEventListener(ev, (e) => e.stopPropagation()));
+    box.addEventListener('click', (e) => {
+      const pBtn = e.target.closest('.fig-pill-btn');
+      if (pBtn) {
+        chosen = pBtn.dataset.st;
+        syncPills();
+        if (chosen === 'none') { onSave('none', ''); return; }
+        ta.focus();
+        return;
+      }
+      const aBtn = e.target.closest('[data-act]');
+      if (!aBtn) return;
+      if (aBtn.dataset.act === 'cancel') onClose();
+      else if (aBtn.dataset.act === 'save') onSave(chosen, ta.value.trim());
+    });
+    ta.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && (e.key === 'Enter' || e.key.toLowerCase() === 's')) {
+        e.preventDefault(); e.stopPropagation(); onSave(chosen, ta.value.trim());
+      } else if (e.key === 'Escape') {
+        e.preventDefault(); e.stopPropagation(); onClose();
+      }
+    });
+    requestAnimationFrame(() => ta.focus());
+    return box;
+  }
+
+  function createPaperEditor(opts) {
+    const {
+      container, sheetEl, headerEl, pageBadgeEl, fetchBlobUrl,
+      onTextChange, onLiveInput, onSaveRequest, onSaveFigureTag, onCopyPrompt,
+    } = opts;
+    let fullText = '';
+    let filePath = '';
+    let currentPreset = null;
+    let chapterHeaderText = '';
+    let blocks = [];
+    let activeIdx = -1;
+    let activeTa = null;
+    let pageTops = [0];
+    let totalPages = 1;
+    let wideMathBlocks = [];
+    let wideJumpCursor = 0;
+    let figureTagsByRel = {};
+    let pendingFigItems = [];
+    let figJumpCursor = 0;
+    let openTagIdx = -1;
+    let paginateTimer = null;
+    let scrollRaf = 0;
+    const undoStack = [];
+    const imgCache = new Map();
+
+    function clearImgCache() {
+      for (const u of imgCache.values()) URL.revokeObjectURL(u);
+      imgCache.clear();
+    }
+
+    function getPageBodyHeightPx() {
+      const mt = Number(currentPreset && currentPreset.margin_top_cm) || 3.0;
+      const mb = Number(currentPreset && currentPreset.margin_bottom_cm) || 3.0;
+      const usableMm = Math.max(150, 297 - (mt + mb) * 10);
+      const baseH = (usableMm / 25.4) * 96 - 12;
+      const sheetW = sheetEl.clientWidth || 567;
+      const narrowScale = sheetW < 567 ? Math.min(1.42, 567 / Math.max(360, sheetW)) : 1.0;
+      return Math.round(baseH * narrowScale);
+    }
+
+    function updatePageBadge() {
+      if (!pageBadgeEl) return;
+      if (!blocks.length) { pageBadgeEl.classList.add('hidden'); return; }
+      const probeY = container.scrollTop + Math.min(220, container.clientHeight * 0.32);
+      let cur = 1;
+      for (let i = 0; i < pageTops.length; i++) {
+        if (probeY >= pageTops[i]) cur = i + 1;
+        else break;
+      }
+      const warnTxt = wideMathBlocks.length
+        ? ` <span class="pb-warn-pill" title="点击定位下一条可能跨行的过宽公式">· ⚠ ${wideMathBlocks.length} 处偏宽</span>`
+        : '';
+      const figTxt = pendingFigItems.length
+        ? ` <span class="pb-fig-pill" title="点击定位下一张待修改/修改中插图">· 🏷 ${pendingFigItems.length} 图待改</span><button type="button" class="pb-copy-btn" title="复制本章所有待改插图路径与修改要求，直接粘贴给画图对话">复制清单</button>`
+        : '';
+      pageBadgeEl.innerHTML = `<span class="pb-num">第 ${cur} / ${totalPages} 页</span>${figTxt}${warnTxt}`;
+      pageBadgeEl.classList.remove('hidden');
+    }
+
+    function checkMathOverflow() {
+      wideMathBlocks = [];
+      const maxFormulaPx = Math.min(sheetEl.clientWidth || 567, 567) - 62;
+      const mathNodes = sheetEl.querySelectorAll('.paper-block.paper-type-math');
+      mathNodes.forEach((node) => {
+        let formulaW = 0;
+        const mml = node.querySelector('.paper-math-core math, math.tml-display');
+        if (mml) {
+          const kids = Array.from(mml.children);
+          if (kids.length) {
+            let minL = Infinity;
+            let maxR = -Infinity;
+            kids.forEach((ch) => {
+              const r = ch.getBoundingClientRect();
+              if (r.width > 0) {
+                minL = Math.min(minL, r.left);
+                maxR = Math.max(maxR, r.right);
+              }
+            });
+            if (maxR > minL) formulaW = maxR - minL;
+          }
+          if (!formulaW) formulaW = mml.getBoundingClientRect().width;
+        } else {
+          const khtml = node.querySelector('.katex-html');
+          if (khtml) {
+            Array.from(khtml.children).forEach((ch) => {
+              if (!ch.classList.contains('tag')) formulaW += ch.getBoundingClientRect().width;
+            });
+          }
+        }
+        const isWide = formulaW > maxFormulaPx;
+        node.classList.toggle('math-wide-warn', isWide);
+        if (isWide) wideMathBlocks.push(node);
+      });
+    }
+
+    function paginatePaper() {
+      if (activeIdx >= 0) return;
+      sheetEl.querySelectorAll('[data-visual-only="1"]').forEach((n) => n.remove());
+      const nodes = Array.from(sheetEl.querySelectorAll('.paper-block'));
+      if (!nodes.length) { totalPages = 1; pageTops = [0]; updatePageBadge(); return; }
+
+      const limitH = getPageBodyHeightPx();
+      const evenHeader = (currentPreset && currentPreset.header_text) || chapterHeaderText || '学位论文';
+      const oddHeader = chapterHeaderText || evenHeader;
+      let curPage = 1;
+      let accH = 0;
+
+      for (let i = 0; i < nodes.length; i++) {
+        const el = nodes[i];
+        const blk = blocks[i];
+        const nextEl = nodes[i + 1];
+        const nextBlk = blocks[i + 1];
+        const h = el.getBoundingClientRect().height;
+        let groupH = h;
+        if (blk && blk.type === 'heading' && nextEl) groupH = h + Math.min(nextEl.getBoundingClientRect().height, 84);
+        else if (blk && blk.type === 'image' && nextBlk && nextBlk.type === 'caption' && nextEl) groupH = h + nextEl.getBoundingClientRect().height;
+
+        if (accH > 0 && accH + groupH > limitH) {
+          const nextPage = curPage + 1;
+          const brk = document.createElement('div');
+          brk.className = 'paper-page-break';
+          brk.setAttribute('data-visual-only', '1');
+          brk.dataset.nextPage = String(nextPage);
+          const hdrTxt = nextPage % 2 === 0 ? evenHeader : oddHeader;
+          brk.innerHTML = `<div class="pb-footer">${curPage}</div><div class="pb-gap"></div><div class="pb-header">${escHtml(hdrTxt)}</div>`;
+          sheetEl.insertBefore(brk, el);
+          curPage = nextPage;
+          accH = 0;
+        }
+        el.dataset.page = String(curPage);
+        accH += h;
+      }
+
+      const endFoot = document.createElement('div');
+      endFoot.className = 'paper-final-footer';
+      endFoot.setAttribute('data-visual-only', '1');
+      endFoot.textContent = String(curPage);
+      sheetEl.appendChild(endFoot);
+
+      totalPages = curPage;
+      const baseTop = container.getBoundingClientRect().top;
+      pageTops = [0];
+      sheetEl.querySelectorAll('.paper-page-break').forEach((brk) => {
+        const hdr = brk.querySelector('.pb-header') || brk;
+        pageTops.push(Math.max(0, Math.round(hdr.getBoundingClientRect().top - baseTop + container.scrollTop - 10)));
+      });
+      checkMathOverflow();
+      updatePageBadge();
+    }
+
+    function schedulePaginate(delay = 40) {
+      clearTimeout(paginateTimer);
+      paginateTimer = setTimeout(() => requestAnimationFrame(paginatePaper), delay);
+    }
+
+    async function hydrateImages(rootEl, forceBust = false) {
+      if (!filePath) return;
+      const imgs = rootEl.querySelectorAll('img[data-rel-src]');
+      for (const img of imgs) {
+        img.addEventListener('load', () => schedulePaginate(60), { once: true });
+        const rel = img.getAttribute('data-rel-src') || '';
+        if (!rel || /^https?:|^data:/i.test(rel)) { img.src = rel; continue; }
+        const key = `${filePath}::${rel}`;
+        if (!forceBust && imgCache.has(key)) { img.src = imgCache.get(key); continue; }
+        try {
+          const bust = forceBust ? `&_t=${Date.now()}` : '';
+          const url = `/api/asset?base=${encodeURIComponent(filePath)}&rel=${encodeURIComponent(rel)}${bust}`;
+          const blobUrl = await fetchBlobUrl(url);
+          if (imgCache.has(key)) URL.revokeObjectURL(imgCache.get(key));
+          imgCache.set(key, blobUrl);
+          img.src = blobUrl;
+        } catch {
+          img.alt = `[图片加载失败: ${rel}]`;
+        }
+      }
+    }
+
+    function pushUndo(prevText) {
+      if (!prevText || undoStack[undoStack.length - 1] === prevText) return;
+      undoStack.push(prevText);
+      if (undoStack.length > 40) undoStack.shift();
+    }
+
+    function getLiveContent() {
+      if (activeIdx >= 0 && activeTa && blocks[activeIdx]) {
+        return spliceBlockText(fullText, blocks[activeIdx], activeTa.value);
+      }
+      return fullText;
+    }
+
+    function applyNewText(nextText, { saveNow = false, reopenIdx = -1 } = {}) {
+      const changed = nextText !== fullText;
+      if (changed) {
+        pushUndo(fullText);
+        fullText = nextText;
+      }
+      activeIdx = -1;
+      activeTa = null;
+      renderAll();
+      if (changed && onTextChange) onTextChange(fullText, { immediateSave: !saveNow });
+      if (reopenIdx >= 0 && reopenIdx < blocks.length) openBlockEditor(reopenIdx);
+      if (saveNow && onSaveRequest) onSaveRequest();
+    }
+
+    function commitActive(saveNow = false) {
+      if (activeIdx < 0 || !activeTa || !blocks[activeIdx]) return false;
+      const blk = blocks[activeIdx];
+      const val = activeTa.value;
+      const changed = val !== blk.raw;
+      const next = !val.trim()
+        ? deleteBlockText(fullText, blk)
+        : (changed ? spliceBlockText(fullText, blk, val) : fullText);
+      applyNewText(next, { saveNow });
+      return changed || !val.trim();
+    }
+
+    function openBlockEditor(idx) {
+      if (activeIdx === idx) return;
+      if (activeIdx >= 0) commitActive(false);
+      const blk = blocks[idx];
+      if (!blk) return;
+      const node = sheetEl.querySelector(`.paper-block[data-idx="${idx}"]`);
+      if (!node) return;
+      activeIdx = idx;
+      node.classList.add('editing');
+      node.innerHTML = '';
+      const { wrap, ta } = buildEditorBox(blk, {
+        onLiveInput: () => {
+          if (onLiveInput) onLiveInput(getLiveContent());
+        },
+        onCommit: (val, saveNow) => {
+          const next = !val.trim()
+            ? deleteBlockText(fullText, blk)
+            : (val !== blk.raw ? spliceBlockText(fullText, blk, val) : fullText);
+          applyNewText(next, { saveNow });
+        },
+        onCancel: () => {
+          const hadLiveEdit = activeTa && activeTa.value !== blk.raw;
+          activeIdx = -1;
+          activeTa = null;
+          renderAll();
+          if (hadLiveEdit && onTextChange) onTextChange(fullText, { immediateSave: true });
+        },
+        onInsertAfter: (val) => {
+          const base = val !== blk.raw ? spliceBlockText(fullText, blk, val) : fullText;
+          const reparsed = parseBlocks(base).blocks;
+          const anchor = reparsed[idx] || blk;
+          const inserted = insertAfterBlockText(base, anchor, '在此输入新段落…');
+          applyNewText(inserted, { reopenIdx: idx + 1 });
+        },
+        onDelete: () => {
+          applyNewText(deleteBlockText(fullText, blk), { saveNow: false });
+        },
+      });
+      activeTa = ta;
+      node.appendChild(wrap);
+    }
+
+    function getTagForImageBlock(blk) {
+      const { src } = parseImageMeta(blk.raw);
+      return src ? (figureTagsByRel[normRelKey(src)] || null) : null;
+    }
+
+    function refreshAllFigureTags() {
+      pendingFigItems = [];
+      sheetEl.querySelectorAll('.paper-block.paper-type-image').forEach((el) => {
+        const idx = Number(el.dataset.idx);
+        const blk = blocks[idx];
+        if (!blk || el.classList.contains('editing')) return;
+        el.querySelectorAll('[data-fig-ui="1"]').forEach((n) => n.remove());
+        const { alt, src } = parseImageMeta(blk.raw);
+        if (!src) return;
+        const tag = figureTagsByRel[normRelKey(src)] || null;
+        const meta = tag && FIG_STATUS_META[tag.status];
+        el.classList.toggle('fig-has-todo', Boolean(tag && (tag.status === 'todo' || tag.status === 'doing')));
+        if (tag && (tag.status === 'todo' || tag.status === 'doing')) {
+          pendingFigItems.push({ el, idx, alt: tag.alt || alt, relSrc: src, absPath: tag.absPath || src, status: tag.status, note: tag.note || '' });
+        }
+
+        const bar = document.createElement('div');
+        bar.setAttribute('data-fig-ui', '1');
+        if (meta) {
+          bar.className = `fig-tag-banner ${meta.cls}`;
+          bar.innerHTML = `
+            <span class="fig-badge ${meta.cls}">${meta.icon} ${meta.label}</span>
+            <span class="fig-note-text">${escHtml(tag.note || '未填写具体修改说明，点右侧编辑补充')}</span>
+            <div class="fig-banner-acts">
+              <button type="button" class="fig-mini-btn" data-fact="edit">编辑</button>
+              <button type="button" class="fig-mini-btn" data-fact="copy" title="复制此图路径与修改说明给画图对话">复制提示</button>
+              <button type="button" class="fig-mini-btn fig-mini-danger" data-fact="clear" title="直接删除此图片标签（不改 .md）">删除</button>
+            </div>`;
+        } else {
+          bar.className = 'fig-tag-ghost';
+          bar.innerHTML = `<button type="button" class="fig-add-btn" data-fact="edit" title="给此图添加待修改标签与修改备注（不写入 .md）">+ 标记待改</button>`;
+        }
+        ['mousedown', 'click'].forEach((ev) => bar.addEventListener(ev, (e) => e.stopPropagation()));
+        bar.addEventListener('click', async (e) => {
+          const btn = e.target.closest('[data-fact]');
+          if (!btn) return;
+          if (btn.dataset.fact === 'edit') {
+            openTagIdx = openTagIdx === idx ? -1 : idx;
+            refreshAllFigureTags();
+            schedulePaginate(40);
+          } else if (btn.dataset.fact === 'copy' && onCopyPrompt) {
+            const promptTxt = formatFigurePrompt([{ alt: (tag && tag.alt) || alt, relSrc: src, absPath: (tag && tag.absPath) || src, status: (tag && tag.status) || 'todo', note: (tag && tag.note) || '' }], filePath);
+            onCopyPrompt(promptTxt, 1);
+          } else if (btn.dataset.fact === 'clear') {
+            openTagIdx = -1;
+            if (onSaveFigureTag) {
+              const updated = await onSaveFigureTag({ mdPath: filePath, relSrc: src, alt, status: 'none', note: '' });
+              if (updated && typeof updated === 'object') figureTagsByRel = updated;
+            }
+            refreshAllFigureTags();
+            schedulePaginate(40);
+          }
+        });
+        el.appendChild(bar);
+
+        if (openTagIdx === idx) {
+          const editorEl = buildFigureTagEditor(tag, {
+            onClose: () => { openTagIdx = -1; refreshAllFigureTags(); schedulePaginate(40); },
+            onSave: async (status, note) => {
+              openTagIdx = -1;
+              if (onSaveFigureTag) {
+                const updated = await onSaveFigureTag({ mdPath: filePath, relSrc: src, alt, status, note });
+                if (updated && typeof updated === 'object') figureTagsByRel = updated;
+              }
+              refreshAllFigureTags();
+              schedulePaginate(40);
+            },
+          });
+          el.appendChild(editorEl);
+        }
+      });
+      updatePageBadge();
+    }
+
+    function renderAll(changedSet = null) {
+      const scrollTop = container.scrollTop;
+      blocks = parseBlocks(fullText).blocks;
+      sheetEl.innerHTML = '';
+      if (headerEl) {
+        const h1 = blocks.find((b) => b.type === 'heading' && /^#\s+/.test(b.raw));
+        chapterHeaderText = h1 ? h1.raw.replace(/^#\s+/, '').trim() : '';
+        headerEl.textContent = chapterHeaderText;
+      }
+      if (!blocks.length) {
+        const empty = document.createElement('div');
+        empty.className = 'paper-empty';
+        empty.textContent = '空文档 — 点击此处开始输入正文';
+        empty.onclick = () => applyNewText('在此输入正文…', { reopenIdx: 0 });
+        sheetEl.appendChild(empty);
+        totalPages = 1;
+        pageTops = [0];
+        updatePageBadge();
+        return;
+      }
+      const frag = document.createDocumentFragment();
+      blocks.forEach((blk, idx) => {
+        const el = document.createElement('div');
+        el.className = `paper-block paper-type-${blk.type}`;
+        if (changedSet && changedSet.has(idx)) el.classList.add('sync-flash');
+        el.dataset.idx = String(idx);
+        el.innerHTML = `<span class="block-hover-tag">${TYPE_LABELS[blk.type] || '段落'} · 点击编辑</span>${renderBlockHtml(blk)}`;
+        el.addEventListener('click', (e) => {
+          if (e.target.closest('a.paper-link') || e.target.closest('[data-fig-ui="1"]') || el.classList.contains('editing')) return;
+          openBlockEditor(idx);
+        });
+        frag.appendChild(el);
+      });
+      sheetEl.appendChild(frag);
+      hydrateImages(sheetEl);
+      refreshAllFigureTags();
+      container.scrollTop = scrollTop;
+      schedulePaginate(20);
+    }
+
+    container.addEventListener('scroll', () => {
+      if (scrollRaf) return;
+      scrollRaf = requestAnimationFrame(() => { scrollRaf = 0; updatePageBadge(); });
+    }, { passive: true });
+
+    if (typeof ResizeObserver !== 'undefined') {
+      new ResizeObserver(() => schedulePaginate(120)).observe(container);
+    }
+
+    if (pageBadgeEl) {
+      pageBadgeEl.addEventListener('click', (e) => {
+        if (e.target.closest('.pb-copy-btn') && pendingFigItems.length && onCopyPrompt) {
+          onCopyPrompt(formatFigurePrompt(pendingFigItems, filePath), pendingFigItems.length);
+          return;
+        }
+        if (e.target.closest('.pb-fig-pill') && pendingFigItems.length) {
+          const item = pendingFigItems[figJumpCursor % pendingFigItems.length];
+          figJumpCursor++;
+          if (item && item.el) {
+            item.el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            item.el.classList.remove('sync-flash');
+            void item.el.offsetWidth;
+            item.el.classList.add('sync-flash');
+          }
+          return;
+        }
+        if (e.target.closest('.pb-warn-pill') && wideMathBlocks.length) {
+          const target = wideMathBlocks[wideJumpCursor % wideMathBlocks.length];
+          wideJumpCursor++;
+          if (target) {
+            target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            target.classList.remove('sync-flash');
+            void target.offsetWidth;
+            target.classList.add('sync-flash');
+          }
+        }
+      });
+    }
+
+    container.addEventListener('mousedown', (e) => {
+      if (activeIdx < 0 || e.target.closest('.paper-block.editing')) return;
+      const other = e.target.closest('.paper-block');
+      const prevIdx = activeIdx;
+      const targetIdx = other ? Number(other.dataset.idx) : -1;
+      commitActive(false);
+      if (targetIdx >= 0 && targetIdx !== prevIdx) {
+        e.preventDefault();
+        requestAnimationFrame(() => openBlockEditor(targetIdx));
+      }
+    });
+
+    return {
+      syncFromSource(nextText, { nextPath, preset, highlightChanges = false } = {}) {
+        if (nextPath && nextPath !== filePath) {
+          clearImgCache();
+          filePath = nextPath;
+          undoStack.length = 0;
+          figureTagsByRel = {};
+          openTagIdx = -1;
+        }
+        if (preset) { currentPreset = preset; applyPresetStyle(sheetEl, preset); }
+        const prevRaws = highlightChanges ? blocks.map((b) => b.raw) : null;
+        fullText = String(nextText || '');
+        activeIdx = -1;
+        activeTa = null;
+        const nextBlocks = parseBlocks(fullText).blocks;
+        let changed = null;
+        if (prevRaws) {
+          changed = new Set();
+          nextBlocks.forEach((b, i) => { if (prevRaws[i] !== b.raw) changed.add(i); });
+        }
+        renderAll(changed);
+      },
+      applyPreset(preset) { currentPreset = preset; applyPresetStyle(sheetEl, preset); schedulePaginate(40); },
+      setFigureTags(byRel) { figureTagsByRel = byRel || {}; refreshAllFigureTags(); schedulePaginate(40); },
+      refreshImages() { clearImgCache(); hydrateImages(sheetEl, true); },
+      getEditingBlockMeta() {
+        if (activeIdx < 0 || !activeTa || !blocks[activeIdx]) return null;
+        return { idx: activeIdx, baseRaw: blocks[activeIdx].raw, liveRaw: activeTa.value };
+      },
+      getPageCount() { return totalPages; },
+      getLiveContent,
+      isEditing() { return activeIdx >= 0; },
+      commitActive,
+      undo() {
+        if (activeIdx >= 0 || !undoStack.length) return false;
+        const prev = undoStack.pop();
+        fullText = prev;
+        renderAll();
+        if (onTextChange) onTextChange(fullText, { immediateSave: true });
+        return true;
+      },
+      getBlockCount() { return blocks.length; },
+    };
+  }
+
+  window.PaperEditor = { createPaperEditor, parseBlocks, spliceBlockText };
+})();

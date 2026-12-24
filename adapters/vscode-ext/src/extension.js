@@ -1,0 +1,294 @@
+'use strict';
+
+const vscode = require('vscode');
+const path = require('node:path');
+const fs = require('node:fs');
+const crypto = require('node:crypto');
+const os = require('node:os');
+const { spawn, spawnSync } = require('node:child_process');
+
+let coreProc = null;
+let coreInfo = null;
+let coreStartPromise = null;
+
+function resolveCoreServerPath(extensionPath) {
+  const candidates = [
+    path.join(extensionPath, 'core', 'server.mjs'),
+    path.resolve(extensionPath, '..', '..', 'core', 'server.mjs'),
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  throw new Error('找不到内置 core/server.mjs，请重新构建或安装 md-word-preview 扩展');
+}
+
+function resolveNodeRuntime() {
+  try {
+    const chk = spawnSync('node', ['-v'], { encoding: 'utf8', timeout: 2500, windowsHide: true });
+    if (chk.status === 0 && /^v(\d+)/.test((chk.stdout || '').trim())) {
+      const major = Number.parseInt(RegExp.$1, 10);
+      if (major >= 18) return { cmd: 'node', extraEnv: {} };
+    }
+  } catch {}
+  return { cmd: process.execPath, extraEnv: { ELECTRON_RUN_AS_NODE: '1' } };
+}
+
+function getConfig() {
+  const cfg = vscode.workspace.getConfiguration('mdWordPreview');
+  return {
+    followActiveMarkdown: cfg.get('followActiveMarkdown', true),
+    dataDir: String(cfg.get('dataDir', '') || '').trim(),
+    pythonPath: String(cfg.get('pythonPath', '') || '').trim(),
+    renderBackend: String(cfg.get('renderBackend', 'auto') || 'auto').trim(),
+  };
+}
+
+async function ensureCoreRunning(extensionPath) {
+  if (coreInfo && coreProc && !coreProc.killed) return coreInfo;
+  if (coreStartPromise) return coreStartPromise;
+
+  coreStartPromise = new Promise((resolveP, rejectP) => {
+    const serverScript = resolveCoreServerPath(extensionPath);
+    const cfg = getConfig();
+    const token = crypto.randomBytes(12).toString('hex');
+    const rt = resolveNodeRuntime();
+    const args = [serverScript, '--host', '127.0.0.1', '--port', '0', '--mode', 'vscode', '--token', token];
+    if (cfg.dataDir) args.push('--data-dir', cfg.dataDir);
+    if (cfg.pythonPath) args.push('--python', cfg.pythonPath);
+    if (cfg.renderBackend) args.push('--backend', cfg.renderBackend);
+
+    const env = { ...process.env, ...rt.extraEnv };
+    delete env.ANTIGRAVITY_SIDECAR_WEB_PORT;
+    delete env.ANTIGRAVITY_SIDECAR_UI_TOKEN;
+
+    const child = spawn(rt.cmd, args, {
+      cwd: path.dirname(serverScript),
+      env,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    coreProc = child;
+
+    let settled = false;
+    let stdoutBuf = '';
+    let stderrBuf = '';
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        try { child.kill(); } catch {}
+        rejectP(new Error(`启动 md-word-preview 核心超时: ${stderrBuf.slice(-300)}`));
+      }
+    }, 15000);
+
+    child.stdout.on('data', (chunk) => {
+      stdoutBuf += chunk.toString('utf8');
+      const m = stdoutBuf.match(/listening on (http:\/\/127\.0\.0\.1:(\d+))/);
+      if (m && !settled) {
+        settled = true;
+        clearTimeout(timer);
+        coreInfo = { baseUrl: m[1], port: Number.parseInt(m[2], 10), token, dataDir: cfg.dataDir };
+        resolveP(coreInfo);
+      }
+    });
+    child.stderr.on('data', (chunk) => { stderrBuf += chunk.toString('utf8'); });
+    child.on('exit', () => {
+      coreProc = null;
+      coreInfo = null;
+      coreStartPromise = null;
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        rejectP(new Error(`md-word-preview 核心异常退出: ${stderrBuf.slice(-300)}`));
+      }
+    });
+  });
+
+  try {
+    return await coreStartPromise;
+  } finally {
+    coreStartPromise = null;
+  }
+}
+
+function getActiveMarkdownPath() {
+  const ed = vscode.window.activeTextEditor;
+  if (!ed || !ed.document || ed.document.isUntitled) return '';
+  const fsPath = ed.document.uri.fsPath || '';
+  return /\.(md|markdown)$/i.test(fsPath) ? fsPath : '';
+}
+
+async function notifyCoreOpenFile(filePath) {
+  if (!coreInfo || !filePath) return;
+  try {
+    await fetch(`${coreInfo.baseUrl}/api/open-file`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Sidecar-Token': coreInfo.token,
+      },
+      body: JSON.stringify({ path: filePath, source: 'vscode-ext' }),
+    });
+  } catch {}
+}
+
+function escHtmlAttr(s) {
+  return String(s || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+async function buildWebviewHtml(info, initialFile = '') {
+  const extOriginUri = await vscode.env.asExternalUri(vscode.Uri.parse(info.baseUrl));
+  const target = new URL('/', extOriginUri.toString(true));
+  target.searchParams.set('token', info.token);
+  target.searchParams.set('host', 'vscode');
+  if (initialFile) target.searchParams.set('file', initialFile);
+  const frameSrc = target.toString();
+  const frameOrigin = target.origin;
+  const nonce = crypto.randomBytes(12).toString('hex');
+
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; frame-src ${frameOrigin} http://127.0.0.1:* http://localhost:*; style-src 'unsafe-inline'; script-src 'nonce-${nonce}';" />
+  <style>
+    html, body, iframe { margin: 0; padding: 0; width: 100%; height: 100%; border: 0; overflow: hidden; background: transparent; }
+  </style>
+</head>
+<body>
+  <iframe id="mdwpFrame" src="${escHtmlAttr(frameSrc)}" allow="clipboard-read; clipboard-write"></iframe>
+  <script nonce="${nonce}">
+    const frame = document.getElementById('mdwpFrame');
+    const targetOrigin = ${JSON.stringify(frameOrigin)};
+    window.addEventListener('message', (ev) => {
+      if (ev.data && ev.data.type === 'mdwp:open-file' && frame && frame.contentWindow) {
+        frame.contentWindow.postMessage(ev.data, targetOrigin);
+      }
+    });
+  </script>
+</body>
+</html>`;
+}
+
+class MdWordPreviewViewProvider {
+  constructor(extensionPath) {
+    this.extensionPath = extensionPath;
+    this.view = null;
+  }
+
+  async resolveWebviewView(webviewView) {
+    this.view = webviewView;
+    webviewView.webview.options = { enableScripts: true };
+    try {
+      const info = await ensureCoreRunning(this.extensionPath);
+      const activeMd = getActiveMarkdownPath();
+      webviewView.webview.html = await buildWebviewHtml(info, activeMd);
+    } catch (err) {
+      webviewView.webview.html = `<body style="padding:16px;font-family:sans-serif;color:#ef4444;"><h3>Word 论文预览启动失败</h3><p>${String(err.message || err)}</p></body>`;
+    }
+    webviewView.onDidDispose(() => { this.view = null; });
+  }
+
+  async openFile(filePath) {
+    if (!filePath) return;
+    await notifyCoreOpenFile(filePath);
+    if (this.view) {
+      this.view.webview.postMessage({ type: 'mdwp:open-file', path: filePath });
+    }
+  }
+}
+
+function activate(context) {
+  const provider = new MdWordPreviewViewProvider(context.extensionPath);
+  let splitPanel = null;
+
+  context.subscriptions.push(
+    vscode.window.registerWebviewViewProvider('mdWordPreview.sidebar', provider, {
+      webviewOptions: { retainContextWhenHidden: true },
+    }),
+  );
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand('mdWordPreview.openCurrentFile', async () => {
+      const mdPath = getActiveMarkdownPath();
+      await vscode.commands.executeCommand('mdWordPreview.sidebar.focus');
+      await ensureCoreRunning(context.extensionPath);
+      if (mdPath) await provider.openFile(mdPath);
+    }),
+  );
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand('mdWordPreview.openInColumn', async () => {
+      const info = await ensureCoreRunning(context.extensionPath);
+      const mdPath = getActiveMarkdownPath();
+      if (splitPanel) {
+        splitPanel.reveal(vscode.ViewColumn.Beside, true);
+        if (mdPath) {
+          await notifyCoreOpenFile(mdPath);
+          splitPanel.webview.postMessage({ type: 'mdwp:open-file', path: mdPath });
+        }
+        return;
+      }
+      splitPanel = vscode.window.createWebviewPanel(
+        'mdWordPreviewPanel',
+        'Word 论文预览',
+        { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true },
+        { enableScripts: true, retainContextWhenHidden: true },
+      );
+      splitPanel.webview.html = await buildWebviewHtml(info, mdPath);
+      splitPanel.onDidDispose(() => { splitPanel = null; });
+    }),
+  );
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand('mdWordPreview.toggleFollow', async () => {
+      const cfg = vscode.workspace.getConfiguration('mdWordPreview');
+      const next = !cfg.get('followActiveMarkdown', true);
+      await cfg.update('followActiveMarkdown', next, vscode.ConfigurationTarget.Global);
+      vscode.window.showInformationMessage(`Word 论文预览：${next ? '已开启' : '已关闭'}自动跟随当前 Markdown`);
+    }),
+  );
+
+  context.subscriptions.push(
+    vscode.window.onDidChangeActiveTextEditor(async () => {
+      if (!getConfig().followActiveMarkdown) return;
+      const mdPath = getActiveMarkdownPath();
+      if (!mdPath || (!provider.view && !splitPanel)) return;
+      await notifyCoreOpenFile(mdPath);
+      if (provider.view) provider.view.webview.postMessage({ type: 'mdwp:open-file', path: mdPath });
+      if (splitPanel) splitPanel.webview.postMessage({ type: 'mdwp:open-file', path: mdPath });
+    }),
+  );
+}
+
+function cleanupStaleRuntime(pid, customDataDir) {
+  if (!pid) return;
+  try {
+    const dir = customDataDir || process.env.MD_WORD_PREVIEW_DATA_DIR || path.join(os.homedir(), '.md-word-preview');
+    const rtPath = path.join(dir, 'runtime.json');
+    if (!fs.existsSync(rtPath)) return;
+    const obj = JSON.parse(fs.readFileSync(rtPath, 'utf8'));
+    if (obj && obj.instances && typeof obj.instances === 'object') {
+      let changed = false;
+      for (const [k, v] of Object.entries(obj.instances)) {
+        if (v && Number(v.pid) === Number(pid)) { delete obj.instances[k]; changed = true; }
+      }
+      if (changed) {
+        if (Object.keys(obj.instances).length === 0) fs.rmSync(rtPath, { force: true });
+        else fs.writeFileSync(rtPath, JSON.stringify(obj, null, 2), 'utf8');
+      }
+    }
+  } catch {}
+}
+
+function deactivate() {
+  const pid = coreProc && coreProc.pid;
+  const customDir = coreInfo && coreInfo.dataDir;
+  if (coreProc && !coreProc.killed) {
+    try { coreProc.kill(); } catch {}
+  }
+  cleanupStaleRuntime(pid, customDir);
+  coreProc = null;
+  coreInfo = null;
+}
+
+module.exports = { activate, deactivate };

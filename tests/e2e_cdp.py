@@ -1,0 +1,394 @@
+# -*- coding: utf-8 -*-
+"""Full headless Edge CDP + stdio MCP E2E verification for standalone md-word-preview."""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+import websocket
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SAMPLE_MD = Path(os.environ.get("E2E_SAMPLE_MD") or (REPO_ROOT / "tests" / "fixtures" / "sample_thesis.md"))
+SHOT_DIR = Path(os.environ.get("E2E_SHOT_DIR") or (REPO_ROOT / "tests" / "artifacts"))
+CDP_PORT = 49231
+
+
+def find_browser_bin() -> Path:
+    env_bin = os.environ.get("E2E_BROWSER_BIN", "").strip()
+    if env_bin and Path(env_bin).is_file():
+        return Path(env_bin)
+    candidates = [
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    ]
+    for c in candidates:
+        if Path(c).is_file():
+            return Path(c)
+    for name in ("microsoft-edge", "google-chrome", "chromium", "chromium-browser"):
+        found = shutil.which(name)
+        if found:
+            return Path(found)
+    raise RuntimeError("No Chromium/Edge browser found; set E2E_BROWSER_BIN")
+
+
+EDGE_BIN = find_browser_bin()
+PNG_1X1 = bytes.fromhex(
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+    "0000000a49444154789c6360000000020001e221bc330000000049454e44ae426082"
+)
+
+
+class CDP:
+    def __init__(self, ws_url: str):
+        self.ws = websocket.create_connection(ws_url, timeout=20)
+        self.seq = 0
+        self.errors: list[str] = []
+        self.bad_http: list[tuple[int, str]] = []
+
+    def send(self, method: str, params: dict | None = None):
+        self.seq += 1
+        cid = self.seq
+        self.ws.send(json.dumps({"id": cid, "method": method, "params": params or {}}))
+        while True:
+            msg = json.loads(self.ws.recv())
+            if msg.get("id") == cid:
+                if "error" in msg:
+                    raise RuntimeError(f"CDP error {method}: {msg['error']}")
+                return msg.get("result", {})
+            m = msg.get("method")
+            p = msg.get("params", {})
+            if m == "Runtime.exceptionThrown":
+                self.errors.append(str(p.get("exceptionDetails", {}).get("text", p)))
+            elif m == "Network.responseReceived":
+                resp = p.get("response", {})
+                if int(resp.get("status", 200)) >= 400:
+                    self.bad_http.append((int(resp["status"]), resp.get("url", "")))
+
+    def eval(self, expr: str):
+        r = self.send("Runtime.evaluate", {"expression": expr, "returnByValue": True, "awaitPromise": True})
+        if "exceptionDetails" in r:
+            raise RuntimeError(f"JS exception: {r['exceptionDetails']}")
+        return r.get("result", {}).get("value")
+
+    def shot(self, out_png: Path):
+        data = self.send("Page.captureScreenshot", {"format": "png"})["data"]
+        out_png.write_bytes(base64.b64decode(data))
+
+    def close(self):
+        self.ws.close()
+
+
+class MCPClient:
+    def __init__(self, data_dir: Path):
+        env = os.environ.copy()
+        env["MD_WORD_PREVIEW_DATA_DIR"] = str(data_dir)
+        self.proc = subprocess.Popen(
+            ["node", str(REPO_ROOT / "mcp" / "server.mjs")],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=env, text=True, encoding="utf-8",
+        )
+        self.seq = 0
+
+    def call(self, method: str, params: dict | None = None):
+        self.seq += 1
+        req = {"jsonrpc": "2.0", "id": self.seq, "method": method, "params": params or {}}
+        self.proc.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
+        self.proc.stdin.flush()
+        line = self.proc.stdout.readline()
+        if not line:
+            raise RuntimeError(f"MCP closed unexpectedly: {self.proc.stderr.read()}")
+        return json.loads(line)
+
+    def close(self):
+        self.proc.terminate()
+        self.proc.wait(timeout=5)
+
+def start_core_server(data_dir: Path, initial_file: Path | None = None):
+    cmd = ["node", str(REPO_ROOT / "core" / "server.mjs"), "--port", "0", "--data-dir", str(data_dir)]
+    if initial_file:
+        cmd.extend(["--file", str(initial_file)])
+    env = {k: v for k, v in os.environ.items() if not k.startswith("ANTIGRAVITY_SIDECAR_")}
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, text=True, encoding="utf-8")
+    t0 = time.time()
+    url = ""
+    while time.time() - t0 < 15:
+        line = proc.stdout.readline()
+        if not line:
+            if proc.poll() is not None:
+                raise RuntimeError(f"core exited early: {proc.stderr.read()}")
+            time.sleep(0.05)
+            continue
+        m = re.search(r"listening on (http://127\.0\.0\.1:\d+)", line)
+        if m:
+            url = m.group(1)
+            break
+    if not url:
+        proc.terminate()
+        raise RuntimeError("Failed to parse core listening URL")
+    return proc, url
+
+
+def start_edge_cdp(url: str, prof_dir: Path):
+    shutil.rmtree(prof_dir, ignore_errors=True)
+    proc = subprocess.Popen([
+        str(EDGE_BIN), "--headless=new", "--disable-gpu", f"--remote-debugging-port={CDP_PORT}",
+        f"--user-data-dir={prof_dir}", "--window-size=920,960", url,
+    ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(50):
+        time.sleep(0.25)
+        try:
+            tabs = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{CDP_PORT}/json/list", timeout=2).read())
+            for t in tabs:
+                if t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
+                    return proc, t["webSocketDebuggerUrl"]
+        except Exception:
+            pass
+    proc.terminate()
+    raise RuntimeError("Edge CDP failed to start")
+
+
+def wait_for(cdp: CDP, js_cond: str, timeout_s: float = 12.0):
+    t0 = time.time()
+    while time.time() - t0 < timeout_s:
+        if cdp.eval(js_cond):
+            return
+        time.sleep(0.15)
+    diag = cdp.eval("({file: (document.getElementById('fileNameLabel')||{}).textContent, toast: (document.getElementById('toast')||{}).textContent, autoRef: (document.getElementById('chkAutoRefresh')||{}).checked})")
+    raise AssertionError(f"Timeout waiting for: {js_cond} | diag={diag} | errors={cdp.errors} | bad_http={cdp.bad_http}")
+
+
+def audit_sample_math(cdp: CDP):
+    wait_for(cdp, "document.querySelectorAll('.paper-block.paper-type-math').length >= 6")
+    time.sleep(0.6)
+    audit = cdp.eval("""(() => {
+      const mBlocks = Array.from(document.querySelectorAll('.paper-block.paper-type-math'));
+      let mmlCount = 0, katexFallback = 0, errFallback = 0, tagCollisions = [];
+      mBlocks.forEach((b, i) => {
+        const m = b.querySelector('math');
+        const k = b.querySelector('.katex');
+        const f = b.querySelector('.math-fallback');
+        if (m) mmlCount++;
+        else if (k) katexFallback++;
+        else if (f) errFallback++;
+        const tag = b.querySelector('.paper-math-tag');
+        if (m && tag) {
+          const mr = m.getBoundingClientRect(), tr = tag.getBoundingClientRect();
+          if (mr.right > tr.left + 2) tagCollisions.push({ idx: i, tag: tag.textContent, overflow: Math.round(mr.right - tr.left) });
+        }
+      });
+      const inlineAll = document.querySelectorAll('.paper-math-inline');
+      const inlineMml = document.querySelectorAll('.paper-math-inline math').length;
+      const inlineErr = document.querySelectorAll('.tml-error, .katex-error, .math-fallback').length;
+      const sampleMath = document.querySelector('.paper-type-math math');
+      const fontFam = sampleMath ? getComputedStyle(sampleMath).fontFamily : '';
+      const badge = (document.getElementById('paperPageBadge') || {}).textContent || '';
+      return { totalDisplay: mBlocks.length, mmlCount, katexFallback, errFallback,
+               inlineTotal: inlineAll.length, inlineMml, inlineErr, fontFam, tagCollisions, badge };
+    })()""")
+    print("MATH_AUDIT:", json.dumps(audit, ensure_ascii=False))
+    assert audit["totalDisplay"] >= 6 and audit["mmlCount"] == audit["totalDisplay"], audit
+    assert audit["inlineTotal"] >= 20 and audit["inlineMml"] == audit["inlineTotal"], audit
+    assert audit["katexFallback"] == 0 and audit["errFallback"] == 0 and audit["inlineErr"] == 0, audit
+    assert "Cambria Math" in audit["fontFam"] and len(audit["tagCollisions"]) == 0, audit
+
+    cdp.eval("""(() => {
+      const b = document.querySelector('.paper-block.paper-type-math');
+      if (b) b.scrollIntoView({ behavior: 'instant', block: 'start' });
+    })()""")
+    time.sleep(0.3)
+    cdp.shot(SHOT_DIR / "01_sample_math.png")
+
+    cdp.eval("document.querySelector('.paper-block.paper-type-math').click()")
+    wait_for(cdp, "document.querySelectorAll('.block-live-preview math').length >= 1")
+    time.sleep(0.25)
+    cdp.shot(SHOT_DIR / "02_live_math_editor.png")
+    cdp.eval("document.querySelector('.block-editor-bar [data-act=\"cancel\"]').click()")
+    time.sleep(0.25)
+
+def verify_tags_mcp_and_editing(cdp: CDP, data_dir: Path, work_dir: Path, base_url: str):
+    fig_img = work_dir / "fig_sample.png"
+    fig_img.write_bytes(PNG_1X1 + b"\x00\x00\x00\x00")
+
+    scratch_md = work_dir / "scratch_ch.md"
+    scratch_md.write_text(
+        "# 独立沙盒测试章\n\n第一段含公式 $M = N_e(N_e-1)/2$ 验证。\n\n"
+        "![图2-2 沙盒测试图](fig_sample.png)\n\n第二段用于测试两步删除。\n",
+        encoding="utf-8",
+    )
+    second_md = work_dir / "second_chapter.md"
+    second_md.write_text("# MCP 实时切换目标章\n\n由 MCP open_in_preview 实时推入。\n", encoding="utf-8")
+    s_sha0 = hashlib.sha256(scratch_md.read_bytes()).hexdigest()
+
+    cdp.eval(f"""(() => {{
+      document.getElementById('btnTogglePathEdit').click();
+      document.getElementById('filePathInput').value = {json.dumps(str(scratch_md))};
+      document.getElementById('btnOpenPath').click();
+    }})()""")
+    wait_for(cdp, "document.getElementById('fileNameLabel').textContent === 'scratch_ch.md' && document.querySelectorAll('.fig-add-btn').length === 1")
+
+    # 1. UI figure tag persistence + zero .md mutation
+    cdp.eval("document.querySelector('.fig-add-btn').click()")
+    wait_for(cdp, "Boolean(document.querySelector('.fig-te-ta'))")
+    assert cdp.eval("document.querySelectorAll('.paper-block.editing').length === 0")
+    cdp.eval("""(() => {
+      document.querySelector('.fig-te-ta').value = '去掉(d)，换柔和COMSOL配色';
+      document.querySelector('.fig-tag-editor [data-act="save"]').click();
+    })()""")
+    wait_for(cdp, "Boolean(document.querySelector('.fig-tag-banner.st-todo'))")
+    time.sleep(0.25)
+    cdp.shot(SHOT_DIR / "03_figure_tag_ui.png")
+    assert hashlib.sha256(scratch_md.read_bytes()).hexdigest() == s_sha0, "UI tag mutated MD!"
+
+    # Reload & verify persistence
+    cdp.eval("window.__E2E_MARK = 1")
+    cdp.send("Page.reload")
+    wait_for(cdp, "window.__E2E_MARK !== 1 && Boolean(document.querySelector('.fig-tag-banner.st-todo'))")
+    assert "COMSOL" in cdp.eval("document.querySelector('.fig-note-text').textContent")
+    assert "1 图待改" in cdp.eval("document.getElementById('paperPageBadge').textContent")
+
+    # 2. Real stdio MCP: initialize -> tools/list -> list_figure_tags -> update_figure_tag (SSE live!) -> open_in_preview (SSE live!)
+    mcp = MCPClient(data_dir)
+    try:
+        init_r = mcp.call("initialize", {"protocolVersion": "2024-11-05", "clientInfo": {"name": "e2e", "version": "1.0"}})
+        assert init_r["result"]["serverInfo"]["name"] == "md-word-preview-mcp", init_r
+        tools_r = mcp.call("tools/list")
+        tnames = [t["name"] for t in tools_r["result"]["tools"]]
+        assert set(tnames) == {"open_in_preview", "list_figure_tags", "update_figure_tag"}, tnames
+
+        list_r = mcp.call("tools/call", {"name": "list_figure_tags", "arguments": {"file_path": str(scratch_md)}})
+        list_data = json.loads(list_r["result"]["content"][0]["text"])
+        assert list_data["count"] == 1 and "COMSOL" in list_data["items"][0]["note"], list_data
+
+        # MCP updates tag to 'done' -> verify SSE updates live browser WITHOUT reload!
+        upd_r = mcp.call("tools/call", {"name": "update_figure_tag", "arguments": {
+            "md_path": str(scratch_md), "rel_src": "fig_sample.png", "status": "done", "note": "已由画图Agent完成改色",
+        }})
+        upd_data = json.loads(upd_r["result"]["content"][0]["text"])
+        assert upd_data["ok"] and upd_data["syncedLive"], upd_data
+        wait_for(cdp, "Boolean(document.querySelector('.fig-tag-banner.st-done')) && document.querySelector('.fig-note-text').textContent.includes('完成改色')")
+        assert hashlib.sha256(scratch_md.read_bytes()).hexdigest() == s_sha0, "MCP tag mutated MD!"
+
+        # MCP open_in_preview switches live browser to second_md via SSE WITHOUT reload!
+        open_r = mcp.call("tools/call", {"name": "open_in_preview", "arguments": {"file_path": str(second_md)}})
+        open_data = json.loads(open_r["result"]["content"][0]["text"])
+        assert open_data["ok"] and open_data["action"] == "switched_live", open_data
+        wait_for(cdp, "document.getElementById('fileNameLabel').textContent === 'second_chapter.md'")
+
+        # Switch back to scratch_md via MCP & test direct one-click tag delete button
+        mcp.call("tools/call", {"name": "open_in_preview", "arguments": {"file_path": str(scratch_md)}})
+        wait_for(cdp, "document.getElementById('fileNameLabel').textContent === 'scratch_ch.md' && Boolean(document.querySelector('.fig-tag-banner [data-fact=\"clear\"]'))")
+        cdp.eval("document.querySelector('.fig-tag-banner [data-fact=\"clear\"]').click()")
+        wait_for(cdp, "document.querySelectorAll('.fig-add-btn').length === 1 && !document.querySelector('.fig-tag-banner')")
+        assert hashlib.sha256(scratch_md.read_bytes()).hexdigest() == s_sha0, "Direct clear tag mutated MD!"
+        print("MCP_SSE_LIVE_PASSED")
+    finally:
+        mcp.close()
+
+    # 3. 3-way merge auto-save + image hot-reload + 2-step delete
+    cdp.eval("document.querySelectorAll('.paper-block')[1].click()")
+    wait_for(cdp, "Boolean(document.querySelector('.block-editor-ta'))")
+    cdp.eval("(() => { const ta = document.querySelector('.block-editor-ta'); ta.value = '第一段用户本地编辑并含公式 $M=66$。'; ta.dispatchEvent(new Event('input', {bubbles:true})); })()")
+    time.sleep(0.15)
+    scratch_md.write_text(
+        "# 独立沙盒测试章\n\n第一段含公式 $M = N_e(N_e-1)/2$ 验证。\n\n"
+        "![图2-2 沙盒测试图](fig_sample.png)\n\n第二段已被AI更新用于测试删除。\n",
+        encoding="utf-8",
+    )
+    wait_for(cdp, "document.body.innerText.includes('第二段已被AI更新用于测试删除') && document.body.innerText.includes('第一段用户本地编辑')")
+    time.sleep(0.35)
+    merged_txt = scratch_md.read_text(encoding="utf-8")
+    assert "第一段用户本地编辑" in merged_txt and "第二段已被AI更新用于测试删除" in merged_txt, merged_txt
+
+    src_before = cdp.eval("document.querySelector('.paper-img').src")
+    fig_img.write_bytes(PNG_1X1)
+    wait_for(cdp, f"document.querySelector('.paper-img').src !== {json.dumps(src_before)}")
+
+    # 2-step delete (no window.confirm) & reload persistence
+    cdp.eval("document.querySelectorAll('.paper-block')[3].click()")
+    wait_for(cdp, "Boolean(document.querySelector('[data-act=\"delete\"]'))")
+    cdp.eval("document.querySelector('[data-act=\"delete\"]').click()")
+    assert cdp.eval("document.querySelector('[data-act=\"delete\"]').textContent.includes('确认删除')")
+    cdp.eval("document.querySelector('[data-act=\"delete\"]').click()")
+    time.sleep(0.6)
+    cdp.eval("window.__E2E_MARK = 2")
+    cdp.send("Page.reload")
+    wait_for(cdp, "window.__E2E_MARK !== 2 && document.querySelectorAll('.paper-block').length === 3")
+    assert "第二段已被AI更新" not in scratch_md.read_text(encoding="utf-8")
+    print("EDIT_MERGE_DELETE_PASSED")
+
+def verify_real_word_render(base_url: str, work_dir: Path):
+    mini_md = work_dir / "render_mini.md"
+    mini_md.write_text("# 渲染测试\n\n测试正文段落含公式 $E = mc^2$。\n\n| 列A | 列B |\n|---|---|\n| 1 | 2 |\n", encoding="utf-8")
+    req = urllib.request.Request(
+        f"{base_url}/api/render",
+        data=json.dumps({"path": str(mini_md), "presetId": "cn-thesis", "dpi": 120}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    assert data["ok"] and data["page_count"] >= 1, data
+    assert data["render_backend"] in ("word", "libreoffice"), data
+    pg_url = f"{base_url}/api/page?cacheKey={data['cacheKey']}&file={data['pages'][0]['file']}"
+    with urllib.request.urlopen(pg_url, timeout=10) as p_resp:
+        png = p_resp.read()
+    assert png[:8] == b"\x89PNG\r\n\x1a\n", "Rendered page is not valid PNG"
+    (SHOT_DIR / "04_real_word_page1.png").write_bytes(png)
+    print(f"REAL_RENDER_PASSED: backend={data['render_backend']} pages={data['page_count']} ms={data['timings_ms']['total']}")
+
+
+def main():
+    assert SAMPLE_MD.exists(), f"Missing sample fixture: {SAMPLE_MD}"
+    assert EDGE_BIN.exists(), f"Missing browser binary: {EDGE_BIN}"
+    SHOT_DIR.mkdir(parents=True, exist_ok=True)
+    sample_sha0 = hashlib.sha256(SAMPLE_MD.read_bytes()).hexdigest()
+
+    tmp_root = Path(tempfile.mkdtemp(prefix="mdwp_e2e_"))
+    data_dir = tmp_root / "data"
+    work_dir = tmp_root / "work"
+    prof_dir = tmp_root / "edge_prof"
+    data_dir.mkdir(); work_dir.mkdir()
+
+    srv, base_url = start_core_server(data_dir, initial_file=SAMPLE_MD)
+    edge = None
+    cdp = None
+    try:
+        edge, ws_url = start_edge_cdp(base_url, prof_dir)
+        cdp = CDP(ws_url)
+        cdp.send("Page.enable"); cdp.send("Runtime.enable"); cdp.send("Network.enable")
+
+        audit_sample_math(cdp)
+        verify_tags_mcp_and_editing(cdp, data_dir, work_dir, base_url)
+        verify_real_word_render(base_url, work_dir)
+
+        assert len(cdp.errors) == 0, f"Console/JS errors: {cdp.errors}"
+        assert len(cdp.bad_http) == 0, f"HTTP >=400: {cdp.bad_http}"
+        assert hashlib.sha256(SAMPLE_MD.read_bytes()).hexdigest() == sample_sha0, "Sample MD mutated!"
+        print("ALL_STANDALONE_E2E_PASSED!")
+    finally:
+        if cdp:
+            try: cdp.close()
+            except Exception: pass
+        if edge:
+            edge.terminate()
+        srv.terminate()
+        try: srv.wait(timeout=5)
+        except Exception: srv.kill()
+        shutil.rmtree(tmp_root, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,28 @@
+{
+  "command": "node",
+  "args": [
+    "main.mjs"
+  ],
+  "env": {
+    "NODE_USE_ENV_PROXY": "0",
+    "PYTHONIOENCODING": "utf-8",
+    "PYTHONUTF8": "1"
+  },
+  "restart_policy": "always",
+  "display_name": "Word 论文预览",
+  "description": "跨平台 Markdown 仿 Word 纸面编辑与真文档排版侧栏（共享 core + MCP 联动）。",
+  "has_web_ui": true,
+  "agent_permissions": {
+    "allows_user_interactions": false
+  },
+  "ui_config": {
+    "display_name": "Word 论文预览",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "Word 论文预览"
+      }
+    ]
+  }
+}

@@ -1,0 +1,50 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build VSIX & verify
+        run: |
+          npm run build:vsix
+          npm run test:composite
+      - name: Bundle standalone Antigravity plugin zip
+        run: |
+          python3 - <<'PY'
+          import os, shutil, zipfile
+          from pathlib import Path
+          stage = Path("dist/_agy_stage/md-word-preview")
+          shutil.rmtree(stage.parent, ignore_errors=True)
+          shutil.copytree("adapters/agy-plugin", stage, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "sync-to-agy.mjs"))
+          shutil.copytree("core", stage / "sidecars/word-preview/core", ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "cache"))
+          for f in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
+              shutil.copy2(f, stage / f)
+          out = Path("dist/md-word-preview-agy-plugin.zip")
+          with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+              for root, _, files in os.walk(stage.parent):
+                  for fn in sorted(files):
+                      full = Path(root) / fn
+                      zf.write(full, full.relative_to(stage.parent).as_posix())
+          print("Built:", out)
+          PY
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.vsix
+            dist/md-word-preview-agy-plugin.zip

@@ -1,0 +1,1253 @@
+(function () {
+  const $ = (id) => document.getElementById(id);
+
+  const state = {
+    filePath: '',
+    eol: '\n',
+    mtimeMs: 0,
+    contentHash: '',
+    assetsStamp: '',
+    tagsStamp: '',
+    assetVersion: '',
+    bootId: '',
+    dirty: false,
+    mode: 'welcome',
+    presets: [],
+    presetId: 'cn-thesis',
+    capabilities: null,
+    autoRefresh: true,
+    rendering: false,
+    zoomMode: 'fit',
+    zoomPct: 100,
+    blobUrls: [],
+    toastTimer: null,
+  };
+
+  function getFetcher() {
+    return window.sidecar && typeof window.sidecar.fetch === 'function'
+      ? window.sidecar.fetch.bind(window.sidecar)
+      : window.fetch.bind(window);
+  }
+
+  async function api(url, opts = {}) {
+    const reqOpts = { ...opts };
+    if (reqOpts.body && typeof reqOpts.body !== 'string') reqOpts.body = JSON.stringify(reqOpts.body);
+    const resp = await getFetcher()(url, reqOpts);
+    const data = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
+    if (!resp.ok || data.ok === false) {
+      const err = new Error(data.error || `请求失败 (${resp.status})`);
+      err.status = resp.status;
+      err.data = data;
+      throw err;
+    }
+    return data;
+  }
+
+  function isSameFilePath(a, b) {
+    const sa = String(a || '').trim();
+    const sb = String(b || '').trim();
+    if (!sa || !sb) return false;
+    const isCaseSensitive = state.capabilities && state.capabilities.platform === 'linux';
+    return isCaseSensitive ? sa === sb : sa.toLowerCase() === sb.toLowerCase();
+  }
+
+  function findUniqueLineSlice(haystack, needle) {
+    if (!needle.length) return -1;
+    let found = -1;
+    for (let i = 0; i <= haystack.length - needle.length; i++) {
+      let ok = true;
+      for (let j = 0; j < needle.length; j++) {
+        if (haystack[i + j] !== needle[j]) { ok = false; break; }
+      }
+      if (ok) {
+        if (found >= 0) return -1;
+        found = i;
+      }
+    }
+    return found;
+  }
+
+  function tryThreeWayMerge(baseText, localText, diskText) {
+    const base = String(baseText ?? '');
+    const local = String(localText ?? '');
+    const disk = String(diskText ?? '');
+    if (local === base || local === disk) return { ok: true, merged: disk, hadLocalChanges: false };
+
+    const eol = disk.includes('\r\n') ? '\r\n' : '\n';
+    const bLines = base.replace(/\r\n/g, '\n').split('\n');
+    const lLines = local.replace(/\r\n/g, '\n').split('\n');
+    const dLines = disk.replace(/\r\n/g, '\n').split('\n');
+
+    let p = 0;
+    while (p < bLines.length && p < lLines.length && bLines[p] === lLines[p]) p++;
+    let s = 0;
+    while (s < bLines.length - p && s < lLines.length - p && bLines[bLines.length - 1 - s] === lLines[lLines.length - 1 - s]) s++;
+
+    const oldSlice = bLines.slice(p, bLines.length - s);
+    const newSlice = lLines.slice(p, lLines.length - s);
+
+    if (oldSlice.length > 0 && oldSlice.some((ln) => ln.trim().length > 0)) {
+      const idx = findUniqueLineSlice(dLines, oldSlice);
+      if (idx >= 0) {
+        const merged = [...dLines.slice(0, idx), ...newSlice, ...dLines.slice(idx + oldSlice.length)].join(eol);
+        return { ok: true, merged, hadLocalChanges: true };
+      }
+    } else if (oldSlice.length === 0 && newSlice.length > 0) {
+      const ctxBefore = [];
+      for (let k = p - 1; k >= 0 && ctxBefore.length < 4; k--) {
+        ctxBefore.unshift(bLines[k]);
+        if (bLines[k].trim()) break;
+      }
+      const ctxAfter = [];
+      for (let k = bLines.length - s; k < bLines.length && ctxAfter.length < 4; k++) {
+        ctxAfter.push(bLines[k]);
+        if (bLines[k].trim()) break;
+      }
+      const anchor = [...ctxBefore, ...ctxAfter];
+      if (anchor.length > 0 && anchor.some((ln) => ln.trim().length > 0)) {
+        const idx = findUniqueLineSlice(dLines, anchor);
+        if (idx >= 0) {
+          const insAt = idx + ctxBefore.length;
+          const merged = [...dLines.slice(0, insAt), ...newSlice, ...dLines.slice(insAt)].join(eol);
+          return { ok: true, merged, hadLocalChanges: true };
+        }
+      }
+    }
+    return { ok: false };
+  }
+
+  async function fetchBlobUrl(url) {
+    const resp = await getFetcher()(url, { method: 'GET' });
+    if (!resp.ok) throw new Error(`图片加载失败 (${resp.status})`);
+    const objUrl = URL.createObjectURL(await resp.blob());
+    state.blobUrls.push(objUrl);
+    return objUrl;
+  }
+
+  function clearBlobUrls() {
+    for (const u of state.blobUrls) URL.revokeObjectURL(u);
+    state.blobUrls = [];
+  }
+
+  function toast(msg, isError = false) {
+    const el = $('toast');
+    el.textContent = msg;
+    el.classList.toggle('error', Boolean(isError));
+    el.classList.remove('hidden');
+    clearTimeout(state.toastTimer);
+    if (!isError) {
+      state.toastTimer = setTimeout(() => el.classList.add('hidden'), 2600);
+    }
+  }
+
+  function baseName(p) {
+    return String(p || '').split(/[\\/]/).pop() || '选择 Markdown 文件…';
+  }
+
+  let paperEditor = null;
+
+  async function fetchPaperAssetUrl(url) {
+    const resp = await getFetcher()(url, { method: 'GET' });
+    if (!resp.ok) throw new Error(`资源加载失败 (${resp.status})`);
+    return URL.createObjectURL(await resp.blob());
+  }
+
+  function getActivePreset() {
+    return state.presets.find((p) => p.id === state.presetId) || state.presets[0] || null;
+  }
+
+  function updateMeta() {
+    const txt = $('mdEditor').value;
+    const lines = txt ? txt.split(/\r?\n/).length : 0;
+    const blocks = paperEditor ? paperEditor.getBlockCount() : 0;
+    $('dirtyDot').classList.toggle('hidden', !state.dirty);
+    $('editorPathFoot').textContent = state.filePath || '';
+    const status = state.dirty ? ' · 未保存' : ' · 已保存';
+    $('metaText').textContent = state.filePath ? `${txt.length} 字 · ${lines} 行${status}` : '';
+    if ($('paperMetaText')) {
+      $('paperMetaText').textContent = state.filePath ? `${txt.length} 字 · ${blocks} 块${status}` : '';
+    }
+  }
+
+  function setMode(mode) {
+    if (state.mode === 'paper' && mode !== 'paper' && paperEditor) paperEditor.commitActive(false);
+    state.mode = mode;
+    $('welcomeView').classList.toggle('active', mode === 'welcome');
+    $('paperView').classList.toggle('active', mode === 'paper');
+    $('editorView').classList.toggle('active', mode === 'edit');
+    $('previewView').classList.toggle('active', mode === 'preview');
+    $('btnModePaper').classList.toggle('active', mode === 'paper');
+    $('btnModeEdit').classList.toggle('active', mode === 'edit');
+    $('btnModePreview').classList.toggle('active', mode === 'preview');
+    if (mode === 'paper' && paperEditor && state.filePath) {
+      paperEditor.syncFromSource(restoreEol($('mdEditor').value), { nextPath: state.filePath, preset: getActivePreset() });
+      updateMeta();
+    }
+  }
+
+  function renderPresetOptions() {
+    const sel = $('presetSelect');
+    sel.innerHTML = '';
+    for (const p of state.presets) {
+      const opt = document.createElement('option');
+      opt.value = p.id;
+      opt.textContent = p.kind === 'docx' ? `[模板] ${p.name}` : p.name;
+      opt.title = p.description || p.name;
+      sel.appendChild(opt);
+    }
+    if (state.presets.some((p) => p.id === state.presetId)) sel.value = state.presetId;
+    else if (state.presets[0]) { state.presetId = state.presets[0].id; sel.value = state.presetId; }
+    const cur = state.presets.find((p) => p.id === state.presetId);
+    $('btnDeletePreset').classList.toggle('hidden', !cur || cur.builtin);
+  }
+
+  let autoSaveTimer = null;
+  let activeSavePromise = null;
+  let saveQueued = false;
+  let saveQueuedSilent = true;
+  let lastSavedContent = '';
+
+  function draftKey(p) { return `wp_draft_v1::${String(p || '').toLowerCase()}`; }
+
+  function saveShadowDraft(content) {
+    if (!state.filePath) return;
+    try {
+      localStorage.setItem(draftKey(state.filePath), JSON.stringify({ content, savedAt: Date.now() }));
+    } catch {}
+  }
+
+  function clearShadowDraft(p = state.filePath) {
+    if (!p) return;
+    try { localStorage.removeItem(draftKey(p)); } catch {}
+  }
+
+  function restoreEol(text) {
+    const norm = String(text ?? '').replace(/\r\n/g, '\n');
+    return state.eol === '\r\n' ? norm.replace(/\n/g, '\r\n') : norm;
+  }
+
+  function getLiveFullText() {
+    if (state.mode === 'paper' && paperEditor) {
+      return paperEditor.getLiveContent();
+    }
+    return restoreEol($('mdEditor').value);
+  }
+
+  function scheduleAutoSave(delay = 1000) {
+    if (!state.filePath) return;
+    saveShadowDraft(getLiveFullText());
+    clearTimeout(autoSaveTimer);
+    autoSaveTimer = setTimeout(() => {
+      saveFile({ silent: true, keepEditing: true }).catch(() => {});
+    }, delay);
+  }
+
+  function emergencyFlush() {
+    if (!state.filePath || !state.dirty) return;
+    const live = getLiveFullText();
+    if (live === lastSavedContent) return;
+    saveShadowDraft(live);
+    try {
+      getFetcher()('/api/file/save', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          path: state.filePath,
+          content: live,
+          baseHash: state.contentHash || undefined,
+        }),
+        keepalive: true,
+      }).catch(() => {});
+    } catch {}
+  }
+
+  let openingFileTarget = '';
+
+  async function openFile(filePath, autoPreview = false) {
+    const p = String(filePath || '').trim();
+    if (!p) return;
+    if (openingFileTarget && isSameFilePath(openingFileTarget, p)) return;
+    openingFileTarget = p;
+    try {
+      if (state.filePath && state.dirty && !isSameFilePath(state.filePath, p)) {
+        await saveFile({ silent: true, keepEditing: false }).catch(() => {});
+      }
+      const data = await api(`/api/file?path=${encodeURIComponent(p)}`);
+    let content = data.content;
+    let recovered = false;
+    try {
+      const rawDraft = localStorage.getItem(draftKey(data.path));
+      if (rawDraft) {
+        const d = JSON.parse(rawDraft);
+        if (d && typeof d.content === 'string' && d.savedAt > data.mtimeMs + 100 && d.content !== data.content) {
+          content = d.content;
+          recovered = true;
+        } else {
+          clearShadowDraft(data.path);
+        }
+      }
+    } catch {}
+
+    state.filePath = data.path;
+    state.eol = data.content.includes('\r\n') ? '\r\n' : '\n';
+    state.mtimeMs = data.mtimeMs;
+    state.contentHash = data.contentHash || '';
+    state.assetsStamp = data.assetsStamp || '';
+    state.tagsStamp = data.tagsStamp || '';
+    if (data.bootId) state.bootId = data.bootId;
+    if (data.assetVersion) state.assetVersion = data.assetVersion;
+    state.dirty = recovered;
+    lastSavedContent = data.content;
+    $('filePathInput').value = data.path;
+    $('fileNameLabel').textContent = baseName(data.path);
+    $('fileNameLabel').title = data.path;
+    $('mdEditor').value = content;
+    $('pathInputBar').classList.add('hidden');
+    if (paperEditor) {
+      paperEditor.syncFromSource(content, { nextPath: data.path, preset: getActivePreset() });
+      loadFigureTagsForFile(data.path).catch(() => {});
+    }
+    updateMeta();
+    if (recovered) {
+      await saveFile({ silent: true, keepEditing: true }).catch(() => {});
+      toast('已自动恢复上次未落盘改动并保存');
+    }
+    if (window.parent && window.parent !== window) {
+      try { window.parent.postMessage({ type: 'mdwp:file-opened', path: data.path }, '*'); } catch {}
+    }
+    if (window.sidecar && window.sidecar.ui && typeof window.sidecar.ui.setTabTitle === 'function') {
+      try { window.sidecar.ui.setTabTitle(`${baseName(data.path)} · 论文预览`); } catch {}
+    }
+    if (autoPreview || state.mode === 'preview') {
+      await renderPreview(false);
+    } else if (state.mode === 'edit') {
+      setMode('edit');
+      if (!recovered) toast(`已打开 ${baseName(data.path)}`);
+    } else {
+      setMode('paper');
+      if (!recovered) toast(`已打开 ${baseName(data.path)}（已开启自动保存，点击段落即可编辑）`);
+    }
+    } finally {
+      if (isSameFilePath(openingFileTarget, p)) openingFileTarget = '';
+    }
+  }
+
+  let conflictForceArmedUntil = 0;
+
+  async function saveFile({ silent = false, keepEditing = false, force = false } = {}) {
+    if (!state.filePath) { if (!silent) toast('请先打开一个 Markdown 文件', true); return false; }
+    clearTimeout(autoSaveTimer);
+    if (activeSavePromise) {
+      saveQueued = true;
+      if (!silent) saveQueuedSilent = false;
+      await activeSavePromise.catch(() => {});
+      if (activeSavePromise) await activeSavePromise.catch(() => {});
+      return true;
+    }
+    if (!keepEditing && paperEditor && paperEditor.isEditing()) paperEditor.commitActive(false);
+    const contentToSave = getLiveFullText();
+    if (state.mode !== 'edit') $('mdEditor').value = contentToSave;
+    const allowForce = force || (!silent && Date.now() < conflictForceArmedUntil);
+    const runSave = async () => {
+      try {
+        let data;
+        let finalContent = contentToSave;
+        let mergedExternal = false;
+        try {
+          data = await api('/api/file/save', {
+            method: 'POST',
+            body: {
+              path: state.filePath,
+              content: contentToSave,
+              baseHash: (!allowForce && state.contentHash) ? state.contentHash : undefined,
+              force: allowForce,
+            },
+          });
+        } catch (err) {
+          if (err.status === 409 && err.data && err.data.conflict && typeof err.data.diskContent === 'string') {
+            const m = tryThreeWayMerge(lastSavedContent, contentToSave, err.data.diskContent);
+            if (m.ok) {
+              finalContent = m.merged;
+              data = await api('/api/file/save', {
+                method: 'POST',
+                body: { path: state.filePath, content: finalContent, baseHash: err.data.diskHash },
+              });
+              mergedExternal = true;
+            } else {
+              saveShadowDraft(contentToSave);
+              conflictForceArmedUntil = Date.now() + 6000;
+              toast('检测到 AI 同时改了当前段落：草稿已保底保存，6 秒内再按 Ctrl+S 可保留您的版本', true);
+              return false;
+            }
+          } else {
+            throw err;
+          }
+        }
+        conflictForceArmedUntil = 0;
+        state.mtimeMs = data.mtimeMs;
+        state.contentHash = data.contentHash || state.contentHash;
+        if (data.assetsStamp) {
+          const imgChanged = Boolean(state.assetsStamp && data.assetsStamp !== state.assetsStamp);
+          state.assetsStamp = data.assetsStamp;
+          if (imgChanged && paperEditor) paperEditor.refreshImages();
+        }
+        lastSavedContent = finalContent;
+        if (mergedExternal) {
+          state.eol = finalContent.includes('\r\n') ? '\r\n' : '\n';
+          $('mdEditor').value = finalContent;
+          if (paperEditor) {
+            paperEditor.syncFromSource(finalContent, { nextPath: state.filePath, preset: getActivePreset(), highlightChanges: true });
+          }
+        }
+        if (mergedExternal || getLiveFullText() === finalContent) {
+          state.dirty = false;
+          clearShadowDraft();
+        }
+        updateMeta();
+        if (mergedExternal) toast('已自动合并 AI 最新更新并保存您的修改');
+        else if (!silent) toast('已保存到原文件');
+        return true;
+      } finally {
+        activeSavePromise = null;
+        if (saveQueued) {
+          const nextSilent = saveQueuedSilent;
+          saveQueued = false;
+          saveQueuedSilent = true;
+          await saveFile({ silent: nextSilent, keepEditing: nextSilent }).catch(() => {});
+        }
+      }
+    };
+    activeSavePromise = runSave();
+    return activeSavePromise;
+  }
+
+  function applyZoom() {
+    $('zoomLabel').textContent = state.zoomMode === 'fit' ? '适宽' : `${state.zoomPct}%`;
+    document.querySelectorAll('.page-img').forEach((img) => {
+      img.style.width = state.zoomMode === 'fit'
+        ? 'min(100%, 760px)'
+        : `${Math.round(760 * (state.zoomPct / 100))}px`;
+    });
+  }
+
+  function getBackendLabel() {
+    const b = state.capabilities && state.capabilities.preferredRenderBackend;
+    if (b === 'libreoffice') return 'LibreOffice';
+    if (b === 'word') return 'Microsoft Word';
+    return 'Word / LibreOffice';
+  }
+
+  function showSkeleton() {
+    $('floatingBar').classList.add('hidden');
+    $('pagesContainer').innerHTML = `
+      <div class="skeleton-page">
+        <div class="sk-line sk-title"></div>
+        <div class="sk-line sk-sub"></div>
+        <div class="sk-line"></div>
+        <div class="sk-line"></div>
+        <div class="sk-line sk-short"></div>
+        <div class="sk-line sk-sub"></div>
+        <div class="sk-line"></div>
+        <div class="sk-line"></div>
+        <div class="sk-hint">正在调用本机 ${getBackendLabel()} 渲染论文排版…</div>
+      </div>`;
+  }
+
+  async function renderPreview(force = false) {
+    if (!state.filePath) { toast('请先选择一个 .md 文件', true); return; }
+    if (state.rendering) return;
+    state.rendering = true;
+    setMode('preview');
+    $('btnModePreview').disabled = true;
+    showSkeleton();
+
+    try {
+      if (state.dirty) {
+        const savedOk = await saveFile({ silent: true, keepEditing: false });
+        if (!savedOk) {
+          state.rendering = false;
+          $('btnModePreview').disabled = false;
+          return;
+        }
+      }
+      const res = await api('/api/render', {
+        method: 'POST',
+        body: {
+          path: state.filePath,
+          presetId: state.presetId,
+          dpi: 150,
+          force,
+        },
+      });
+      clearBlobUrls();
+      const box = $('pagesContainer');
+      box.innerHTML = '';
+
+      for (const pg of res.pages) {
+        const card = document.createElement('div');
+        card.className = 'page-card';
+        const img = document.createElement('img');
+        img.className = 'page-img';
+        img.alt = `第 ${pg.page} 页`;
+        const badge = document.createElement('div');
+        badge.className = 'page-badge';
+        badge.textContent = `${pg.page} / ${res.page_count}`;
+        card.appendChild(img);
+        card.appendChild(badge);
+        box.appendChild(card);
+
+        const imgUrl = `/api/page?cacheKey=${encodeURIComponent(res.cacheKey)}&file=${encodeURIComponent(pg.file)}`;
+        fetchBlobUrl(imgUrl).then((u) => { img.src = u; }).catch(() => { img.alt = '图片加载失败'; });
+      }
+      applyZoom();
+      const tag = res.cached ? '缓存' : `${(res.timings_ms.total / 1000).toFixed(1)}s`;
+      $('pageSummary').textContent = `共 ${res.page_count} 页 · ${tag}`;
+      $('floatingBar').classList.remove('hidden');
+      toast(`Word 渲染完成（共 ${res.page_count} 页，${tag}）`);
+    } catch (err) {
+      $('pagesContainer').innerHTML = `<div class="welcome-card"><h3>渲染未成功</h3><p>${err.message}</p></div>`;
+      toast(`渲染失败: ${err.message}`, true);
+    } finally {
+      state.rendering = false;
+      $('btnModePreview').disabled = false;
+    }
+  }
+
+  async function doExport(openInWord) {
+    if (!state.filePath) return toast('请先打开一个 .md 文件', true);
+    if (state.dirty) {
+      const savedOk = await saveFile({ silent: true, keepEditing: false });
+      if (!savedOk) return;
+    }
+    toast(openInWord ? '正在生成并在 Word 中打开…' : '正在导出 .docx…');
+    try {
+      const res = await api('/api/export', {
+        method: 'POST',
+        body: {
+          path: state.filePath,
+          presetId: state.presetId,
+          openInWord,
+        },
+      });
+      updateMeta();
+      toast(openInWord ? `已在 Word 打开 ${baseName(res.docx_path)}` : `已导出 ${res.docx_path}`);
+    } catch (err) {
+      toast(`导出失败: ${err.message}`, true);
+    }
+  }
+
+  let syncingExternal = false;
+  let reloadScheduled = false;
+  let lastConflictDiskHash = '';
+
+  async function syncExternalChanges() {
+    if (syncingExternal || reloadScheduled || state.rendering || activeSavePromise) return;
+    syncingExternal = true;
+    try {
+      const st = state.filePath
+        ? await api(`/api/file/stat?path=${encodeURIComponent(state.filePath)}`)
+        : await api('/health');
+
+      if ((state.bootId && st.bootId && st.bootId !== state.bootId) ||
+          (state.assetVersion && st.assetVersion && st.assetVersion !== state.assetVersion)) {
+        if (state.filePath && (state.dirty || (paperEditor && paperEditor.isEditing()))) {
+          const ok = await saveFile({ silent: true, keepEditing: false }).catch(() => false);
+          if (!ok) return;
+        }
+        reloadScheduled = true;
+        toast('检测到侧栏插件已更新，已自动保存并正在刷新…');
+        setTimeout(() => location.reload(), 260);
+        return;
+      }
+
+      if (!state.autoRefresh || !state.filePath || !st.exists) return;
+
+      if (st.tagsStamp && state.tagsStamp && st.tagsStamp !== state.tagsStamp) {
+        state.tagsStamp = st.tagsStamp;
+        loadFigureTagsForFile(state.filePath).catch(() => {});
+      }
+
+      const mdChanged = Boolean(
+        (st.contentHash && state.contentHash && st.contentHash !== state.contentHash) ||
+        (!state.contentHash && st.mtimeMs && Math.abs(st.mtimeMs - state.mtimeMs) > 50)
+      );
+      if (mdChanged) {
+        clearTimeout(autoSaveTimer);
+        const f = await api(`/api/file?path=${encodeURIComponent(state.filePath)}`);
+        const hasLocal = state.dirty || (paperEditor && paperEditor.isEditing() && getLiveFullText() !== lastSavedContent);
+        if (!hasLocal) {
+          state.mtimeMs = f.mtimeMs;
+          state.eol = f.content.includes('\r\n') ? '\r\n' : '\n';
+          state.contentHash = f.contentHash || '';
+          state.assetsStamp = f.assetsStamp || state.assetsStamp;
+          state.tagsStamp = f.tagsStamp || state.tagsStamp;
+          lastSavedContent = f.content;
+          lastConflictDiskHash = '';
+          clearShadowDraft();
+          $('mdEditor').value = f.content;
+          if (paperEditor) {
+            paperEditor.syncFromSource(f.content, { nextPath: state.filePath, preset: getActivePreset(), highlightChanges: true });
+            paperEditor.refreshImages();
+          }
+          loadFigureTagsForFile(state.filePath).catch(() => {});
+          updateMeta();
+          if (state.mode === 'preview') await renderPreview(false);
+          else toast('已自动同步 AI / 外部最新修改');
+        } else {
+          const live = getLiveFullText();
+          const m = tryThreeWayMerge(lastSavedContent, live, f.content);
+          if (m.ok) {
+            state.contentHash = f.contentHash || '';
+            state.eol = m.merged.includes('\r\n') ? '\r\n' : '\n';
+            if (m.hadLocalChanges) {
+              const saved = await api('/api/file/save', {
+                method: 'POST',
+                body: { path: state.filePath, content: m.merged, baseHash: f.contentHash },
+              });
+              state.mtimeMs = saved.mtimeMs;
+              state.contentHash = saved.contentHash || '';
+              state.assetsStamp = saved.assetsStamp || state.assetsStamp;
+            } else {
+              state.mtimeMs = f.mtimeMs;
+            }
+            lastSavedContent = m.merged;
+            lastConflictDiskHash = '';
+            if (getLiveFullText() === live) {
+              state.dirty = false;
+              clearShadowDraft();
+              $('mdEditor').value = m.merged;
+              if (paperEditor) {
+                paperEditor.syncFromSource(m.merged, { nextPath: state.filePath, preset: getActivePreset(), highlightChanges: true });
+              }
+            } else {
+              state.dirty = true;
+              scheduleAutoSave(500);
+            }
+            updateMeta();
+            toast(m.hadLocalChanges ? '已同步 AI 更新并自动保存您的修改' : '已自动同步 AI / 外部最新修改');
+          } else if (lastConflictDiskHash !== f.contentHash) {
+            lastConflictDiskHash = f.contentHash || '';
+            saveShadowDraft(live);
+            toast('AI 修改了您正在编辑的段落：草稿已保底保存，按 Ctrl+S 可保留您的版本', true);
+          }
+        }
+        return;
+      }
+
+      if (st.assetsStamp && state.assetsStamp && st.assetsStamp !== state.assetsStamp) {
+        state.assetsStamp = st.assetsStamp;
+        if (paperEditor) paperEditor.refreshImages();
+        if (state.mode === 'preview') await renderPreview(false);
+        else toast('已自动刷新更新后的插图');
+      }
+    } catch {} finally {
+      syncingExternal = false;
+    }
+  }
+
+  setInterval(syncExternalChanges, 1200);
+  window.addEventListener('focus', () => { syncExternalChanges(); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) syncExternalChanges(); });
+
+  function setSelectVal(id, val) {
+    const sel = $(id);
+    const s = String(val);
+    if (!Array.from(sel.options).some((o) => o.value === s)) {
+      const opt = document.createElement('option');
+      opt.value = s;
+      opt.textContent = `${s}pt`;
+      sel.appendChild(opt);
+    }
+    sel.value = s;
+  }
+
+  async function loadRecentFiles() {
+    try {
+      const res = await api('/api/files');
+      const top = (res.files || []).slice(0, 5);
+      if (!top.length) return;
+      $('recentSection').classList.remove('hidden');
+      const box = $('recentList');
+      box.innerHTML = '';
+      for (const f of top) {
+        const el = document.createElement('div');
+        el.className = 'recent-item';
+        el.innerHTML = `<div class="rname">${f.name}</div><div class="rpath">${f.path}</div>`;
+        el.onclick = () => openFile(f.path, false).catch((e) => toast(e.message, true));
+        box.appendChild(el);
+      }
+    } catch {}
+  }
+
+  async function loadFileList() {
+    const root = $('scanRootInput').value.trim();
+    const q = $('fileSearchInput').value.trim();
+    const list = $('fileList');
+    list.innerHTML = '<div class="file-item"><div class="fpath">正在扫描…</div></div>';
+    try {
+      const qs = new URLSearchParams();
+      if (root) qs.set('root', root);
+      if (q) qs.set('q', q);
+      const res = await api(`/api/files?${qs.toString()}`);
+      list.innerHTML = '';
+      if (!res.files.length) {
+        list.innerHTML = '<div class="file-item"><div class="fpath">未找到 .md 文件，请尝试更换扫描目录</div></div>';
+        return;
+      }
+      for (const f of res.files) {
+        const div = document.createElement('div');
+        div.className = 'file-item';
+        const d = new Date(f.mtimeMs).toLocaleString('zh-CN', { hour12: false });
+        div.innerHTML = `<div class="fname">${f.name}</div><div class="fpath">${f.path} · ${d}</div>`;
+        div.onclick = async () => {
+          $('fileModal').classList.add('hidden');
+          await openFile(f.path, false);
+        };
+        list.appendChild(div);
+      }
+    } catch (err) {
+      list.innerHTML = `<div class="file-item"><div class="fpath">扫描失败: ${err.message}</div></div>`;
+    }
+  }
+
+  function fillSpecForm(spec) {
+    if (!spec) return;
+    setSelectVal('pBodyCn', spec.body_font_cn || 'SimSun');
+    setSelectVal('pBodyEn', spec.body_font_en || 'Times New Roman');
+    setSelectVal('pBodySz', spec.body_size_pt ?? 12);
+    $('pIndent').value = spec.first_line_indent_chars ?? 2;
+    $('pLineType').value = spec.line_spacing_type || 'multiple';
+    $('pLineVal').value = spec.line_spacing_val ?? 1.5;
+    $('pMarT').value = spec.margin_top_cm ?? 2.54;
+    $('pMarB').value = spec.margin_bottom_cm ?? 2.54;
+    $('pMarL').value = spec.margin_left_cm ?? 3.17;
+    $('pMarR').value = spec.margin_right_cm ?? 3.17;
+    if (spec.h1) { setSelectVal('pH1Fn', spec.h1.font_cn || 'SimHei'); setSelectVal('pH1Sz', spec.h1.size_pt ?? 16); $('pH1Al').value = spec.h1.align || 'center'; }
+    if (spec.h2) { setSelectVal('pH2Fn', spec.h2.font_cn || 'SimHei'); setSelectVal('pH2Sz', spec.h2.size_pt ?? 14); $('pH2Al').value = spec.h2.align || 'left'; }
+    if (spec.h3) { setSelectVal('pH3Fn', spec.h3.font_cn || 'SimHei'); setSelectVal('pH3Sz', spec.h3.size_pt ?? 12); $('pH3Al').value = spec.h3.align || 'left'; }
+    $('pHeader').value = spec.header_text || '';
+    $('pThreeLine').checked = spec.three_line_table !== false;
+    $('pPageNum').checked = spec.page_number !== false;
+  }
+
+  function readSpecForm() {
+    const bodyEn = $('pBodyEn').value;
+    const name = $('specName').value.trim() || `自定义格式_${new Date().toLocaleTimeString('zh-CN', { hour12: false }).replace(/:/g, '')}`;
+    return {
+      name,
+      description: $('specRawText').value.trim().slice(0, 80) || '自定义文字格式要求预设',
+      margin_top_cm: Number($('pMarT').value) || 2.54,
+      margin_bottom_cm: Number($('pMarB').value) || 2.54,
+      margin_left_cm: Number($('pMarL').value) || 3.17,
+      margin_right_cm: Number($('pMarR').value) || 3.17,
+      body_font_cn: $('pBodyCn').value,
+      body_font_en: bodyEn,
+      body_size_pt: Number($('pBodySz').value) || 12,
+      line_spacing_type: $('pLineType').value,
+      line_spacing_val: Number($('pLineVal').value) || 1.5,
+      first_line_indent_chars: Number($('pIndent').value) || 0,
+      space_before_pt: 0, space_after_pt: 0,
+      h1: { font_cn: $('pH1Fn').value, font_en: bodyEn, size_pt: Number($('pH1Sz').value) || 16, bold: true, align: $('pH1Al').value, space_before_pt: 18, space_after_pt: 12 },
+      h2: { font_cn: $('pH2Fn').value, font_en: bodyEn, size_pt: Number($('pH2Sz').value) || 14, bold: true, align: $('pH2Al').value, space_before_pt: 12, space_after_pt: 6 },
+      h3: { font_cn: $('pH3Fn').value, font_en: bodyEn, size_pt: Number($('pH3Sz').value) || 12, bold: true, align: $('pH3Al').value, space_before_pt: 6, space_after_pt: 4 },
+      three_line_table: $('pThreeLine').checked,
+      table_size_pt: 10.5,
+      page_number: $('pPageNum').checked,
+      header_text: $('pHeader').value.trim(),
+    };
+  }
+
+  function fileToBase64(file) {
+    return new Promise((resolveP, rejectP) => {
+      const r = new FileReader();
+      r.onload = () => resolveP(String(r.result || '').split(',')[1] || '');
+      r.onerror = rejectP;
+      r.readAsDataURL(file);
+    });
+  }
+
+  function openFormatModal() {
+    const cur = state.presets.find((p) => p.id === state.presetId);
+    if (cur && cur.kind === 'spec') fillSpecForm(cur);
+    $('parseNotes').classList.add('hidden');
+    $('formatModal').classList.remove('hidden');
+  }
+
+  function bindEvents() {
+    $('btnModePaper').onclick = () => { if (state.filePath) setMode('paper'); else toast('请先选择一个 .md 文件'); };
+    $('btnModeEdit').onclick = () => { if (state.filePath) setMode('edit'); else toast('请先选择一个 .md 文件'); };
+    $('btnModePreview').onclick = () => { if (paperEditor && paperEditor.isEditing()) paperEditor.commitActive(false); renderPreview(false); };
+    $('btnForceRender').onclick = () => renderPreview(true);
+    $('btnSave').onclick = () => saveFile().catch((e) => toast(e.message, true));
+    $('btnExportDocx').onclick = () => doExport(false);
+    $('btnOpenWord').onclick = () => doExport(true);
+
+    $('btnTogglePathEdit').onclick = () => {
+      $('pathInputBar').classList.toggle('hidden');
+      if (!$('pathInputBar').classList.contains('hidden')) $('filePathInput').focus();
+    };
+    $('btnClosePathBar').onclick = () => $('pathInputBar').classList.add('hidden');
+    $('btnOpenPath').onclick = () => openFile($('filePathInput').value, false).catch((e) => toast(e.message, true));
+    $('filePathInput').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') openFile($('filePathInput').value, false).catch((err) => toast(err.message, true));
+    });
+
+    $('btnPickFile').onclick = () => { $('fileModal').classList.remove('hidden'); loadFileList(); };
+    $('btnWelcomePick').onclick = () => { $('fileModal').classList.remove('hidden'); loadFileList(); };
+    $('btnWelcomeImport').onclick = openFormatModal;
+    $('btnImportFormat').onclick = openFormatModal;
+    $('btnScanFiles').onclick = () => loadFileList();
+    $('fileSearchInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') loadFileList(); });
+
+    $('mdEditor').addEventListener('input', () => { state.dirty = true; updateMeta(); scheduleAutoSave(1000); });
+    $('mdEditor').addEventListener('keydown', (e) => {
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        const el = e.target;
+        const s = el.selectionStart;
+        el.value = el.value.slice(0, s) + '  ' + el.value.slice(el.selectionEnd);
+        el.selectionStart = el.selectionEnd = s + 2;
+        state.dirty = true;
+        updateMeta();
+        scheduleAutoSave(1000);
+      }
+    });
+
+    window.addEventListener('blur', () => {
+      if (state.dirty) saveFile({ silent: true, keepEditing: true }).catch(() => emergencyFlush());
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) emergencyFlush();
+    });
+    window.addEventListener('pagehide', emergencyFlush);
+    window.addEventListener('beforeunload', emergencyFlush);
+
+    document.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        saveFile().then((ok) => { if (ok && state.autoRefresh && state.mode === 'preview') renderPreview(false); });
+      } else if (((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'r') || e.key === 'F5') {
+        if ((state.dirty || activeSavePromise) && state.filePath) {
+          e.preventDefault();
+          saveFile({ silent: true, keepEditing: true }).finally(() => location.reload());
+        }
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key === 'Enter') {
+        e.preventDefault();
+        if (paperEditor && paperEditor.isEditing()) paperEditor.commitActive(false);
+        renderPreview(false);
+      } else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && state.mode !== 'paper') {
+        e.preventDefault();
+        renderPreview(false);
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && state.mode === 'paper' && paperEditor && !paperEditor.isEditing()) {
+        if (paperEditor.undo()) { e.preventDefault(); toast('已撤销上一次段落修改'); }
+      } else if (e.key === 'Escape') {
+        $('fileModal').classList.add('hidden');
+        $('formatModal').classList.add('hidden');
+      }
+    });
+
+    $('presetSelect').onchange = async () => {
+      state.presetId = $('presetSelect').value;
+      renderPresetOptions();
+      if (paperEditor) paperEditor.applyPreset(getActivePreset());
+      await api('/api/state', { method: 'POST', body: { lastPresetId: state.presetId } }).catch(() => {});
+      if (state.mode === 'preview' && state.filePath) renderPreview(false);
+    };
+
+    $('chkAutoRefresh').onchange = () => {
+      state.autoRefresh = $('chkAutoRefresh').checked;
+      api('/api/state', { method: 'POST', body: { autoRefresh: state.autoRefresh } }).catch(() => {});
+    };
+
+    $('btnZoomFit').onclick = () => { state.zoomMode = 'fit'; applyZoom(); };
+    $('btnZoomOut').onclick = () => { state.zoomMode = 'pct'; state.zoomPct = Math.max(50, state.zoomPct - 15); applyZoom(); };
+    $('btnZoomIn').onclick = () => { state.zoomMode = 'pct'; state.zoomPct = Math.min(200, state.zoomPct + 15); applyZoom(); };
+
+    document.querySelectorAll('[data-close]').forEach((b) => {
+      b.onclick = () => $(b.dataset.close).classList.add('hidden');
+    });
+    document.querySelectorAll('.modal').forEach((m) => {
+      m.addEventListener('click', (e) => { if (e.target === m) m.classList.add('hidden'); });
+    });
+
+    $('tabSpecMode').onclick = () => {
+      $('tabSpecMode').classList.add('active'); $('tabDocxMode').classList.remove('active');
+      $('panelSpecMode').classList.remove('hidden'); $('panelDocxMode').classList.add('hidden');
+    };
+    $('tabDocxMode').onclick = () => {
+      $('tabDocxMode').classList.add('active'); $('tabSpecMode').classList.remove('active');
+      $('panelDocxMode').classList.remove('hidden'); $('panelSpecMode').classList.add('hidden');
+    };
+
+    $('btnFillSample').onclick = () => {
+      $('specName').value = '工科硕士论文规范（示例）';
+      $('specRawText').value = '页边距：上下2.54cm，左右3.17cm\n正文：小四宋体，英文Times New Roman，固定值20磅，首行缩进2字符\n一级标题：三号黑体加粗居中，段前18磅段后12磅\n二级标题：四号黑体加粗左对齐；三级标题：小四黑体加粗\n表格采用三线表，五号宋体，显示页码';
+      $('btnParseSpec').click();
+    };
+
+    $('specTextFile').onchange = async (e) => {
+      const f = e.target.files && e.target.files[0];
+      if (!f) return;
+      $('specRawText').value = await f.text();
+      if (!$('specName').value.trim()) $('specName').value = f.name.replace(/\.[^.]+$/, '');
+      $('btnParseSpec').click();
+    };
+
+    $('btnParseSpec').onclick = async () => {
+      try {
+        const res = await api('/api/presets/parse', { method: 'POST', body: { text: $('specRawText').value } });
+        fillSpecForm(res.spec);
+        $('parseNotes').textContent = '已识别：' + (res.matched_notes || []).join(' ｜ ');
+        $('parseNotes').classList.remove('hidden');
+      } catch (err) { toast(`识别失败: ${err.message}`, true); }
+    };
+
+    $('btnSaveSpecPreset').onclick = async () => {
+      try {
+        toast('正在生成 Word 格式模板…');
+        const res = await api('/api/presets/save-spec', { method: 'POST', body: { spec: readSpecForm() } });
+        state.presets = res.presets;
+        state.presetId = res.preset.id;
+        renderPresetOptions();
+        $('formatModal').classList.add('hidden');
+        toast(`已保存格式预设「${res.preset.name}」`);
+        if (state.filePath && state.mode === 'preview') renderPreview(false);
+      } catch (err) { toast(`保存失败: ${err.message}`, true); }
+    };
+
+    $('btnSaveDocxPreset').onclick = async () => {
+      try {
+        const file = $('docxFileUpload').files && $('docxFileUpload').files[0];
+        const sourcePath = $('docxPathInput').value.trim();
+        const name = $('docxPresetName').value.trim() || (file ? file.name.replace(/\.docx$/i, '') : '');
+        const base64Data = file ? await fileToBase64(file) : '';
+        const res = await api('/api/presets/import-docx', {
+          method: 'POST',
+          body: { name, description: $('docxPresetDesc').value.trim(), sourcePath, base64Data },
+        });
+        state.presets = res.presets;
+        state.presetId = res.preset.id;
+        renderPresetOptions();
+        $('formatModal').classList.add('hidden');
+        toast(`已导入模板「${res.preset.name}」`);
+        if (state.filePath && state.mode === 'preview') renderPreview(false);
+      } catch (err) { toast(`导入失败: ${err.message}`, true); }
+    };
+
+    let presetDelArmed = false;
+    let presetDelTimer = null;
+    $('btnDeletePreset').onclick = async () => {
+      const cur = state.presets.find((p) => p.id === state.presetId);
+      if (!cur || cur.builtin) return;
+      if (!presetDelArmed) {
+        presetDelArmed = true;
+        toast(`再次点击删除按钮以确认删除预设「${cur.name}」`);
+        clearTimeout(presetDelTimer);
+        presetDelTimer = setTimeout(() => { presetDelArmed = false; }, 3200);
+        return;
+      }
+      presetDelArmed = false;
+      clearTimeout(presetDelTimer);
+      const res = await api('/api/presets/delete', { method: 'POST', body: { id: cur.id } });
+      state.presets = res.presets;
+      state.presetId = state.presets[0] ? state.presets[0].id : 'cn-thesis';
+      renderPresetOptions();
+      toast(`已删除预设「${cur.name}」`);
+    };
+  }
+
+  function bindDragAndDrop() {
+    let draggingInsideEditor = false;
+    let dragDepth = 0;
+
+    $('mdEditor').addEventListener('dragstart', () => { draggingInsideEditor = true; });
+    document.addEventListener('dragend', () => {
+      draggingInsideEditor = false;
+      dragDepth = 0;
+      $('dropOverlay').classList.add('hidden');
+    });
+    window.addEventListener('blur', () => {
+      dragDepth = 0;
+      $('dropOverlay').classList.add('hidden');
+    });
+
+    function showOverlay(e) {
+      const types = Array.from((e.dataTransfer && e.dataTransfer.types) || []);
+      const isDocx = types.some((t) => /docx/i.test(t));
+      $('dropTitle').textContent = isDocx ? '松开鼠标，导入为 Word 格式模板' : '松开鼠标，立即打开并开始编辑';
+      $('dropOverlay').classList.remove('hidden');
+    }
+
+    window.addEventListener('dragenter', (e) => {
+      if (draggingInsideEditor) return;
+      e.preventDefault();
+      dragDepth++;
+      showOverlay(e);
+    }, true);
+
+    window.addEventListener('dragover', (e) => {
+      if (draggingInsideEditor) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+    }, true);
+
+    window.addEventListener('dragleave', (e) => {
+      if (draggingInsideEditor) return;
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) $('dropOverlay').classList.add('hidden');
+    }, true);
+
+    window.addEventListener('drop', async (e) => {
+      if (draggingInsideEditor) return;
+      e.preventDefault();
+      e.stopPropagation();
+      dragDepth = 0;
+      $('dropOverlay').classList.add('hidden');
+
+      const dt = e.dataTransfer;
+      if (!dt) return;
+
+      const candidates = [];
+      const types = Array.from(dt.types || []);
+      for (const t of types) {
+        if (t === 'Files') continue;
+        try {
+          const val = dt.getData(t);
+          if (!val) continue;
+          if (t === 'text/html') {
+            const hrefs = val.match(/href=["']([^"']+)["']/gi) || [];
+            for (const h of hrefs) candidates.push(h.replace(/^href=["']|["']$/gi, ''));
+            const plain = val.replace(/<[^>]+>/g, ' ').trim();
+            if (plain) candidates.push(plain);
+          } else {
+            for (const ln of val.split(/\r?\n/)) {
+              if (ln.trim()) candidates.push(ln.trim());
+            }
+          }
+        } catch {}
+      }
+
+      const file = dt.files && dt.files[0] ? dt.files[0] : null;
+      if (file && file.path) candidates.unshift(file.path);
+
+      try {
+        const isDocxFile = (file && /\.docx$/i.test(file.name)) ||
+          candidates.some((c) => /\.docx(?:[#?].*)?$/i.test(c));
+
+        if (isDocxFile) {
+          openFormatModal();
+          $('tabDocxMode').click();
+          if (file) {
+            $('docxPresetName').value = file.name.replace(/\.docx$/i, '');
+            if (file.path) {
+              $('docxPathInput').value = file.path;
+              toast('已填入拖入的 Word 模板路径，点击「导入为模板预设」即可');
+            } else {
+              const b64 = await fileToBase64(file);
+              const res = await api('/api/presets/import-docx', {
+                method: 'POST',
+                body: { name: file.name.replace(/\.docx$/i, ''), description: '通过拖放导入的 Word 模板', base64Data: b64 },
+              });
+              state.presets = res.presets;
+              state.presetId = res.preset.id;
+              renderPresetOptions();
+              $('formatModal').classList.add('hidden');
+              toast(`已直接导入 Word 模板「${res.preset.name}」`);
+            }
+          } else {
+            const res = await api('/api/file/resolve', { method: 'POST', body: { candidates } });
+            $('docxPathInput').value = res.path;
+            $('docxPresetName').value = baseName(res.path).replace(/\.docx$/i, '');
+            toast('已识别拖入的 Word 模板，确认名称后点击导入');
+          }
+          return;
+        }
+
+        if (state.dirty) {
+          await saveFile({ silent: true, keepEditing: false });
+        }
+
+        let resolvedPath = '';
+        try {
+          const res = await api('/api/file/resolve', {
+            method: 'POST',
+            body: {
+              candidates,
+              fileName: file ? file.name : '',
+              fileSize: file ? file.size : 0,
+              lastModified: file ? file.lastModified : 0,
+            },
+          });
+          resolvedPath = res.path || '';
+        } catch (resolveErr) {
+          if (file && /\.(md|markdown|txt)$/i.test(file.name)) {
+            const txt = await file.text();
+            state.filePath = '';
+            state.dirty = true;
+            $('fileNameLabel').textContent = `${file.name} (未绑定路径)`;
+            $('mdEditor').value = txt;
+            setMode('edit');
+            updateMeta();
+            $('mdEditor').focus();
+            toast('已读取文件内容（拖放未携带原路径，可点右上角编辑路径绑定保存）');
+            return;
+          }
+          throw resolveErr;
+        }
+
+        if (resolvedPath) {
+          setMode('edit');
+          await openFile(resolvedPath, false);
+          $('mdEditor').focus();
+        }
+      } catch (err) {
+        toast(`无法打开拖入内容: ${err.message}`, true);
+      }
+    }, true);
+  }
+
+  async function loadFigureTagsForFile(mdPath) {
+    if (!mdPath || !paperEditor) return;
+    const res = await api(`/api/figure-tags?file=${encodeURIComponent(mdPath)}`);
+    paperEditor.setFigureTags(res.byRel || {});
+  }
+
+  async function saveFigureTagItem(payload) {
+    try {
+      const res = await api('/api/figure-tags', { method: 'POST', body: payload });
+      toast(payload.status === 'none' ? '已清除图片标签' : '已保存图片修改标签（不改 .md）');
+      return res.byRel || {};
+    } catch (err) {
+      toast(`保存标签失败: ${err.message}`, true);
+      return null;
+    }
+  }
+
+  async function copyTextSafe(text) {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {}
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+
+  function resolveClientToken() {
+    if (window.__WORD_PREVIEW_TOKEN__) return String(window.__WORD_PREVIEW_TOKEN__);
+    const inj = window.__ANTIGRAVITY_SIDECAR_CONFIG__;
+    if (inj && typeof inj.token === 'string' && inj.token) return inj.token;
+    try {
+      const q = new URLSearchParams(window.__ANTIGRAVITY_SIDECAR_SEARCH__ || window.location.search || '');
+      return q.get('token') || '';
+    } catch { return ''; }
+  }
+
+  function connectEventStream() {
+    if (typeof EventSource === 'undefined') return;
+    const tok = resolveClientToken();
+    const qs = tok ? `?token=${encodeURIComponent(tok)}` : '';
+    let es = null;
+    try {
+      es = new EventSource(`/api/events${qs}`);
+      es.addEventListener('open-file', (ev) => {
+        try {
+          const payload = JSON.parse(ev.data || '{}');
+          if (payload.path && !isSameFilePath(payload.path, state.filePath)) {
+            openFile(payload.path, false).catch((e) => toast(`切换文件失败: ${e.message}`, true));
+          }
+        } catch {}
+      });
+      es.addEventListener('figure-tags-updated', () => {
+        if (state.filePath) loadFigureTagsForFile(state.filePath).catch(() => {});
+      });
+    } catch {}
+  }
+
+  function bindHostMessages() {
+    window.addEventListener('message', (e) => {
+      const msg = e && e.data;
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'mdwp:open-file' && msg.path) {
+        if (!isSameFilePath(msg.path, state.filePath)) {
+          openFile(msg.path, false).catch((err) => toast(`打开文件失败: ${err.message}`, true));
+        }
+      } else if (msg.type === 'mdwp:refresh-tags' && state.filePath) {
+        loadFigureTagsForFile(state.filePath).catch(() => {});
+      }
+    });
+  }
+
+  async function init() {
+    if (window.PaperEditor) {
+      paperEditor = window.PaperEditor.createPaperEditor({
+        container: $('paperCanvas'),
+        sheetEl: $('paperSheet'),
+        headerEl: $('paperHeader'),
+        pageBadgeEl: $('paperPageBadge'),
+        fetchBlobUrl: fetchPaperAssetUrl,
+        onTextChange: (nextText, meta) => {
+          $('mdEditor').value = nextText;
+          state.dirty = true;
+          updateMeta();
+          if (meta && meta.immediateSave) {
+            saveShadowDraft(nextText);
+            saveFile({ silent: true, keepEditing: false }).catch(() => {});
+          } else {
+            scheduleAutoSave(800);
+          }
+        },
+        onLiveInput: () => {
+          state.dirty = true;
+          updateMeta();
+          scheduleAutoSave(1000);
+        },
+        onSaveRequest: () => saveFile().catch((e) => toast(e.message, true)),
+        onSaveFigureTag: (payload) => saveFigureTagItem(payload),
+        onCopyPrompt: async (promptTxt, count) => {
+          const ok = await copyTextSafe(promptTxt);
+          toast(ok ? `已复制 ${count} 张待改插图清单，可直接粘贴到画图对话` : '复制失败，请检查剪贴板权限', !ok);
+        },
+      });
+    }
+    bindEvents();
+    bindDragAndDrop();
+    bindHostMessages();
+    connectEventStream();
+    try {
+      const boot = await api('/api/bootstrap');
+      state.presets = boot.presets || [];
+      state.capabilities = boot.capabilities || null;
+      state.presetId = (boot.state && boot.state.lastPresetId) || (state.presets[0] && state.presets[0].id) || 'cn-thesis';
+      state.autoRefresh = boot.state && typeof boot.state.autoRefresh === 'boolean' ? boot.state.autoRefresh : true;
+      state.bootId = boot.bootId || '';
+      state.assetVersion = boot.assetVersion || '';
+      $('chkAutoRefresh').checked = state.autoRefresh;
+      renderPresetOptions();
+      const queryFile = new URLSearchParams(window.location.search || '').get('file') || '';
+      const targetFile = queryFile || (boot.state && boot.state.lastFile) || boot.initialFile || '';
+      if (targetFile) {
+        await openFile(targetFile, false).catch(() => { setMode('welcome'); loadRecentFiles(); });
+      } else {
+        setMode('welcome');
+        loadRecentFiles();
+      }
+    } catch (err) {
+      toast(`初始化失败: ${err.message}`, true);
+    }
+  }
+
+  init();
+})();

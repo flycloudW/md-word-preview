@@ -1,0 +1,484 @@
+import { createHash } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import {
+  copyFileSync, existsSync, mkdirSync, readdirSync,
+  readFileSync, rmSync, statSync, writeFileSync,
+} from 'node:fs';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
+import {
+  CORE_DIR, ENGINE_DIR, atomicWriteFileSync, detectCapabilities, detectPython,
+  openFileWithSystem, resolveDataDir, resolveDataPaths,
+} from './env.mjs';
+import { cleanAssetRelPath } from './figure-tags.mjs';
+
+const BUILTIN_IDS = new Set(['cn-thesis', 'cn-thesis-20pt', 'clean-report']);
+const SKIP_DIRS = new Set([
+  '.git', 'node_modules', '__pycache__', '.venv', 'venv', '_envs',
+  'cache', 'dist', 'build', '.next', '.idea', '.vscode',
+]);
+
+const BASE_SPEC = {
+  id: 'cn-thesis',
+  name: '通用中文学位论文（1.5倍行距）',
+  description: 'A4、小四宋体+Times New Roman、1.5倍行距、首行缩进2字符、黑体三/四/小四标题、三线表与居中页码',
+  kind: 'spec',
+  margin_top_cm: 2.54, margin_bottom_cm: 2.54, margin_left_cm: 3.17, margin_right_cm: 3.17,
+  body_font_cn: 'SimSun', body_font_en: 'Times New Roman', body_size_pt: 12.0,
+  line_spacing_type: 'multiple', line_spacing_val: 1.5, first_line_indent_chars: 2.0,
+  space_before_pt: 0.0, space_after_pt: 0.0,
+  h1: { font_cn: 'SimHei', font_en: 'Times New Roman', size_pt: 16.0, bold: true, align: 'center', space_before_pt: 18.0, space_after_pt: 12.0 },
+  h2: { font_cn: 'SimHei', font_en: 'Times New Roman', size_pt: 14.0, bold: true, align: 'left', space_before_pt: 12.0, space_after_pt: 6.0 },
+  h3: { font_cn: 'SimHei', font_en: 'Times New Roman', size_pt: 12.0, bold: true, align: 'left', space_before_pt: 6.0, space_after_pt: 4.0 },
+  three_line_table: true, table_size_pt: 10.5, page_number: true, header_text: '',
+};
+
+const BUILTIN_JSON_SPECS = [
+  BASE_SPEC,
+  {
+    ...BASE_SPEC,
+    id: 'cn-thesis-20pt',
+    name: '工科硕论紧凑版（固定值20磅）',
+    description: 'A4、上下左右2.5cm、小四宋体+Times New Roman、固定值20磅行距、首行缩进2字符、三线表',
+    margin_top_cm: 2.5, margin_bottom_cm: 2.5, margin_left_cm: 2.5, margin_right_cm: 2.5,
+    line_spacing_type: 'exact', line_spacing_val: 20.0,
+  },
+  {
+    ...BASE_SPEC,
+    id: 'clean-report',
+    name: '科研汇报 / 简洁文档',
+    description: 'A4、微软雅黑+Calibri、1.25倍行距、无首行缩进、段后6磅、三线表',
+    margin_top_cm: 2.2, margin_bottom_cm: 2.2, margin_left_cm: 2.4, margin_right_cm: 2.4,
+    body_font_cn: 'Microsoft YaHei', body_font_en: 'Calibri', body_size_pt: 10.5,
+    line_spacing_type: 'multiple', line_spacing_val: 1.25, first_line_indent_chars: 0.0, space_after_pt: 6.0,
+    h1: { font_cn: 'Microsoft YaHei', font_en: 'Calibri', size_pt: 16.0, bold: true, align: 'left', space_before_pt: 14.0, space_after_pt: 8.0 },
+    h2: { font_cn: 'Microsoft YaHei', font_en: 'Calibri', size_pt: 13.0, bold: true, align: 'left', space_before_pt: 10.0, space_after_pt: 6.0 },
+    h3: { font_cn: 'Microsoft YaHei', font_en: 'Calibri', size_pt: 11.5, bold: true, align: 'left', space_before_pt: 6.0, space_after_pt: 4.0 },
+  },
+];
+
+function slugifyId(name) {
+  const clean = String(name || 'preset').trim().replace(/[^\w\u4e00-\u9fa5-]+/g, '_').slice(0, 32);
+  const hash = createHash('md5').update(String(Date.now()) + name).digest('hex').slice(0, 6);
+  return `custom_${clean || 'fmt'}_${hash}`;
+}
+
+function defaultScanRoots() {
+  const envRoots = String(process.env.MD_WORD_PREVIEW_SCAN_ROOTS || '').trim();
+  const list = envRoots
+    ? envRoots.split(process.platform === 'win32' ? ';' : ':').map((s) => s.trim()).filter(Boolean)
+    : [];
+  const cwd = process.cwd();
+  if (cwd && !list.includes(cwd)) list.push(cwd);
+  return list;
+}
+
+export function normalizeRawPath(raw) {
+  let s = String(raw || '').trim();
+  if (!s) return '';
+  s = s.replace(/^["'<]+|["'>]+$/g, '').trim();
+  const hrefMatch = s.match(/href=["']([^"']+)["']/i);
+  if (hrefMatch) s = hrefMatch[1].trim();
+  s = s.split(/\r?\n/).find((ln) => ln.trim() && !ln.trim().startsWith('#')) || s;
+  s = s.trim();
+  if (/^file:\/\//i.test(s)) {
+    s = s.replace(/[#?].*$/, '');
+    try { s = decodeURIComponent(s); } catch {}
+    s = s.replace(/^file:\/\/\/?/i, '');
+    if (process.platform === 'win32') {
+      if (/^\/[A-Za-z]:/.test(s)) s = s.slice(1);
+      s = s.replace(/\//g, '\\');
+    } else if (!s.startsWith('/')) {
+      s = `/${s}`;
+    }
+  } else {
+    s = s.replace(/#L\d+(?:-L?\d+)?$/i, '').replace(/:\d+(?::\d+)?$/, '');
+  }
+  return s.trim();
+}
+
+export function createBridge({ dataDir = '', pythonOverride = '', renderBackend = '' } = {}) {
+  const paths = resolveDataPaths(resolveDataDir(dataDir));
+  const preferredBackend = String(renderBackend || process.env.MD_WORD_PREVIEW_RENDER_BACKEND || 'auto').trim();
+  let cachedCaps = null;
+  let renderChain = Promise.resolve();
+
+  function getCapabilities(refresh = false) {
+    if (!cachedCaps || refresh) cachedCaps = detectCapabilities(pythonOverride);
+    return cachedCaps;
+  }
+
+  function runPython(scriptName, args = [], stdinData = '') {
+    const py = detectPython(pythonOverride);
+    if (!py.ok) {
+      return Promise.reject(new Error('未检测到可用 Python 环境，可设置环境变量 MD_WORD_PREVIEW_PYTHON 指定路径'));
+    }
+    return new Promise((resolvePromise, rejectPromise) => {
+      const scriptPath = join(ENGINE_DIR, scriptName);
+      const child = spawn(py.command, [...py.prefixArgs, scriptPath, ...args], {
+        cwd: CORE_DIR,
+        env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' },
+        windowsHide: true,
+      });
+      const out = [];
+      const err = [];
+      child.stdout.on('data', (c) => out.push(c));
+      child.stderr.on('data', (c) => err.push(c));
+      child.on('error', rejectPromise);
+      child.on('close', (code) => {
+        const stdout = Buffer.concat(out).toString('utf8').trim();
+        const stderr = Buffer.concat(err).toString('utf8').trim();
+        if (code !== 0) {
+          try {
+            const parsed = JSON.parse(stdout);
+            if (parsed && parsed.error) return rejectPromise(new Error(parsed.error));
+          } catch {}
+          return rejectPromise(new Error(stderr || stdout || `python exited with ${code}`));
+        }
+        try {
+          resolvePromise(stdout ? JSON.parse(stdout) : {});
+        } catch {
+          rejectPromise(new Error(`Invalid JSON from ${scriptName}: ${stdout.slice(0, 200)}`));
+        }
+      });
+      if (stdinData) child.stdin.write(stdinData, 'utf8');
+      child.stdin.end();
+    });
+  }
+
+  async function ensureInit() {
+    mkdirSync(paths.presetsDir, { recursive: true });
+    mkdirSync(paths.cacheDir, { recursive: true });
+    for (const preset of BUILTIN_JSON_SPECS) {
+      const jp = join(paths.presetsDir, `${preset.id}.json`);
+      if (!existsSync(jp)) writeFileSync(jp, JSON.stringify(preset, null, 2), 'utf8');
+    }
+    const caps = getCapabilities(true);
+    if (caps.python && caps.pandoc && caps.lxml) {
+      try {
+        await runPython('format_builder.py', ['init-presets', paths.presetsDir]);
+      } catch (err) {
+        console.warn('[md-word-preview] init-presets skipped:', err.message);
+      }
+    }
+  }
+
+  function loadState() {
+    const fallback = {
+      lastFile: '',
+      lastPresetId: 'cn-thesis',
+      scanRoots: defaultScanRoots(),
+      autoRefresh: true,
+      dpi: 150,
+    };
+    try {
+      if (!existsSync(paths.statePath)) return fallback;
+      return { ...fallback, ...JSON.parse(readFileSync(paths.statePath, 'utf8')) };
+    } catch {
+      return fallback;
+    }
+  }
+
+  function saveState(patch) {
+    const next = { ...loadState(), ...patch };
+    atomicWriteFileSync(paths.statePath, JSON.stringify(next, null, 2), 'utf8');
+    return next;
+  }
+
+  function listPresets() {
+    mkdirSync(paths.presetsDir, { recursive: true });
+    const files = readdirSync(paths.presetsDir).filter((f) => f.endsWith('.json'));
+    const items = [];
+    for (const f of files) {
+      try {
+        const obj = JSON.parse(readFileSync(join(paths.presetsDir, f), 'utf8'));
+        const id = obj.id || basename(f, '.json');
+        const docxPath = join(paths.presetsDir, `${id}.docx`);
+        items.push({ ...obj, id, builtin: BUILTIN_IDS.has(id), hasDocx: existsSync(docxPath) });
+      } catch {}
+    }
+    items.sort((a, b) =>
+      Number(Boolean(b.builder_script)) - Number(Boolean(a.builder_script)) ||
+      Number(b.builtin) - Number(a.builtin) ||
+      String(a.name || a.id).localeCompare(String(b.name || b.id), 'zh-CN'));
+    return items;
+  }
+
+  async function saveSpecPreset(specInput) {
+    const rawId = String(specInput.id || '').trim();
+    const safeExisting = /^[a-zA-Z0-9_\u4e00-\u9fa5-]{1,64}$/.test(rawId) && !BUILTIN_IDS.has(rawId) ? rawId : '';
+    const id = safeExisting || slugifyId(specInput.name || '自定义格式');
+    const spec = { ...BASE_SPEC, ...specInput, id, kind: 'spec' };
+    const jsonPath = resolve(paths.presetsDir, `${id}.json`);
+    const docxPath = resolve(paths.presetsDir, `${id}.docx`);
+    const relJson = relative(paths.presetsDir, jsonPath);
+    if (relJson.startsWith('..') || isAbsolute(relJson)) {
+      throw new Error('非法预设 ID');
+    }
+    const caps = getCapabilities();
+    let hasDocx = false;
+    if (caps.python && caps.pandoc && caps.lxml) {
+      await runPython('format_builder.py', ['build-preset', docxPath], JSON.stringify(spec));
+      hasDocx = existsSync(docxPath);
+    }
+    atomicWriteFileSync(jsonPath, JSON.stringify(spec, null, 2), 'utf8');
+    return { ...spec, builtin: false, hasDocx };
+  }
+
+  function importDocxPreset({ name, description, sourcePath, base64Data }) {
+    if (!name || !String(name).trim()) throw new Error('请填写预设名称');
+    const id = slugifyId(name);
+    const docxPath = join(paths.presetsDir, `${id}.docx`);
+    if (base64Data) {
+      const buf = Buffer.from(base64Data, 'base64');
+      if (buf.length < 100 || buf[0] !== 0x50 || buf[1] !== 0x4b) {
+        throw new Error('上传的文件不是有效的 .docx 模板');
+      }
+      writeFileSync(docxPath, buf);
+    } else if (sourcePath) {
+      const abs = resolve(sourcePath);
+      if (!existsSync(abs) || extname(abs).toLowerCase() !== '.docx') {
+        throw new Error(`找不到有效的 .docx 文件: ${abs}`);
+      }
+      copyFileSync(abs, docxPath);
+    } else {
+      throw new Error('请提供本地 .docx 路径或上传模板文件');
+    }
+    const meta = {
+      id,
+      name: String(name).trim(),
+      description: String(description || '从自定义 Word (.docx) 模板导入').trim(),
+      kind: 'docx',
+      sourcePath: sourcePath || '',
+    };
+    writeFileSync(join(paths.presetsDir, `${id}.json`), JSON.stringify(meta, null, 2), 'utf8');
+    return { ...meta, builtin: false, hasDocx: true };
+  }
+
+  function deletePreset(id) {
+    if (!id || BUILTIN_IDS.has(id)) throw new Error('内置预设不可删除');
+    const safe = String(id).replace(/[^a-zA-Z0-9_\u4e00-\u9fa5-]/g, '');
+    rmSync(join(paths.presetsDir, `${safe}.json`), { force: true });
+    rmSync(join(paths.presetsDir, `${safe}.docx`), { force: true });
+    return { ok: true, id: safe };
+  }
+
+  function scanMarkdownFiles(roots, query = '', limit = 120) {
+    const results = [];
+    const seen = new Set();
+    const q = String(query || '').trim().toLowerCase();
+    const deadline = Date.now() + 280;
+    let visited = 0;
+    const maxVisited = 3000;
+    const queue = [];
+
+    for (const r of roots) {
+      if (r && existsSync(r)) queue.push({ dir: resolve(r), depth: 0 });
+    }
+    while (queue.length > 0 && visited < maxVisited && Date.now() <= deadline) {
+      const { dir, depth } = queue.shift();
+      let entries;
+      try { entries = readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+      for (const ent of entries) {
+        visited++;
+        if (visited >= maxVisited || Date.now() > deadline) break;
+        const full = join(dir, ent.name);
+        if (ent.isDirectory()) {
+          if (depth < 4 && !SKIP_DIRS.has(ent.name) && !ent.name.startsWith('.')) {
+            queue.push({ dir: full, depth: depth + 1 });
+          }
+        } else if (ent.isFile() && /\.(md|markdown)$/i.test(ent.name)) {
+          const key = process.platform === 'linux' ? full : full.toLowerCase();
+          if (seen.has(key)) continue;
+          seen.add(key);
+          if (q && !full.toLowerCase().includes(q)) continue;
+          try {
+            const st = statSync(full);
+            results.push({ path: full, name: ent.name, dir: dirname(full), mtimeMs: st.mtimeMs, size: st.size });
+          } catch {}
+        }
+      }
+    }
+    results.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    return results.slice(0, limit);
+  }
+
+  function pruneCache(keepCount = 4) {
+    try {
+      if (!existsSync(paths.cacheDir)) return;
+      const dirs = readdirSync(paths.cacheDir, { withFileTypes: true })
+        .filter((d) => d.isDirectory() && /^[a-f0-9]{8,32}$/.test(d.name))
+        .map((d) => {
+          const full = join(paths.cacheDir, d.name);
+          return { full, mtimeMs: statSync(full).mtimeMs };
+        })
+        .sort((a, b) => b.mtimeMs - a.mtimeMs);
+      for (const old of dirs.slice(keepCount)) {
+        rmSync(old.full, { recursive: true, force: true });
+      }
+    } catch {}
+  }
+
+  function renderWithCache({ mdPath, presetId, dpi = 150, force = false, backend = '' }) {
+    const absMd = resolve(mdPath);
+    if (!existsSync(absMd)) throw new Error(`找不到 Markdown 文件: ${absMd}`);
+    const presets = listPresets();
+    const preset = presets.find((p) => p.id === presetId) || presets[0];
+    if (!preset) throw new Error('未找到可用格式预设');
+
+    const refDocx = join(paths.presetsDir, `${preset.id}.docx`);
+    const mdBuf = readFileSync(absMd);
+    const mdText = mdBuf.toString('utf8');
+    const baseDir = dirname(absMd);
+    const imgParts = [];
+    const seenImg = new Set();
+    const imgRe = /!\[[^\]]*\]\(([^)]+)\)/g;
+    let im;
+    while ((im = imgRe.exec(mdText)) !== null) {
+      const rel = cleanAssetRelPath(im[1]);
+      if (!rel || /^https?:|^data:/i.test(rel) || seenImg.has(rel)) continue;
+      seenImg.add(rel);
+      try {
+        const ist = statSync(resolve(baseDir, rel));
+        imgParts.push(`${rel}:${Math.round(ist.mtimeMs)}:${ist.size}`);
+      } catch {
+        imgParts.push(`${rel}:0:0`);
+      }
+    }
+    const stampTarget = preset.builder_script ? preset.builder_script : refDocx;
+    const presetStat = stampTarget && existsSync(stampTarget) ? statSync(stampTarget).mtimeMs : 0;
+    const activeBackend = backend || preferredBackend;
+    const pathKey = process.platform === 'linux' ? absMd : absMd.toLowerCase();
+    const cacheKey = createHash('sha1')
+      .update(pathKey)
+      .update(mdBuf)
+      .update(imgParts.join('\n'))
+      .update(JSON.stringify(preset))
+      .update(String(presetStat))
+      .update(String(dpi))
+      .update(String(activeBackend))
+      .digest('hex')
+      .slice(0, 16);
+
+    const outDir = join(paths.cacheDir, cacheKey);
+    const metaPath = join(outDir, 'meta.json');
+    if (!force && existsSync(metaPath)) {
+      try {
+        const cached = JSON.parse(readFileSync(metaPath, 'utf8'));
+        if (cached.ok && cached.page_count > 0 && existsSync(join(outDir, cached.pages[0].file))) {
+          return Promise.resolve({ ...cached, cacheKey, cached: true, preset });
+        }
+      } catch {}
+    }
+
+    const job = renderChain.then(async () => {
+      const payload = {
+        md_path: absMd,
+        reference_docx: existsSync(refDocx) ? refDocx : '',
+        spec: preset,
+        out_dir: outDir,
+        dpi,
+        backend: activeBackend,
+      };
+      const result = await runPython('render_word.py', [], JSON.stringify(payload));
+      const enriched = { ...result, cacheKey, cached: false, preset };
+      writeFileSync(metaPath, JSON.stringify(enriched, null, 2), 'utf8');
+      pruneCache(4);
+      return enriched;
+    });
+    renderChain = job.catch(() => {});
+    return job;
+  }
+
+  async function exportDocxFile({ mdPath, presetId, exportPath, openInWord = false }) {
+    const absMd = resolve(mdPath);
+    const target = exportPath
+      ? resolve(exportPath)
+      : join(dirname(absMd), `${basename(absMd, extname(absMd))}.docx`);
+    const presets = listPresets();
+    const preset = presets.find((p) => p.id === presetId) || presets[0];
+    const refDocx = join(paths.presetsDir, `${preset.id}.docx`);
+    const outDir = join(paths.cacheDir, 'last_export');
+    const payload = {
+      md_path: absMd,
+      reference_docx: existsSync(refDocx) ? refDocx : '',
+      spec: preset,
+      out_dir: outDir,
+      export_only: true,
+      export_path: target,
+      backend: preferredBackend,
+    };
+    const result = await runPython('render_word.py', [], JSON.stringify(payload));
+    const opened = openInWord ? openFileWithSystem(target) : false;
+    return { ok: true, docx_path: target, opened, timings_ms: result.timings_ms };
+  }
+
+  function resolveDroppedTarget({ raw = '', candidates = [], fileName = '', fileSize = 0, lastModified = 0 }) {
+    const st = loadState();
+    const roots = [...new Set([
+      st.lastFile ? dirname(st.lastFile) : '',
+      ...(st.scanRoots || []),
+      ...defaultScanRoots(),
+      process.cwd(),
+    ].filter(Boolean))];
+
+    const rawList = [raw, ...(Array.isArray(candidates) ? candidates : [])].filter(Boolean);
+    for (const item of rawList) {
+      const norm = normalizeRawPath(item);
+      if (!norm) continue;
+      if (isAbsolute(norm) && existsSync(norm)) return { ok: true, path: resolve(norm), matchType: 'exact' };
+      for (const r of roots) {
+        const joined = join(r, norm);
+        if (existsSync(joined)) return { ok: true, path: resolve(joined), matchType: 'relative' };
+      }
+    }
+
+    let targetName = String(fileName || '').trim();
+    if (!targetName) {
+      for (const item of rawList) {
+        const m = String(item).match(/([^\\/:*?"<>|\r\n]+\.(?:md|markdown|docx|txt))/i);
+        if (m) { targetName = m[1].trim(); break; }
+      }
+    }
+    if (!targetName) return { ok: false, error: '未在拖放内容中识别到 .md 或 .docx 文件' };
+
+    const targetLower = targetName.toLowerCase();
+    const matches = [];
+    const walkDeadline = Date.now() + 400;
+    let visited = 0;
+    function walk(dir, depth) {
+      if (depth > 5 || matches.length > 50 || visited >= 4000 || Date.now() > walkDeadline) return;
+      let entries;
+      try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+      for (const ent of entries) {
+        visited++;
+        if (visited >= 4000 || Date.now() > walkDeadline) return;
+        const full = join(dir, ent.name);
+        if (ent.isDirectory()) {
+          if (!SKIP_DIRS.has(ent.name) && !ent.name.startsWith('.')) walk(full, depth + 1);
+        } else if (ent.isFile() && ent.name.toLowerCase() === targetLower) {
+          try {
+            const fst = statSync(full);
+            matches.push({
+              path: full,
+              sizeDiff: fileSize > 0 ? Math.abs(fst.size - fileSize) : 0,
+              timeDiff: lastModified > 0 ? Math.abs(fst.mtimeMs - lastModified) : 0,
+              mtimeMs: fst.mtimeMs,
+            });
+          } catch {}
+        }
+      }
+    }
+    for (const r of roots) if (existsSync(r)) walk(resolve(r), 0);
+    if (matches.length > 0) {
+      matches.sort((a, b) => a.sizeDiff - b.sizeDiff || a.timeDiff - b.timeDiff || b.mtimeMs - a.mtimeMs);
+      return { ok: true, path: matches[0].path, matchType: targetLower.endsWith('.docx') ? 'name-docx' : 'name' };
+    }
+    return { ok: false, error: `在扫描目录中未找到「${targetName}」，可先用“文件”按钮扫描其所在目录` };
+  }
+
+  return {
+    paths, getCapabilities, runPython, ensureInit, loadState, saveState,
+    listPresets, saveSpecPreset, importDocxPreset, deletePreset,
+    scanMarkdownFiles, renderWithCache, exportDocxFile, resolveDroppedTarget,
+  };
+}

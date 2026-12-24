@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Word 论文预览</title>
+  <script src="/preload.js"></script>
+  <link rel="stylesheet" href="/vendor/temml/Temml-Local.css" />
+  <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="topbar-row primary-row">
+        <div class="file-pill-wrap">
+          <button id="btnPickFile" class="file-pill" title="选择或切换本地 Markdown 文件">
+            <svg class="ic" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+            <span id="fileNameLabel" class="file-name">选择 Markdown 文件…</span>
+            <span id="dirtyDot" class="dirty-dot hidden" title="有未保存改动"></span>
+            <svg class="ic ic-xs muted" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
+          </button>
+          <button id="btnTogglePathEdit" class="icon-btn" title="手动输入文件路径">
+            <svg class="ic" viewBox="0 0 24 24"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
+          </button>
+        </div>
+
+        <div class="segmented" role="tablist">
+          <button id="btnModePaper" class="seg-btn active" role="tab" title="仿 Word 纸面所见即所得块编辑（点击任意段落原地改字）">
+            <svg class="ic" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>
+            <span>纸面编辑</span>
+          </button>
+          <button id="btnModeEdit" class="seg-btn" role="tab" title="编辑 Markdown 源码">
+            <svg class="ic" viewBox="0 0 24 24"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+            <span>源码</span>
+          </button>
+          <button id="btnModePreview" class="seg-btn seg-primary" role="tab" title="调用本机 Word / LibreOffice 渲染严格分页效果 (Ctrl+Shift+Enter)">
+            <svg class="ic" viewBox="0 0 24 24"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+            <span>真文档预览</span>
+          </button>
+        </div>
+      </div>
+
+      <div id="pathInputBar" class="path-bar hidden">
+        <input id="filePathInput" class="field" placeholder="粘贴本地 .md 文件绝对路径后按回车" />
+        <button id="btnOpenPath" class="btn btn-primary btn-sm">打开</button>
+        <button id="btnClosePathBar" class="icon-btn" title="收起">
+          <svg class="ic" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+
+      <div class="topbar-row secondary-row">
+        <div class="preset-bar">
+          <div class="select-pill">
+            <svg class="ic ic-sm muted" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="7" y1="9" x2="17" y2="9"/><line x1="7" y1="13" x2="14" y2="13"/></svg>
+            <select id="presetSelect" class="clean-select" title="切换论文/文档 Word 格式预设"></select>
+          </div>
+          <button id="btnImportFormat" class="btn btn-soft btn-sm" title="导入文字版格式要求或 Word (.docx) 模板">
+            <svg class="ic ic-sm" viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            <span>导入格式</span>
+          </button>
+          <button id="btnDeletePreset" class="icon-btn icon-danger hidden" title="删除当前自定义预设">
+            <svg class="ic ic-sm" viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
+          </button>
+        </div>
+
+        <div class="quick-actions">
+          <label class="switch-pill" title="检测到文件或插图被外部编辑器 / AI 修改时自动热更新（含三方合并自动保存）">
+            <input type="checkbox" id="chkAutoRefresh" />
+            <span class="switch-track"></span>
+            <span class="switch-label">监听</span>
+          </label>
+          <button id="btnSave" class="icon-btn" title="保存原文件 (Ctrl+S)">
+            <svg class="ic" viewBox="0 0 24 24"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
+          </button>
+          <button id="btnExportDocx" class="icon-btn" title="导出 .docx 到同目录">
+            <svg class="ic" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          </button>
+          <button id="btnOpenWord" class="btn btn-outline btn-sm" title="生成并在桌面 Microsoft Word 中打开">
+            <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+            <span>Word</span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <section id="welcomeView" class="pane-view active welcome-view">
+        <div class="welcome-card">
+          <div class="welcome-badge">跨平台 Markdown 论文排版侧栏</div>
+          <h2>所见即所得纸面编辑，一键真文档排版</h2>
+          <p>直接把 IDE、Agent 对话里的 .md 链接或本地文件<b>拖到这里</b>即可立刻编辑，支持离线 Cambria Math 公式、图片待改标注与 Word / LibreOffice 真实分页。</p>
+          <div class="welcome-actions">
+            <button id="btnWelcomePick" class="btn btn-primary">选择 Markdown 文件</button>
+            <button id="btnWelcomeImport" class="btn btn-soft">导入论文格式要求</button>
+          </div>
+          <div id="recentSection" class="recent-section hidden">
+            <div class="recent-title">最近修改的 Markdown</div>
+            <div id="recentList" class="recent-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <section id="paperView" class="pane-view">
+        <div id="paperCanvas" class="paper-canvas">
+          <article class="paper-page">
+            <div id="paperHeader" class="paper-running-header"></div>
+            <div id="paperSheet" class="paper-sheet"></div>
+          </article>
+        </div>
+        <div id="paperPageBadge" class="paper-page-badge hidden" title="纯视觉估算页码，不写入源码；切「真 Word 预览」可核对最终精确页数">第 1 / 1 页</div>
+        <footer class="editor-foot">
+          <span id="paperHintFoot" class="foot-path">点击任意段落/公式/表格原地编辑 · Ctrl+S 保存 · 改完实时同步原 .md</span>
+          <span id="paperMetaText" class="foot-meta"></span>
+        </footer>
+      </section>
+
+      <section id="editorView" class="pane-view">
+        <div class="editor-shell">
+          <textarea id="mdEditor" class="md-editor" spellcheck="false" placeholder="在此直接编辑 Markdown 源码…"></textarea>
+        </div>
+        <footer class="editor-foot">
+          <span id="editorPathFoot" class="foot-path"></span>
+          <span id="metaText" class="foot-meta"></span>
+        </footer>
+      </section>
+
+      <section id="previewView" class="pane-view">
+        <div id="pagesContainer" class="pages-container"></div>
+        <div id="floatingBar" class="floating-bar hidden">
+          <span id="pageSummary" class="float-summary">共 0 页</span>
+          <span class="float-sep"></span>
+          <button id="btnZoomOut" class="float-btn" title="缩小">−</button>
+          <button id="btnZoomFit" class="float-btn float-zoom" title="恢复适应宽度"><span id="zoomLabel">适宽</span></button>
+          <button id="btnZoomIn" class="float-btn" title="放大">＋</button>
+          <span class="float-sep"></span>
+          <button id="btnForceRender" class="float-btn" title="重新调用本机 Word 渲染">
+            <svg class="ic ic-sm" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+          </button>
+        </div>
+      </section>
+    </main>
+
+    <div id="dropOverlay" class="drop-overlay hidden">
+      <div class="drop-box">
+        <svg class="drop-ic" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+        <div id="dropTitle" class="drop-title">松开鼠标，立即打开并编辑</div>
+        <div class="drop-sub">支持拖入任意 IDE / Agent 对话中的 .md 链接、本地 .md 文件或 .docx 格式模板</div>
+      </div>
+    </div>
+
+    <div id="toast" class="toast hidden"></div>
+  </div>
+
+  <!-- File Picker Modal -->
+  <div id="fileModal" class="modal hidden">
+    <div class="modal-card modal-md">
+      <div class="modal-head">
+        <div>
+          <h3>选择 Markdown 文件</h3>
+          <p class="modal-sub">支持工作区任意本地 .md 文件，编辑后直接保存回原路径</p>
+        </div>
+        <button class="icon-btn" data-close="fileModal" title="关闭">
+          <svg class="ic" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="inline-row">
+          <input id="scanRootInput" class="field" placeholder="扫描目录路径（如论文所在文件夹）" />
+          <input id="fileSearchInput" class="field" placeholder="过滤文件名…" />
+          <button id="btnScanFiles" class="btn btn-primary btn-sm">扫描</button>
+        </div>
+        <div id="fileList" class="file-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Import Format Modal -->
+  <div id="formatModal" class="modal hidden">
+    <div class="modal-card modal-lg">
+      <div class="modal-head">
+        <div>
+          <h3>导入格式要求 / Word 模板</h3>
+          <p class="modal-sub">可粘贴学校或期刊的文字规范自动解析，或直接导入现成 .docx 模板保存为预设</p>
+        </div>
+        <button class="icon-btn" data-close="formatModal" title="关闭">
+          <svg class="ic" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="modal-tabs">
+        <button id="tabSpecMode" class="tab-btn active">导入文字版格式要求</button>
+        <button id="tabDocxMode" class="tab-btn">导入 Word 模板 (.docx)</button>
+      </div>
+      <div class="modal-body">
+        <div id="panelSpecMode" class="stack-md">
+          <div class="inline-row">
+            <input id="specName" class="field" placeholder="给这套格式起个名字（如：XX大学硕论 / XX期刊）" />
+            <button id="btnFillSample" class="btn btn-outline btn-sm">填入示例</button>
+            <label class="btn btn-soft btn-sm file-btn">
+              读取 .txt/.md
+              <input type="file" id="specTextFile" accept=".txt,.md,.json" hidden />
+            </label>
+          </div>
+          <textarea id="specRawText" class="spec-textarea" placeholder="把学校/期刊的排版要求直接贴在这里，点击「智能识别参数」自动填充下方配置…"></textarea>
+          <div class="inline-row between">
+            <button id="btnParseSpec" class="btn btn-primary btn-sm">智能识别参数</button>
+            <span class="tiny-hint">识别后可在下方逐项微调，保存即生成标准 Word 模板</span>
+          </div>
+          <div id="parseNotes" class="parse-notes hidden"></div>
+
+          <div class="group-card">
+            <div class="group-title">正文与页面</div>
+            <div class="param-grid">
+              <label>中文字体<select id="pBodyCn" class="field"><option value="SimSun">宋体 (SimSun)</option><option value="SimHei">黑体 (SimHei)</option><option value="FangSong">仿宋 (FangSong)</option><option value="KaiTi">楷体 (KaiTi)</option><option value="Microsoft YaHei">微软雅黑</option></select></label>
+              <label>西文字体<select id="pBodyEn" class="field"><option value="Times New Roman">Times New Roman</option><option value="Calibri">Calibri</option><option value="Arial">Arial</option><option value="Cambria">Cambria</option></select></label>
+              <label>正文字号<select id="pBodySz" class="field"><option value="14">四号 (14pt)</option><option value="12" selected>小四 (12pt)</option><option value="10.5">五号 (10.5pt)</option><option value="9">小五 (9pt)</option></select></label>
+              <label>首行缩进 (字符)<input id="pIndent" type="number" step="0.5" class="field" value="2" /></label>
+              <label>行距方式<select id="pLineType" class="field"><option value="multiple">多倍行距 (倍)</option><option value="exact">固定值 (磅)</option></select></label>
+              <label>行距数值<input id="pLineVal" type="number" step="0.05" class="field" value="1.5" /></label>
+              <label>上下边距 (cm)<div class="pair"><input id="pMarT" type="number" step="0.01" class="field" value="2.54" /><input id="pMarB" type="number" step="0.01" class="field" value="2.54" /></div></label>
+              <label>左右边距 (cm)<div class="pair"><input id="pMarL" type="number" step="0.01" class="field" value="3.17" /><input id="pMarR" type="number" step="0.01" class="field" value="3.17" /></div></label>
+            </div>
+          </div>
+
+          <div class="group-card">
+            <div class="group-title">标题与附加项</div>
+            <div class="param-grid">
+              <label>一级标题<div class="triple"><select id="pH1Fn" class="field"><option value="SimHei">黑体</option><option value="SimSun">宋体</option><option value="Microsoft YaHei">雅黑</option></select><select id="pH1Sz" class="field"><option value="22">二号</option><option value="18">小二</option><option value="16" selected>三号</option><option value="15">小三</option><option value="14">四号</option></select><select id="pH1Al" class="field"><option value="center">居中</option><option value="left">居左</option></select></div></label>
+              <label>二级标题<div class="triple"><select id="pH2Fn" class="field"><option value="SimHei">黑体</option><option value="SimSun">宋体</option><option value="Microsoft YaHei">雅黑</option></select><select id="pH2Sz" class="field"><option value="16">三号</option><option value="15">小三</option><option value="14" selected>四号</option><option value="12">小四</option></select><select id="pH2Al" class="field"><option value="left">居左</option><option value="center">居中</option></select></div></label>
+              <label>三级标题<div class="triple"><select id="pH3Fn" class="field"><option value="SimHei">黑体</option><option value="SimSun">宋体</option><option value="Microsoft YaHei">雅黑</option></select><select id="pH3Sz" class="field"><option value="14">四号</option><option value="12" selected>小四</option><option value="10.5">五号</option></select><select id="pH3Al" class="field"><option value="left">居左</option><option value="center">居中</option></select></div></label>
+              <label>页眉文字 (留空不显示)<input id="pHeader" class="field" placeholder="例如：XX大学硕士学位论文" /></label>
+            </div>
+          </div>
+
+          <div class="modal-foot">
+            <div class="inline-row">
+              <label class="check-item"><input type="checkbox" id="pThreeLine" checked /><span>学术三线表</span></label>
+              <label class="check-item"><input type="checkbox" id="pPageNum" checked /><span>底部居中页码</span></label>
+            </div>
+            <button id="btnSaveSpecPreset" class="btn btn-primary">保存为格式预设</button>
+          </div>
+        </div>
+
+        <div id="panelDocxMode" class="stack-md hidden">
+          <div class="group-card stack-md">
+            <div class="group-title">导入官方 / 自定义 Word 模板</div>
+            <p class="tiny-hint">上传或指定任意 .docx 文件作为参考模板，渲染时将严格沿用该模板的标题、正文、页眉与页脚样式。</p>
+            <label class="form-field">预设名称<input id="docxPresetName" class="field" placeholder="例如：学校官方硕士论文模板" /></label>
+            <label class="form-field">备注说明（可选）<input id="docxPresetDesc" class="field" placeholder="例如：2026 版官方模板" /></label>
+            <label class="form-field">方式一：选择上传 .docx 文件<input id="docxFileUpload" type="file" accept=".docx" class="field file-input" /></label>
+            <label class="form-field">方式二：或直接填本机 .docx 路径<input id="docxPathInput" class="field" placeholder="例如：/path/to/硕士论文模板.docx" /></label>
+          </div>
+          <div class="modal-foot">
+            <span></span>
+            <button id="btnSaveDocxPreset" class="btn btn-primary">导入为模板预设</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/vendor/temml/temml.min.js"></script>
+  <script src="/vendor/katex/katex.min.js"></script>
+  <script src="/paper-editor.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>
