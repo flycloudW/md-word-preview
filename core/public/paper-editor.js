@@ -505,26 +505,78 @@
     return s.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
   }
 
-  function formatFigurePrompt(items, mdPath) {
-    const lines = ['# 待修改插图清单（来自侧栏论文标注）', mdPath ? `- 对应章节：\`${mdPath}\`` : '', ''];
-    items.forEach((it, i) => {
+  function normalizeBlockRaw(raw) {
+    return String(raw || '').replace(/\r\n/g, '\n').trim().replace(/[ \t]+/g, ' ');
+  }
+
+  function computeBlockAnchor(raw, occurrence = 0) {
+    const norm = normalizeBlockRaw(raw);
+    let h1 = 0x811c9dc5;
+    let h2 = 0x01000193;
+    for (let i = 0; i < norm.length; i++) {
+      const c = norm.charCodeAt(i);
+      h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+      h2 = Math.imul(h2 ^ ((c + i) & 0xffff), 0x85ebca6b) >>> 0;
+    }
+    const hex = h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0');
+    return occurrence > 0 ? `${hex}#${occurrence}` : hex;
+  }
+
+  function makeBlockSnippet(raw, maxLen = 96) {
+    const oneLine = normalizeBlockRaw(raw).replace(/\n+/g, ' ');
+    return oneLine.length > maxLen ? `${oneLine.slice(0, maxLen)}…` : oneLine;
+  }
+
+  function computeFileBlockAnchors(blks) {
+    const counts = new Map();
+    return blks.map((b) => {
+      const base = computeBlockAnchor(b.raw, 0);
+      const occ = counts.get(base) || 0;
+      counts.set(base, occ + 1);
+      return occ > 0 ? `${base}#${occ}` : base;
+    });
+  }
+
+  function formatRevisionPrompt(figItems, blkItems, mdPath) {
+    const figs = figItems || [];
+    const blks = blkItems || [];
+    const title = figs.length && blks.length
+      ? '# 待修改论文清单（插图 + 段落，来自侧栏标注）'
+      : (blks.length ? '# 待修改段落清单（来自侧栏论文标注）' : '# 待修改插图清单（来自侧栏论文标注）');
+    const lines = [title, mdPath ? `- 对应章节：\`${mdPath}\`` : '', ''];
+    let idx = 1;
+    figs.forEach((it) => {
       const meta = FIG_STATUS_META[it.status] || FIG_STATUS_META.todo;
-      lines.push(`## ${i + 1}. ${it.alt || it.relSrc} [${meta.label}]`);
+      lines.push(`## ${idx++}. [插图] ${it.alt || it.relSrc} [${meta.label}]`);
       lines.push(`- 图片路径：\`${it.absPath || it.relSrc}\``);
+      lines.push(`- 修改要求：${it.note || '（未填写具体修改说明）'}`);
+      lines.push('');
+    });
+    blks.forEach((it) => {
+      const meta = FIG_STATUS_META[it.status] || FIG_STATUS_META.todo;
+      const tName = TYPE_LABELS[it.blockType] || '段落';
+      const loc = it.startLine ? `第 ${it.startLine}${it.endLine && it.endLine !== it.startLine ? `-${it.endLine}` : ''} 行` : '';
+      lines.push(`## ${idx++}. [${tName}${loc ? ` · ${loc}` : ''}] [${meta.label}]`);
+      if (it.snippet) lines.push(`- 原文摘录：${it.snippet}`);
       lines.push(`- 修改要求：${it.note || '（未填写具体修改说明）'}`);
       lines.push('');
     });
     return lines.filter((x, i, a) => !(x === '' && a[i - 1] === '')).join('\n').trim();
   }
 
-  function buildFigureTagEditor(curTag, { onSave, onClose }) {
+  function buildFigureTagEditor(curTag, { onSave, onClose, kind = 'figure' }) {
     let chosen = (curTag && curTag.status) || 'todo';
+    const isBlock = kind === 'block';
     const box = document.createElement('div');
     box.className = 'fig-tag-editor';
-    box.setAttribute('data-fig-ui', '1');
+    box.setAttribute(isBlock ? 'data-blk-ui' : 'data-fig-ui', '1');
+    const titleText = isBlock ? '段落/块修改标注（不写入 .md 源码）' : '图片修改标注（不写入 .md 源码）';
+    const phText = isBlock
+      ? '记下这段哪里需要修改（例如：补充对比实验数据、精简表述去 AI 味、补齐文献引用…）'
+      : '记下哪里需要修改（例如：放大坐标轴字号至 10pt、换蓝灰学术配色、对齐图例基线…）';
     box.innerHTML = `
       <div class="fig-te-row">
-        <span class="fig-te-title">图片修改标注（不写入 .md 源码）</span>
+        <span class="fig-te-title">${titleText}</span>
         <div class="fig-te-pills">
           <button type="button" class="fig-pill-btn st-todo" data-st="todo">● 待修改</button>
           <button type="button" class="fig-pill-btn st-doing" data-st="doing">◐ 修改中</button>
@@ -532,7 +584,7 @@
           <button type="button" class="fig-pill-btn st-none" data-st="none">清除标签</button>
         </div>
       </div>
-      <textarea class="fig-te-ta" rows="2" placeholder="记下哪里需要修改（例如：放大坐标轴字号至 10pt、换蓝灰学术配色、对齐图例基线…）"></textarea>
+      <textarea class="fig-te-ta" rows="2" placeholder="${phText}"></textarea>
       <div class="fig-te-foot">
         <span class="fig-te-hint">Ctrl+Enter 保存 · Esc 关闭</span>
         <div class="fig-te-acts">
@@ -579,13 +631,14 @@
   function createPaperEditor(opts) {
     const {
       container, sheetEl, headerEl, pageBadgeEl, fetchBlobUrl,
-      onTextChange, onLiveInput, onSaveRequest, onSaveFigureTag, onCopyPrompt,
+      onTextChange, onLiveInput, onSaveRequest, onSaveFigureTag, onSaveBlockTag, onCopyPrompt,
     } = opts;
     let fullText = '';
     let filePath = '';
     let currentPreset = null;
     let chapterHeaderText = '';
     let blocks = [];
+    let blockAnchors = [];
     let activeIdx = -1;
     let activeTa = null;
     let pageTops = [0];
@@ -594,8 +647,11 @@
     let wideJumpCursor = 0;
     let figureTagsByRel = {};
     let pendingFigItems = [];
+    let blockTagsByAnchor = {};
+    let pendingBlockItems = [];
     let figJumpCursor = 0;
     let openTagIdx = -1;
+    let openBlockTagIdx = -1;
     let paginateTimer = null;
     let scrollRaf = 0;
     const undoStack = [];
@@ -628,8 +684,13 @@
       const warnTxt = wideMathBlocks.length
         ? ` <span class="pb-warn-pill" title="点击定位下一条可能跨行的过宽公式">· ⚠ ${wideMathBlocks.length} 处偏宽</span>`
         : '';
-      const figTxt = pendingFigItems.length
-        ? ` <span class="pb-fig-pill" title="点击定位下一张待修改/修改中插图">· 🏷 ${pendingFigItems.length} 图待改</span><button type="button" class="pb-copy-btn" title="复制本章所有待改插图路径与修改要求，直接粘贴给画图对话">复制清单</button>`
+      const figN = pendingFigItems.length;
+      const blkN = pendingBlockItems.length;
+      const tagLabel = (figN && blkN)
+        ? `${figN} 图 / ${blkN} 段待改`
+        : (figN ? `${figN} 图待改` : (blkN ? `${blkN} 段待改` : ''));
+      const figTxt = tagLabel
+        ? ` <span class="pb-fig-pill" title="点击定位下一处待修改/修改中的插图或段落">· 🏷 ${tagLabel}</span><button type="button" class="pb-copy-btn" title="复制本章所有待改插图与段落修改清单，直接粘贴给 AI 对话">复制清单</button>`
         : '';
       pageBadgeEl.innerHTML = `<span class="pb-num">第 ${cur} / ${totalPages} 页</span>${figTxt}${warnTxt}`;
       pageBadgeEl.classList.remove('hidden');
@@ -880,7 +941,7 @@
             refreshAllFigureTags();
             schedulePaginate(40);
           } else if (btn.dataset.fact === 'copy' && onCopyPrompt) {
-            const promptTxt = formatFigurePrompt([{ alt: (tag && tag.alt) || alt, relSrc: src, absPath: (tag && tag.absPath) || src, status: (tag && tag.status) || 'todo', note: (tag && tag.note) || '' }], filePath);
+            const promptTxt = formatRevisionPrompt([{ alt: (tag && tag.alt) || alt, relSrc: src, absPath: (tag && tag.absPath) || src, status: (tag && tag.status) || 'todo', note: (tag && tag.note) || '' }], [], filePath);
             onCopyPrompt(promptTxt, 1);
           } else if (btn.dataset.fact === 'clear') {
             openTagIdx = -1;
@@ -913,9 +974,128 @@
       updatePageBadge();
     }
 
+    function refreshAllBlockTags() {
+      pendingBlockItems = [];
+      const allByAnchor = blockTagsByAnchor || {};
+      const matched = new Map();
+      const usedAnchors = new Set();
+      blocks.forEach((blk, idx) => {
+        if (!blk || blk.type === 'image') return;
+        const anc = blockAnchors[idx];
+        if (anc && allByAnchor[anc]) {
+          matched.set(idx, allByAnchor[anc]);
+          usedAnchors.add(anc);
+        }
+      });
+      // Pass 2 fallback: slight edit prefix match within same blockType
+      for (const [anc, tag] of Object.entries(allByAnchor)) {
+        if (usedAnchors.has(anc) || !tag || !tag.snippet) continue;
+        const sig = String(tag.snippet).replace(/\s+/g, '').slice(0, 16);
+        if (sig.length < 10) continue;
+        const hitIdx = blocks.findIndex((blk, i) => (
+          blk && blk.type !== 'image' && !matched.has(i) &&
+          (!tag.blockType || blk.type === tag.blockType) &&
+          makeBlockSnippet(blk.raw).replace(/\s+/g, '').startsWith(sig)
+        ));
+        if (hitIdx >= 0) {
+          matched.set(hitIdx, tag);
+          usedAnchors.add(anc);
+        }
+      }
+
+      sheetEl.querySelectorAll('.paper-block').forEach((el) => {
+        const idx = Number(el.dataset.idx);
+        const blk = blocks[idx];
+        if (!blk || blk.type === 'image' || el.classList.contains('editing')) return;
+        el.querySelectorAll('[data-blk-ui="1"]:not(.blk-tag-btn)').forEach((n) => n.remove());
+        const anchor = blockAnchors[idx] || computeBlockAnchor(blk.raw, 0);
+        const tag = matched.get(idx) || null;
+        const meta = tag && FIG_STATUS_META[tag.status];
+        el.classList.toggle('blk-has-todo', Boolean(tag && tag.status === 'todo'));
+        el.classList.toggle('blk-has-doing', Boolean(tag && tag.status === 'doing'));
+        el.classList.toggle('blk-has-done', Boolean(tag && tag.status === 'done'));
+        const hoverBtn = el.querySelector('.blk-tag-btn');
+        if (hoverBtn) hoverBtn.textContent = meta ? '🏷 编辑标签' : '🏷 标记待改';
+        const snippet = makeBlockSnippet(blk.raw);
+        const startLine = blk.startLine + 1;
+        const endLine = blk.endLine + 1;
+
+        if (tag && (tag.status === 'todo' || tag.status === 'doing')) {
+          pendingBlockItems.push({
+            el, idx, anchor: tag.anchor || anchor, blockType: blk.type,
+            startLine, endLine, snippet: tag.snippet || snippet,
+            status: tag.status, note: tag.note || '',
+          });
+        }
+
+        if (meta) {
+          const bar = document.createElement('div');
+          bar.setAttribute('data-blk-ui', '1');
+          bar.className = `fig-tag-banner blk-tag-banner ${meta.cls}`;
+          bar.innerHTML = `
+            <span class="fig-badge ${meta.cls}">${meta.icon} ${meta.label}</span>
+            <span class="fig-note-text">${escHtml(tag.note || '未填写具体修改说明，点右侧编辑补充')}</span>
+            <div class="fig-banner-acts">
+              <button type="button" class="fig-mini-btn" data-bact="edit">编辑</button>
+              <button type="button" class="fig-mini-btn" data-bact="copy" title="复制此段原文与修改要求给 AI 对话">复制提示</button>
+              <button type="button" class="fig-mini-btn fig-mini-danger" data-bact="clear" title="直接删除此段落标签（不改 .md）">删除</button>
+            </div>`;
+          ['mousedown', 'click'].forEach((ev) => bar.addEventListener(ev, (e) => e.stopPropagation()));
+          bar.addEventListener('click', async (e) => {
+            const btn = e.target.closest('[data-bact]');
+            if (!btn) return;
+            if (btn.dataset.bact === 'edit') {
+              openBlockTagIdx = openBlockTagIdx === idx ? -1 : idx;
+              refreshAllBlockTags();
+              schedulePaginate(40);
+            } else if (btn.dataset.bact === 'copy' && onCopyPrompt) {
+              const promptTxt = formatRevisionPrompt([], [{
+                blockType: blk.type, startLine, endLine, snippet,
+                status: tag.status || 'todo', note: tag.note || '',
+              }], filePath);
+              onCopyPrompt(promptTxt, 1);
+            } else if (btn.dataset.bact === 'clear') {
+              openBlockTagIdx = -1;
+              if (onSaveBlockTag) {
+                const updated = await onSaveBlockTag({
+                  mdPath: filePath, anchor: tag.anchor || anchor, status: 'none', note: '',
+                });
+                if (updated && typeof updated === 'object') blockTagsByAnchor = updated;
+              }
+              refreshAllBlockTags();
+              schedulePaginate(40);
+            }
+          });
+          el.appendChild(bar);
+        }
+
+        if (openBlockTagIdx === idx) {
+          const editorEl = buildFigureTagEditor(tag, {
+            kind: 'block',
+            onClose: () => { openBlockTagIdx = -1; refreshAllBlockTags(); schedulePaginate(40); },
+            onSave: async (status, note) => {
+              openBlockTagIdx = -1;
+              if (onSaveBlockTag) {
+                const updated = await onSaveBlockTag({
+                  mdPath: filePath, anchor: (tag && tag.anchor) || anchor,
+                  status, note, blockType: blk.type, startLine, endLine, snippet,
+                });
+                if (updated && typeof updated === 'object') blockTagsByAnchor = updated;
+              }
+              refreshAllBlockTags();
+              schedulePaginate(40);
+            },
+          });
+          el.appendChild(editorEl);
+        }
+      });
+      updatePageBadge();
+    }
+
     function renderAll(changedSet = null) {
       const scrollTop = container.scrollTop;
       blocks = parseBlocks(fullText).blocks;
+      blockAnchors = computeFileBlockAnchors(blocks);
       sheetEl.innerHTML = '';
       if (headerEl) {
         const h1 = blocks.find((b) => b.type === 'heading' && /^#\s+/.test(b.raw));
@@ -939,9 +1119,23 @@
         el.className = `paper-block paper-type-${blk.type}`;
         if (changedSet && changedSet.has(idx)) el.classList.add('sync-flash');
         el.dataset.idx = String(idx);
-        el.innerHTML = `<span class="block-hover-tag">${TYPE_LABELS[blk.type] || '段落'} · 点击编辑</span>${renderBlockHtml(blk)}`;
+        const tagBtnHtml = blk.type !== 'image'
+          ? `<button type="button" class="blk-tag-btn" data-blk-ui="1" title="给此段落/块添加待修改标签（不改 .md）">🏷 标记待改</button>`
+          : '';
+        el.innerHTML = `<span class="block-hover-tag"><span>${TYPE_LABELS[blk.type] || '段落'} · 点击编辑</span>${tagBtnHtml}</span>${renderBlockHtml(blk)}`;
+        const trig = el.querySelector('.blk-tag-btn');
+        if (trig) {
+          trig.addEventListener('mousedown', (e) => e.stopPropagation());
+          trig.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (activeIdx >= 0) commitActive(false);
+            openBlockTagIdx = openBlockTagIdx === idx ? -1 : idx;
+            refreshAllBlockTags();
+            schedulePaginate(40);
+          });
+        }
         el.addEventListener('click', (e) => {
-          if (e.target.closest('a.paper-link') || e.target.closest('[data-fig-ui="1"]') || el.classList.contains('editing')) return;
+          if (e.target.closest('a.paper-link') || e.target.closest('[data-fig-ui="1"]') || e.target.closest('[data-blk-ui="1"]') || el.classList.contains('editing')) return;
           openBlockEditor(idx);
         });
         frag.appendChild(el);
@@ -949,6 +1143,7 @@
       sheetEl.appendChild(frag);
       hydrateImages(sheetEl);
       refreshAllFigureTags();
+      refreshAllBlockTags();
       container.scrollTop = scrollTop;
       schedulePaginate(20);
     }
@@ -964,12 +1159,13 @@
 
     if (pageBadgeEl) {
       pageBadgeEl.addEventListener('click', (e) => {
-        if (e.target.closest('.pb-copy-btn') && pendingFigItems.length && onCopyPrompt) {
-          onCopyPrompt(formatFigurePrompt(pendingFigItems, filePath), pendingFigItems.length);
+        const allPending = [...pendingFigItems, ...pendingBlockItems];
+        if (e.target.closest('.pb-copy-btn') && allPending.length && onCopyPrompt) {
+          onCopyPrompt(formatRevisionPrompt(pendingFigItems, pendingBlockItems, filePath), allPending.length);
           return;
         }
-        if (e.target.closest('.pb-fig-pill') && pendingFigItems.length) {
-          const item = pendingFigItems[figJumpCursor % pendingFigItems.length];
+        if (e.target.closest('.pb-fig-pill') && allPending.length) {
+          const item = allPending[figJumpCursor % allPending.length];
           figJumpCursor++;
           if (item && item.el) {
             item.el.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -994,6 +1190,10 @@
 
     container.addEventListener('mousedown', (e) => {
       if (activeIdx < 0 || e.target.closest('.paper-block.editing')) return;
+      if (e.target.closest('[data-fig-ui="1"]') || e.target.closest('[data-blk-ui="1"]')) {
+        commitActive(false);
+        return;
+      }
       const other = e.target.closest('.paper-block');
       const prevIdx = activeIdx;
       const targetIdx = other ? Number(other.dataset.idx) : -1;
@@ -1011,7 +1211,9 @@
           filePath = nextPath;
           undoStack.length = 0;
           figureTagsByRel = {};
+          blockTagsByAnchor = {};
           openTagIdx = -1;
+          openBlockTagIdx = -1;
         }
         if (preset) { currentPreset = preset; applyPresetStyle(sheetEl, preset); }
         const prevRaws = highlightChanges ? blocks.map((b) => b.raw) : null;
@@ -1028,6 +1230,7 @@
       },
       applyPreset(preset) { currentPreset = preset; applyPresetStyle(sheetEl, preset); schedulePaginate(40); },
       setFigureTags(byRel) { figureTagsByRel = byRel || {}; refreshAllFigureTags(); schedulePaginate(40); },
+      setBlockTags(byAnchor) { blockTagsByAnchor = byAnchor || {}; refreshAllBlockTags(); schedulePaginate(40); },
       refreshImages() { clearImgCache(); hydrateImages(sheetEl, true); },
       getEditingBlockMeta() {
         if (activeIdx < 0 || !activeTa || !blocks[activeIdx]) return null;

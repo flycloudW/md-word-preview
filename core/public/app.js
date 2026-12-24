@@ -306,6 +306,7 @@
     if (paperEditor) {
       paperEditor.syncFromSource(content, { nextPath: data.path, preset: getActivePreset() });
       loadFigureTagsForFile(data.path).catch(() => {});
+      loadBlockTagsForFile(data.path).catch(() => {});
     }
     updateMeta();
     if (recovered) {
@@ -565,6 +566,7 @@
       if (st.tagsStamp && state.tagsStamp && st.tagsStamp !== state.tagsStamp) {
         state.tagsStamp = st.tagsStamp;
         loadFigureTagsForFile(state.filePath).catch(() => {});
+        loadBlockTagsForFile(state.filePath).catch(() => {});
       }
 
       const mdChanged = Boolean(
@@ -590,6 +592,7 @@
             paperEditor.refreshImages();
           }
           loadFigureTagsForFile(state.filePath).catch(() => {});
+          loadBlockTagsForFile(state.filePath).catch(() => {});
           updateMeta();
           if (state.mode === 'preview') await renderPreview(false);
           else toast('已自动同步 AI / 外部最新修改');
@@ -1123,6 +1126,23 @@
     }
   }
 
+  async function loadBlockTagsForFile(mdPath) {
+    if (!mdPath || !paperEditor) return;
+    const res = await api(`/api/block-tags?file=${encodeURIComponent(mdPath)}`);
+    paperEditor.setBlockTags(res.byAnchor || {});
+  }
+
+  async function saveBlockTagItem(payload) {
+    try {
+      const res = await api('/api/block-tags', { method: 'POST', body: payload });
+      toast(payload.status === 'none' ? '已清除段落标签' : '已保存段落修改标签（不改 .md）');
+      return res.byAnchor || {};
+    } catch (err) {
+      toast(`保存段落标签失败: ${err.message}`, true);
+      return null;
+    }
+  }
+
   async function copyTextSafe(text) {
     try {
       if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -1173,6 +1193,9 @@
       es.addEventListener('figure-tags-updated', () => {
         if (state.filePath) loadFigureTagsForFile(state.filePath).catch(() => {});
       });
+      es.addEventListener('block-tags-updated', () => {
+        if (state.filePath) loadBlockTagsForFile(state.filePath).catch(() => {});
+      });
     } catch {}
   }
 
@@ -1186,6 +1209,7 @@
         }
       } else if (msg.type === 'mdwp:refresh-tags' && state.filePath) {
         loadFigureTagsForFile(state.filePath).catch(() => {});
+        loadBlockTagsForFile(state.filePath).catch(() => {});
       }
     });
   }
@@ -1216,9 +1240,10 @@
         },
         onSaveRequest: () => saveFile().catch((e) => toast(e.message, true)),
         onSaveFigureTag: (payload) => saveFigureTagItem(payload),
+        onSaveBlockTag: (payload) => saveBlockTagItem(payload),
         onCopyPrompt: async (promptTxt, count) => {
           const ok = await copyTextSafe(promptTxt);
-          toast(ok ? `已复制 ${count} 张待改插图清单，可直接粘贴到画图对话` : '复制失败，请检查剪贴板权限', !ok);
+          toast(ok ? `已复制 ${count} 处待改标注清单，可直接粘贴到 AI 对话` : '复制失败，请检查剪贴板权限', !ok);
         },
       });
     }

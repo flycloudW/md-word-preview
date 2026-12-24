@@ -3,6 +3,7 @@ import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir } from 'node:os';
 import { delimiter, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
+import { listBlockTags, upsertBlockTag } from './lib/block-tags.mjs';
 import { createBridge } from './lib/bridge.mjs';
 import { PUBLIC_DIR, atomicWriteFileSync, isEntrypoint, normalizeConnectHost } from './lib/env.mjs';
 import { assertTextPath, cleanAssetRelPath, listFigureTags, upsertFigureTag } from './lib/figure-tags.mjs';
@@ -36,8 +37,11 @@ function computeUiAssetVersion() {
   return sha1Hex(s).slice(0, 12);
 }
 
-function computeTagsStamp(tagsFile) {
-  try { const st = statSync(tagsFile); return `${Math.round(st.mtimeMs)}:${st.size}`; } catch { return '0:0'; }
+function computeTagsStamp(figFile, blkFile) {
+  const one = (f) => {
+    try { const st = statSync(f); return `${Math.round(st.mtimeMs)}:${st.size}`; } catch { return '0:0'; }
+  };
+  return `${one(figFile)}|${one(blkFile)}`;
 }
 
 function computeAssetsStamp(mdPath, mdText) {
@@ -272,7 +276,7 @@ export async function startServer(options = {}) {
         ok: true, path: abs, content, mtimeMs: st.mtimeMs, size: st.size,
         contentHash: sha1Hex(content),
         assetsStamp: computeAssetsStamp(abs, content),
-        tagsStamp: computeTagsStamp(bridge.paths.figureTagsPath),
+        tagsStamp: computeTagsStamp(bridge.paths.figureTagsPath, bridge.paths.blockTagsPath),
         assetVersion: computeUiAssetVersion(),
         bootId,
       });
@@ -289,7 +293,7 @@ export async function startServer(options = {}) {
         ok: true, exists: true, mtimeMs: st.mtimeMs, size: st.size,
         contentHash: sha1Hex(content),
         assetsStamp: computeAssetsStamp(abs, content),
-        tagsStamp: computeTagsStamp(bridge.paths.figureTagsPath),
+        tagsStamp: computeTagsStamp(bridge.paths.figureTagsPath, bridge.paths.blockTagsPath),
         assetVersion: computeUiAssetVersion(),
         bootId,
       });
@@ -433,6 +437,20 @@ export async function startServer(options = {}) {
       const body = await readJson(req);
       const out = upsertFigureTag(bridge.paths.figureTagsPath, body || {});
       broadcast('figure-tags-updated', { mdPath: body.mdPath || '', key: out.key, tag: out.tag, ts: Date.now() });
+      return sendJson(res, 200, { ok: true, ...out });
+    }
+
+    if (method === 'GET' && p === '/api/block-tags') {
+      const fileParam = (url.searchParams.get('file') || '').trim();
+      const statusParam = (url.searchParams.get('status') || '').trim();
+      const out = listBlockTags(bridge.paths.blockTagsPath, { filePath: fileParam, status: statusParam });
+      return sendJson(res, 200, { ok: true, ...out });
+    }
+
+    if (method === 'POST' && p === '/api/block-tags') {
+      const body = await readJson(req);
+      const out = upsertBlockTag(bridge.paths.blockTagsPath, body || {});
+      broadcast('block-tags-updated', { mdPath: body.mdPath || '', key: out.key, anchor: out.tag ? out.tag.anchor : (body.anchor || ''), tag: out.tag, ts: Date.now() });
       return sendJson(res, 200, { ok: true, ...out });
     }
 

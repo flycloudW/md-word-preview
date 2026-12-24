@@ -45,7 +45,7 @@ export function cleanAssetRelPath(rawRel, { alreadyDecoded = false } = {}) {
   return s.trim();
 }
 
-function withFileLock(storePath, fn, timeoutMs = 4000) {
+export function withFileLock(storePath, fn, timeoutMs = 4000) {
   mkdirSync(dirname(storePath), { recursive: true });
   const lockPath = `${storePath}.lock`;
   const deadline = Date.now() + timeoutMs;

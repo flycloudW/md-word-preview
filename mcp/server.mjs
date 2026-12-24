@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { listBlockTags, upsertBlockTag } from '../core/lib/block-tags.mjs';
 import { isEntrypoint, resolveDataDir, resolveDataPaths } from '../core/lib/env.mjs';
 import { assertTextPath, listFigureTags, upsertFigureTag } from '../core/lib/figure-tags.mjs';
 import { callInstanceApi, findActiveInstance } from '../core/lib/runtime-registry.mjs';
@@ -53,7 +54,51 @@ export const TOOLS = [
       required: ['md_path', 'rel_src', 'status'],
     },
   },
+  {
+    name: 'list_block_tags',
+    description: 'Read out-of-band paragraph/block modification tags (todo / doing / done), line ranges, text snippets, and revision notes created in the paper preview sidebar, without mutating Markdown files.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        file_path: { type: 'string', description: 'Optional Markdown (.md) chapter path to filter tags to a single file.' },
+        status: { type: 'string', enum: ['todo', 'doing', 'done'], description: 'Optional status filter.' },
+      },
+    },
+  },
+  {
+    name: 'update_block_tag',
+    description: 'Create, update, or clear a paragraph/block modification tag in shared block-tags.json and immediately refresh any open preview sidebar.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        md_path: { type: 'string', description: 'Path to the Markdown (.md) file containing the block.' },
+        anchor: { type: 'string', description: 'Stable block anchor ID (from list_block_tags). Optional if raw_text is provided.' },
+        raw_text: { type: 'string', description: 'Optional raw Markdown block text used to compute anchor when anchor is omitted.' },
+        status: { type: 'string', enum: ['todo', 'doing', 'done', 'none'], description: 'New tag status ("none" clears the tag).' },
+        note: { type: 'string', description: 'Revision request or completion note.' },
+        block_type: { type: 'string', description: 'Optional block type (paragraph, math, table, heading, list, etc.).' },
+        start_line: { type: 'integer', description: 'Optional 1-based start line number.' },
+        end_line: { type: 'integer', description: 'Optional 1-based end line number.' },
+        snippet: { type: 'string', description: 'Optional short excerpt of the block.' },
+      },
+      required: ['md_path', 'status'],
+    },
+  },
 ];
+
+function formatBlockTagsMarkdown(items) {
+  if (!items.length) return '当前没有符合条件的段落/块级修改标签。';
+  const labels = { todo: '待修改', doing: '修改中', done: '已定稿' };
+  return items.map((it, i) => {
+    const loc = it.startLine ? `第 ${it.startLine}${it.endLine && it.endLine !== it.startLine ? `-${it.endLine}` : ''} 行` : '位置未知';
+    return [
+      `${i + 1}. [${labels[it.status] || it.status}] (${it.blockType || 'paragraph'} · ${loc}) anchor=${it.anchor}`,
+      `   - 所属章节: ${it.mdPath || '(未知)'}`,
+      `   - 原文摘录: ${it.snippet || '(无摘录)'}`,
+      `   - 修改说明: ${it.note || '(无备注)'}`,
+    ].join('\n');
+  }).join('\n');
+}
 
 function formatTagsMarkdown(items) {
   if (!items.length) return '当前没有符合条件的插图修改标签。';
@@ -177,10 +222,52 @@ async function handleUpdateFigureTag(args = {}) {
   return { ok: true, syncedLive: false, key: res.key, tag: res.tag, store_path: res.storePath };
 }
 
+async function handleListBlockTags(args = {}) {
+  const paths = getDataPaths();
+  const out = listBlockTags(paths.blockTagsPath, {
+    filePath: args.file_path || '',
+    status: args.status || '',
+  });
+  return {
+    ok: true,
+    count: out.items.length,
+    store_path: out.storePath,
+    items: out.items,
+    summary: formatBlockTagsMarkdown(out.items),
+  };
+}
+
+async function handleUpdateBlockTag(args = {}) {
+  const paths = getDataPaths();
+  const mdAbs = assertTextPath(args.md_path);
+  const payload = {
+    mdPath: mdAbs,
+    anchor: args.anchor || '',
+    rawText: args.raw_text || '',
+    status: args.status || 'todo',
+  };
+  if (args.note !== undefined) payload.note = args.note;
+  if (args.block_type !== undefined) payload.blockType = args.block_type;
+  if (Number.isInteger(args.start_line)) payload.startLine = args.start_line;
+  if (Number.isInteger(args.end_line)) payload.endLine = args.end_line;
+  if (args.snippet !== undefined) payload.snippet = args.snippet;
+  const active = await findActiveInstance(paths.runtimePath);
+  if (active) {
+    try {
+      const res = await callInstanceApi(active, '/api/block-tags', { method: 'POST', body: payload });
+      return { ok: true, syncedLive: true, key: res.key, tag: res.tag, store_path: res.storePath };
+    } catch {}
+  }
+  const res = upsertBlockTag(paths.blockTagsPath, payload);
+  return { ok: true, syncedLive: false, key: res.key, tag: res.tag, store_path: res.storePath };
+}
+
 export async function executeTool(name, args = {}) {
   if (name === 'open_in_preview') return handleOpenInPreview(args);
   if (name === 'list_figure_tags') return handleListFigureTags(args);
   if (name === 'update_figure_tag') return handleUpdateFigureTag(args);
+  if (name === 'list_block_tags') return handleListBlockTags(args);
+  if (name === 'update_block_tag') return handleUpdateBlockTag(args);
   throw new Error(`Unknown tool: ${name}`);
 }
 

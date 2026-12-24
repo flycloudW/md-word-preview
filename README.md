@@ -27,9 +27,9 @@
 </p>
 
 <p align="center">
-  <img src="./docs/screenshots/03-ide-sidebar-figure-tag.png" alt="Out-of-band figure revision tags synced with MCP alongside clean untouched Markdown" width="100%" />
+  <img src="./docs/screenshots/03-ide-sidebar-revision-tags.png" alt="Out-of-band figure and paragraph revision tags synced with MCP alongside clean untouched Markdown" width="100%" />
   <br />
-  <sub><b>外挂图片修改标签（绝不污染源码）</b>：左侧 <code>.md</code> 保持纯净，右侧原地标注待改备注、一键删除或通过 MCP 同步给画图 Agent<br /><b>Out-of-band figure tags (zero <code>.md</code> pollution)</b>: Clean Markdown on the left; revision banner, one-click delete &amp; MCP sync on the right</sub>
+  <sub><b>外挂插图 + 段落修改标签（绝不污染源码）</b>：左侧 <code>.md</code> 保持纯净，右侧原地给图片与任意段落标注待改备注、一键删除、右下角统一汇总并通过 MCP 同步给 AI<br /><b>Out-of-band figure &amp; paragraph tags (zero <code>.md</code> pollution)</b>: Clean Markdown on the left; figure/paragraph revision banners, one-click delete &amp; MCP sync on the right</sub>
 </p>
 
 ---
@@ -42,7 +42,7 @@
 - **离线 Cambria Math 级公式排版**：内置离线 `Temml 0.14.1`（原生 MathML）+ `KaTeX 0.16.22` 单条自动兜底，Windows 优先 `Cambria Math`，macOS / Linux 自动回退 `STIX Two Math` / `KaTeX`，毫秒级渲染大括号方程组与多重积分。
 - **纯视觉 A4 分页 + 无损行级块编辑**：奇偶页眉、底部页码、偏宽公式检测、实时排版蓝线光标、4 层自动保存与两步安全删除（绝不向 `.md` 写入分页符或脏标记）。
 - **AI 协同防覆盖自动同步**：其他 Agent 修改 `.md` 或原位重画插图后 1.2s 内热刷新；若您同时在编辑其他段落，自动触发 `baseHash` 409 校验 + 整行锚定三方合并并自动保存，保留原始 CRLF/LF 换行符。
-- **外挂图片修改标签（不污染 `.md`）**：原地标注 `待修改 / 修改中 / 已定稿`、一键删除标签、复制改图提示词，独立存于 `~/.md-word-preview/figure-tags.json`（带跨进程文件锁），多 IDE 与 MCP 实时同步。
+- **外挂插图与段落修改标签（不污染 `.md`）**：既可给插图打标，也可悬停任意正文/公式/三线表点击 `🏷 标记待改`，原地标注 `待修改 / 修改中 / 已定稿`、一键删除或复制统一改稿清单，独立存于 `~/.md-word-preview/figure-tags.json` 与 `block-tags.json`（带跨进程文件锁），多 IDE 与 MCP 实时同步。
 - **跨平台真文档分页预览与 `.docx` 导出**：Windows 优先本机 Microsoft Word COM，macOS / Linux 自动回退 `LibreOffice (soffice) + PyMuPDF`，插图变更自动失效渲染缓存。
 
 ### 架构总览
@@ -50,10 +50,10 @@
 md-word-preview/
 ├── core/                      # 唯一共享本地服务与前端（零外部 npm 依赖）
 │   ├── server.mjs             # --port 0/3789 · --file · --data-dir · SSE /api/events
-│   ├── lib/                   # bridge · env · figure-tags · runtime-registry
+│   ├── lib/                   # bridge · env · figure-tags · block-tags · runtime-registry
 │   ├── engine/                # render_word.py (Word COM / LibreOffice) · format_builder.py
 │   └── public/                # 仿 Word 纸面编辑器 + 离线 vendor/temml & vendor/katex
-├── mcp/server.mjs             # 零依赖标准 stdio MCP (open_in_preview / list_figure_tags / update_figure_tag)
+├── mcp/server.mjs             # 零依赖标准 stdio MCP (open_in_preview / figure_tags / block_tags)
 ├── adapters/
 │   ├── vscode-ext/            # 1 个 .vsix 通吃 VS Code / Cursor / Windsurf / Trae
 │   ├── cli-app/               # 零 Electron 系统 Edge/Chrome --app 无边框伴侣窗
@@ -129,7 +129,7 @@ A local-first Markdown-to-Word live paper editor & sidebar companion for **VS Co
 - **Offline Word-Grade Math Rendering**: Bundled offline `Temml 0.14.1` (native MathML) + automatic per-equation `KaTeX 0.16.22` fallback (`Cambria Math` on Windows; `STIX Two Math` / `KaTeX` on macOS & Linux).
 - **Visual-Only A4 Pagination & Lossless Block Editing**: Odd/even running headers, page numbers, wide-equation warnings, live preview caret, 4-layer auto-save, and safe 2-step delete — never modifies `.md` with layout markup.
 - **Conflict-Safe AI Co-Editing**: Auto-reloads external `.md` edits and in-place figure redraws within 1.2s; when you are actively editing another paragraph, `baseHash` 409 concurrency protection triggers whole-line 3-way merge & auto-save while preserving original CRLF/LF endings.
-- **Out-of-Band Figure Modification Tags**: Annotate figures inline (`todo / doing / done`), one-click delete tags, or copy revision prompts — stored in shared `~/.md-word-preview/figure-tags.json` (with cross-process file locking) and synced live via SSE & MCP.
+- **Out-of-Band Figure & Paragraph Modification Tags**: Annotate figures or hover any paragraph/equation/table to tag (`todo / doing / done`), one-click delete, or copy a unified AI revision prompt — stored in shared `~/.md-word-preview/figure-tags.json` & `block-tags.json` (with cross-process file locking) and synced live via SSE & MCP.
 - **Dual-Backend Real Document Preview & `.docx` Export**: Uses Microsoft Word COM on Windows and automatically falls back to `LibreOffice (soffice) + PyMuPDF` on macOS & Linux, with image-aware render cache invalidation.
 
 ### Requirements

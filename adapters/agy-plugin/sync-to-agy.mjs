@@ -11,7 +11,7 @@ const CORE_SRC = join(REPO_ROOT, 'core');
 const TARGET_PLUGIN = join(homedir(), '.gemini', 'config', 'plugins', 'md-word-preview');
 const DATA_DIR = resolveDataDir();
 const APPLY = process.argv.includes('--apply');
-const SKIP = new Set(['__pycache__', 'cache', 'node_modules', '.git', 'state.json', 'figure-tags.json', 'runtime.json']);
+const SKIP = new Set(['__pycache__', 'cache', 'node_modules', '.git', 'state.json', 'figure-tags.json', 'block-tags.json', 'runtime.json']);
 
 function makeFilter(baseDir) {
   return (src) => {
@@ -26,7 +26,7 @@ function migrateLegacyData() {
   const oldSidecar = join(TARGET_PLUGIN, 'sidecars', 'word-preview');
   if (!existsSync(oldSidecar)) return;
   mkdirSync(join(DATA_DIR, 'presets'), { recursive: true });
-  for (const fname of ['state.json', 'figure-tags.json']) {
+  for (const fname of ['state.json', 'figure-tags.json', 'block-tags.json']) {
     const src = join(oldSidecar, fname);
     const dst = join(DATA_DIR, fname);
     if (existsSync(src) && !existsSync(dst)) {

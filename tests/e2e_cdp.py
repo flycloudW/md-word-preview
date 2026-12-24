@@ -252,34 +252,58 @@ def verify_tags_mcp_and_editing(cdp: CDP, data_dir: Path, work_dir: Path, base_u
     cdp.shot(SHOT_DIR / "03_figure_tag_ui.png")
     assert hashlib.sha256(scratch_md.read_bytes()).hexdigest() == s_sha0, "UI tag mutated MD!"
 
-    # Reload & verify persistence
+    # 1b. UI paragraph/block tag persistence + zero .md mutation
+    cdp.eval("document.querySelectorAll('.paper-block')[1].querySelector('.blk-tag-btn').click()")
+    wait_for(cdp, "Boolean(document.querySelector('[data-blk-ui=\"1\"] .fig-te-ta'))")
+    assert cdp.eval("document.querySelectorAll('.paper-block.editing').length === 0")
+    cdp.eval("""(() => {
+      document.querySelector('[data-blk-ui="1"] .fig-te-ta').value = '补充对比实验并精简表述';
+      document.querySelector('[data-blk-ui="1"] [data-act="save"]').click();
+    })()""")
+    wait_for(cdp, "Boolean(document.querySelector('.blk-tag-banner.st-todo'))")
+    assert hashlib.sha256(scratch_md.read_bytes()).hexdigest() == s_sha0, "UI block tag mutated MD!"
+
+    # Reload & verify both figure + block tags persist
     cdp.eval("window.__E2E_MARK = 1")
     cdp.send("Page.reload")
-    wait_for(cdp, "window.__E2E_MARK !== 1 && Boolean(document.querySelector('.fig-tag-banner.st-todo'))")
-    assert "蓝灰配色" in cdp.eval("document.querySelector('.fig-note-text').textContent")
-    assert "1 图待改" in cdp.eval("document.getElementById('paperPageBadge').textContent")
+    wait_for(cdp, "window.__E2E_MARK !== 1 && Boolean(document.querySelector('.fig-tag-banner.st-todo')) && Boolean(document.querySelector('.blk-tag-banner.st-todo'))")
+    assert "蓝灰配色" in cdp.eval("document.querySelector('.paper-type-image .fig-note-text').textContent")
+    assert "补充对比实验" in cdp.eval("document.querySelector('.blk-tag-banner .fig-note-text').textContent")
+    assert "1 图 / 1 段待改" in cdp.eval("document.getElementById('paperPageBadge').textContent")
 
-    # 2. Real stdio MCP: initialize -> tools/list -> list_figure_tags -> update_figure_tag (SSE live!) -> open_in_preview (SSE live!)
+    # 2. Real stdio MCP: initialize -> tools/list -> figure & block tags (SSE live!) -> open_in_preview (SSE live!)
     mcp = MCPClient(data_dir)
     try:
         init_r = mcp.call("initialize", {"protocolVersion": "2024-11-05", "clientInfo": {"name": "e2e", "version": "1.0"}})
         assert init_r["result"]["serverInfo"]["name"] == "md-word-preview-mcp", init_r
         tools_r = mcp.call("tools/list")
         tnames = [t["name"] for t in tools_r["result"]["tools"]]
-        assert set(tnames) == {"open_in_preview", "list_figure_tags", "update_figure_tag"}, tnames
+        assert set(tnames) == {"open_in_preview", "list_figure_tags", "update_figure_tag", "list_block_tags", "update_block_tag"}, tnames
 
         list_r = mcp.call("tools/call", {"name": "list_figure_tags", "arguments": {"file_path": str(scratch_md)}})
         list_data = json.loads(list_r["result"]["content"][0]["text"])
         assert list_data["count"] == 1 and "蓝灰配色" in list_data["items"][0]["note"], list_data
 
-        # MCP updates tag to 'done' -> verify SSE updates live browser WITHOUT reload!
+        blist_r = mcp.call("tools/call", {"name": "list_block_tags", "arguments": {"file_path": str(scratch_md)}})
+        blist_data = json.loads(blist_r["result"]["content"][0]["text"])
+        assert blist_data["count"] == 1 and "补充对比实验" in blist_data["items"][0]["note"], blist_data
+        blk_anchor = blist_data["items"][0]["anchor"]
+
+        # MCP updates figure & block tags to 'done' -> verify SSE updates live browser WITHOUT reload!
         upd_r = mcp.call("tools/call", {"name": "update_figure_tag", "arguments": {
             "md_path": str(scratch_md), "rel_src": "fig_sample.png", "status": "done", "note": "已由画图Agent完成改色",
         }})
         upd_data = json.loads(upd_r["result"]["content"][0]["text"])
         assert upd_data["ok"] and upd_data["syncedLive"], upd_data
-        wait_for(cdp, "Boolean(document.querySelector('.fig-tag-banner.st-done')) && document.querySelector('.fig-note-text').textContent.includes('完成改色')")
-        assert hashlib.sha256(scratch_md.read_bytes()).hexdigest() == s_sha0, "MCP tag mutated MD!"
+        wait_for(cdp, "Boolean(document.querySelector('.paper-type-image .fig-tag-banner.st-done')) && document.querySelector('.paper-type-image .fig-note-text').textContent.includes('完成改色')")
+
+        bupd_r = mcp.call("tools/call", {"name": "update_block_tag", "arguments": {
+            "md_path": str(scratch_md), "anchor": blk_anchor, "status": "done", "note": "已由AI完成段落润色",
+        }})
+        bupd_data = json.loads(bupd_r["result"]["content"][0]["text"])
+        assert bupd_data["ok"] and bupd_data["syncedLive"], bupd_data
+        wait_for(cdp, "Boolean(document.querySelector('.blk-tag-banner.st-done')) && document.querySelector('.blk-tag-banner .fig-note-text').textContent.includes('段落润色')")
+        assert hashlib.sha256(scratch_md.read_bytes()).hexdigest() == s_sha0, "MCP tags mutated MD!"
 
         # MCP open_in_preview switches live browser to second_md via SSE WITHOUT reload!
         open_r = mcp.call("tools/call", {"name": "open_in_preview", "arguments": {"file_path": str(second_md)}})
@@ -287,12 +311,13 @@ def verify_tags_mcp_and_editing(cdp: CDP, data_dir: Path, work_dir: Path, base_u
         assert open_data["ok"] and open_data["action"] == "switched_live", open_data
         wait_for(cdp, "document.getElementById('fileNameLabel').textContent === 'second_chapter.md'")
 
-        # Switch back to scratch_md via MCP & test direct one-click tag delete button
+        # Switch back to scratch_md via MCP & test direct one-click tag delete on BOTH figure & block!
         mcp.call("tools/call", {"name": "open_in_preview", "arguments": {"file_path": str(scratch_md)}})
-        wait_for(cdp, "document.getElementById('fileNameLabel').textContent === 'scratch_ch.md' && Boolean(document.querySelector('.fig-tag-banner [data-fact=\"clear\"]'))")
-        cdp.eval("document.querySelector('.fig-tag-banner [data-fact=\"clear\"]').click()")
+        wait_for(cdp, "document.getElementById('fileNameLabel').textContent === 'scratch_ch.md' && Boolean(document.querySelector('[data-fact=\"clear\"]')) && Boolean(document.querySelector('[data-bact=\"clear\"]'))")
+        cdp.eval("document.querySelector('[data-fact=\"clear\"]').click()")
+        cdp.eval("document.querySelector('[data-bact=\"clear\"]').click()")
         wait_for(cdp, "document.querySelectorAll('.fig-add-btn').length === 1 && !document.querySelector('.fig-tag-banner')")
-        assert hashlib.sha256(scratch_md.read_bytes()).hexdigest() == s_sha0, "Direct clear tag mutated MD!"
+        assert hashlib.sha256(scratch_md.read_bytes()).hexdigest() == s_sha0, "Direct clear tags mutated MD!"
         print("MCP_SSE_LIVE_PASSED")
     finally:
         mcp.close()

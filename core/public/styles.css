@@ -373,12 +373,33 @@ html, body {
   100% { background: transparent; border-color: transparent; }
 }
 .block-hover-tag {
-  position: absolute; top: -10px; right: 6px; padding: 1px 7px; border-radius: 99px;
+  position: absolute; top: -11px; right: 6px; z-index: 4;
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 1px 8px; border-radius: 99px;
   background: var(--accent); color: #fff; font-family: "Microsoft YaHei UI", sans-serif;
   font-size: 10.5px; line-height: 1.5; opacity: 0; pointer-events: none; transition: opacity .12s;
 }
-.paper-block:hover > .block-hover-tag { opacity: 0.92; }
+.paper-block:hover > .block-hover-tag { opacity: 0.96; pointer-events: auto; }
 .paper-block.editing > .block-hover-tag { display: none; }
+.blk-tag-btn {
+  border: none; border-radius: 99px; padding: 0 6px; margin-right: -4px;
+  height: 16px; line-height: 16px; font-size: 10px; font-weight: 600;
+  background: rgba(255, 255, 255, 0.22); color: #fff; cursor: pointer;
+  transition: background .12s;
+}
+.blk-tag-btn:hover { background: rgba(255, 255, 255, 0.38); }
+.paper-block.blk-has-todo {
+  border-left: 3px solid #ef4444; background: rgba(254, 242, 242, 0.32);
+  padding-left: 10px;
+}
+.paper-block.blk-has-doing {
+  border-left: 3px solid #f59e0b; background: rgba(255, 251, 235, 0.42);
+  padding-left: 10px;
+}
+.paper-block.blk-has-done {
+  border-left: 3px solid #10b981; background: rgba(236, 253, 245, 0.28);
+  padding-left: 10px;
+}
 
 .paper-h { margin: 0; font-weight: 700; color: #0f172a; }
 .paper-h1 { font-family: var(--paper-font-h1); font-size: var(--paper-h1-size); text-align: var(--paper-h1-align); margin: 10px 0 14px; }
