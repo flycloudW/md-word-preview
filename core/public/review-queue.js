@@ -1,9 +1,97 @@
 (function () {
+  const ATOMIC_DOCX_FORMULA_RE = /⟦(?:公式|粘贴公式)\d+⟧/y;
+  const ATOMIC_DOCX_PAIR_RE = /<(b|i|sup|sub)>([^<>\n]{1,32})<\/\1>/iy;
+  const ATOMIC_DOCX_TAG_RE = /<\/?(?:b|i|sup|sub)>/iy;
+
+  function hasOddPrecedingBackslashes(s, idx) {
+    let bs = 0;
+    for (let k = idx - 1; k >= 0 && s[k] === '\\'; k--) bs++;
+    return (bs % 2) === 1;
+  }
+
+  function scanAtomicChunks(s) {
+    const chunks = [];
+    let buf = '';
+    const flushBuf = () => { if (buf) { chunks.push({ atomic: false, text: buf }); buf = ''; } };
+    for (let i = 0; i < s.length; i++) {
+      if (s[i] === '⟦') {
+        ATOMIC_DOCX_FORMULA_RE.lastIndex = i;
+        const dm = ATOMIC_DOCX_FORMULA_RE.exec(s);
+        if (dm) { flushBuf(); chunks.push({ atomic: true, text: dm[0] }); i += dm[0].length - 1; continue; }
+      }
+      if (s[i] === '`') {
+        const end = s.indexOf('`', i + 1);
+        if (end > i + 1 && !s.slice(i + 1, end).includes('\n')) {
+          flushBuf(); chunks.push({ atomic: true, text: s.slice(i, end + 1) }); i = end; continue;
+        }
+      }
+      if (s[i] === '<') {
+        ATOMIC_DOCX_PAIR_RE.lastIndex = i;
+        const pairM = ATOMIC_DOCX_PAIR_RE.exec(s);
+        if (pairM && !pairM[2].includes('$') && !pairM[2].includes('\\') && !pairM[2].includes('`')) {
+          flushBuf(); chunks.push({ atomic: true, text: pairM[0] }); i += pairM[0].length - 1; continue;
+        }
+        ATOMIC_DOCX_TAG_RE.lastIndex = i;
+        const tm = ATOMIC_DOCX_TAG_RE.exec(s);
+        if (tm) { flushBuf(); chunks.push({ atomic: true, text: tm[0] }); i += tm[0].length - 1; continue; }
+      }
+      if (s[i] === '*' && s[i + 1] === '*') {
+        const end = s.indexOf('**', i + 2);
+        const inner = end > i + 2 ? s.slice(i + 2, end) : '';
+        if (inner && inner.length <= 32 && !inner.includes('\n') && !inner.includes('$') && !inner.includes('\\') && !inner.includes('`')) {
+          flushBuf(); chunks.push({ atomic: true, text: s.slice(i, end + 2) }); i = end + 1; continue;
+        }
+        flushBuf(); chunks.push({ atomic: true, text: '**' }); i++; continue;
+      }
+      if (s[i] === '$' && s[i + 1] === '$' && !hasOddPrecedingBackslashes(s, i)) {
+        const end = s.indexOf('$$', i + 2);
+        if (end > i + 2) { flushBuf(); chunks.push({ atomic: true, text: s.slice(i, end + 2) }); i = end + 1; continue; }
+      }
+      if (s[i] === '\\' && s[i + 1] === '[' && !hasOddPrecedingBackslashes(s, i)) {
+        const end = s.indexOf('\\]', i + 2);
+        if (end > i + 2) { flushBuf(); chunks.push({ atomic: true, text: s.slice(i, end + 2) }); i = end + 1; continue; }
+      }
+      if (s[i] === '\\' && s[i + 1] === '(' && !hasOddPrecedingBackslashes(s, i)) {
+        const end = s.indexOf('\\)', i + 2);
+        if (end > i + 2 && !s.slice(i + 2, end).includes('\n')) {
+          flushBuf(); chunks.push({ atomic: true, text: s.slice(i, end + 2) }); i = end + 1; continue;
+        }
+      }
+      if (s[i] === '$' && s[i + 1] !== '$' && !hasOddPrecedingBackslashes(s, i)) {
+        let j = i + 1;
+        let found = -1;
+        while (j < s.length && s[j] !== '\n') {
+          if (s[j] === '\\' && j + 1 < s.length && s[j + 1] !== '\n') { j += 2; continue; }
+          if (s[j] === '$') { found = j; break; }
+          j++;
+        }
+        if (found > i + 1) { flushBuf(); chunks.push({ atomic: true, text: s.slice(i, found + 1) }); i = found; continue; }
+      }
+      buf += s[i];
+    }
+    flushBuf();
+    return chunks;
+  }
+
   function tokenizeDiff(text) {
     const s = String(text ?? '').replace(/\r\n/g, '\n');
-    const tokens = s.match(/[\u4e00-\u9fff]|[A-Za-z0-9_]+|\s+|[^\s]/g) || [];
-    if (tokens.length <= 260) return tokens;
-    return s.split(/(\n)/);
+    const chunks = scanAtomicChunks(s);
+    const tokens = [];
+    for (const ch of chunks) {
+      if (ch.atomic) {
+        tokens.push(ch.text);
+      } else {
+        const parts = ch.text.match(/[\u4e00-\u9fff]|[A-Za-z0-9_]+|\s+|[^\s]/g) || [];
+        for (const p of parts) tokens.push(p);
+      }
+    }
+    if (tokens.length <= 400) return tokens;
+    const coarse = [];
+    for (const ch of chunks) {
+      if (ch.atomic) coarse.push(ch.text);
+      else for (const seg of ch.text.split(/(\n)/)) { if (seg) coarse.push(seg); }
+    }
+    return coarse;
   }
 
   function computeDiffOps(oldText, newText) {
@@ -44,9 +132,12 @@
     return merged;
   }
 
-  function buildInlineDiffEl(oldText, newText) {
+  function buildInlineDiffEl(oldText, newText, opts = {}) {
+    const renderSeg = (!opts || !opts.rawMode) && opts && typeof opts.renderDiffSegment === 'function'
+      ? opts.renderDiffSegment
+      : null;
     const box = document.createElement('div');
-    box.className = 'prop-diff-box';
+    box.className = renderSeg ? 'prop-diff-box prop-diff-rendered' : 'prop-diff-box';
     const ops = computeDiffOps(oldText, newText);
     if (!ops.length) {
       box.textContent = '(无文本变更)';
@@ -55,7 +146,8 @@
     for (const op of ops) {
       const sp = document.createElement('span');
       sp.className = op.kind === 'del' ? 'prop-diff-del' : (op.kind === 'add' ? 'prop-diff-add' : 'prop-diff-eq');
-      sp.textContent = op.text;
+      if (renderSeg) sp.innerHTML = renderSeg(op.text);
+      else sp.textContent = op.text;
       box.appendChild(sp);
     }
     return box;
@@ -80,8 +172,32 @@
     return w;
   }
 
+  function setLabeledRichContent(el, prefixText, bodyText, renderFn) {
+    el.textContent = '';
+    const lbl = document.createElement('span');
+    lbl.className = 'prop-note-label';
+    lbl.textContent = prefixText;
+    el.appendChild(lbl);
+    const body = document.createElement('span');
+    body.className = 'prop-note-body';
+    if (typeof renderFn === 'function') body.innerHTML = renderFn(bodyText);
+    else body.textContent = String(bodyText ?? '');
+    el.appendChild(body);
+  }
+
   function buildProposalCardEl(prop, opts = {}) {
     const isDrawer = Boolean(opts.isDrawer);
+    const fallbackRich = (typeof window !== 'undefined' && window.PaperEditor && typeof window.PaperEditor.renderRichSnippetHtml === 'function')
+      ? window.PaperEditor.renderRichSnippetHtml
+      : null;
+    const renderDiffSeg = typeof opts.renderDiffSegment === 'function'
+      ? opts.renderDiffSegment
+      : (fallbackRich ? (t) => fallbackRich(t, { allowDisplayMath: true }) : null);
+    const renderNoteFn = typeof opts.renderNoteHtml === 'function'
+      ? opts.renderNoteHtml
+      : (fallbackRich ? (t) => fallbackRich(t, { allowDisplayMath: false }) : null);
+    const renderPreviewFn = typeof opts.renderRenderedPreview === 'function' ? opts.renderRenderedPreview : null;
+
     const card = document.createElement('div');
     card.className = isDrawer
       ? `drawer-prop-card${prop.status === 'pending_review' ? ' is-pending' : ''}`
@@ -105,6 +221,64 @@
     who.textContent = `${tagPrefix}${worker}${roundTxt}`;
     title.appendChild(who);
     head.appendChild(title);
+
+    const headRight = document.createElement('div');
+    headRight.className = 'prop-head-right';
+    let diffSlot = null;
+    let activeViewMode = renderDiffSeg ? 'rendered_diff' : 'raw_diff';
+    const viewBtns = [];
+
+    const syncDiffSlot = () => {
+      if (!diffSlot) return;
+      diffSlot.textContent = '';
+      if (activeViewMode === 'preview' && renderPreviewFn) {
+        const pv = document.createElement('div');
+        pv.className = 'prop-preview-box';
+        pv.innerHTML = renderPreviewFn(prop.proposedText || '');
+        diffSlot.appendChild(pv);
+      } else {
+        diffSlot.appendChild(buildInlineDiffEl(prop.baseText || '', prop.proposedText || '', {
+          renderDiffSegment: activeViewMode === 'rendered_diff' ? renderDiffSeg : null,
+          rawMode: activeViewMode === 'raw_diff',
+        }));
+      }
+      for (const b of viewBtns) {
+        const on = b.dataset.viewMode === activeViewMode;
+        b.classList.toggle('is-active', on);
+        b.setAttribute('aria-pressed', on ? 'true' : 'false');
+      }
+    };
+
+    if (prop.targetKind !== 'figure' && (renderDiffSeg || renderPreviewFn)) {
+      const tabs = document.createElement('div');
+      tabs.className = 'prop-view-tabs';
+      tabs.setAttribute('role', 'group');
+      tabs.setAttribute('aria-label', '切换提案显示模式');
+      const defs = [];
+      if (renderDiffSeg) defs.push({ id: 'rendered_diff', label: '渲染对比', title: '在红绿差异中直接渲染公式与格式' });
+      if (renderPreviewFn) defs.push({ id: 'preview', label: '改后预览', title: '按正文排版预览修改后的完整效果' });
+      defs.push({ id: 'raw_diff', label: '源码', title: '查看原始纯文本与公式源码差异' });
+      for (const d of defs) {
+        const tb = document.createElement('button');
+        tb.type = 'button';
+        tb.className = `prop-view-tab${d.id === activeViewMode ? ' is-active' : ''}`;
+        tb.dataset.viewMode = d.id;
+        tb.title = d.title;
+        tb.textContent = d.label;
+        tb.setAttribute('aria-pressed', d.id === activeViewMode ? 'true' : 'false');
+        tb.onclick = (e) => {
+          e.stopPropagation();
+          if (activeViewMode === d.id) return;
+          activeViewMode = d.id;
+          syncDiffSlot();
+          if (typeof opts.onViewChange === 'function') opts.onViewChange(activeViewMode);
+        };
+        viewBtns.push(tb);
+        tabs.appendChild(tb);
+      }
+      headRight.appendChild(tabs);
+    }
+
     if (!isDrawer && prop.status === 'pending_review' && Number(opts.pendingTotal) >= 2 && Number.isInteger(opts.pendingIndex)) {
       const stepWrap = document.createElement('div');
       stepWrap.className = 'prop-card-stepper';
@@ -135,15 +309,16 @@
       stepWrap.appendChild(cnt);
       stepWrap.appendChild(btnPrev);
       stepWrap.appendChild(btnNext);
-      head.appendChild(stepWrap);
+      headRight.appendChild(stepWrap);
     } else if (isDrawer && typeof opts.onJump === 'function') {
       const btnJump = document.createElement('button');
       btnJump.type = 'button';
       btnJump.className = 'prop-btn';
       btnJump.textContent = '定位';
       btnJump.onclick = () => opts.onJump(prop);
-      head.appendChild(btnJump);
+      headRight.appendChild(btnJump);
     }
+    if (headRight.childNodes.length) head.appendChild(headRight);
     card.appendChild(head);
 
     const origTagNote = String(opts.origTagNote || '').trim();
@@ -151,14 +326,14 @@
     if (origTagNote && normNote(origTagNote) !== normNote(prop.rationale)) {
       const origEl = document.createElement('div');
       origEl.className = 'prop-orig-note';
-      origEl.textContent = `原标注：${origTagNote}`;
+      setLabeledRichContent(origEl, '原标注：', origTagNote, renderNoteFn);
       card.appendChild(origEl);
     }
 
     if (prop.rationale) {
       const rat = document.createElement('div');
       rat.className = 'prop-rationale';
-      rat.textContent = `修改说明：${prop.rationale}`;
+      setLabeledRichContent(rat, '修改说明：', prop.rationale, renderNoteFn);
       card.appendChild(rat);
     }
 
@@ -193,7 +368,10 @@
         }
       }
     } else {
-      card.appendChild(buildInlineDiffEl(prop.baseText || '', prop.proposedText || ''));
+      diffSlot = document.createElement('div');
+      diffSlot.className = 'prop-diff-slot';
+      syncDiffSlot();
+      card.appendChild(diffSlot);
     }
 
     if (Array.isArray(prop.feedbackHistory) && prop.feedbackHistory.length) {
@@ -202,7 +380,7 @@
       for (const fb of prop.feedbackHistory.slice(-4)) {
         const line = document.createElement('div');
         line.className = `prop-fb-item${fb.role === 'user' ? ' from-user' : ''}`;
-        line.textContent = `${fb.role === 'user' ? '你' : 'AI'}：${fb.text}`;
+        setLabeledRichContent(line, `${fb.role === 'user' ? '你' : 'AI'}：`, fb.text, renderNoteFn);
         fbWrap.appendChild(line);
       }
       card.appendChild(fbWrap);

@@ -172,6 +172,7 @@
     const href = String(rawHref).trim();
     const probe = href.replace(/[\u0000-\u0020]+/g, '');
     if (/^[^:/?#]*[\u0000-\u001f]/.test(href)) return false;
+    if (/^[^/?#]*:/.test(probe)) return /^(?:https?:|mailto:)/i.test(probe);
     return /^(?:https?:|mailto:|#|\/|\.\.?\/)/i.test(probe) || !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(probe);
   }
 
@@ -193,11 +194,13 @@
   function renderTexInline(text, { escHtml, renderKatex, caretPos = -1, caretHtml = '' }) {
     const src = String(text || '').split(/\r?\n/).map(stripTexComment).join('\n');
     const hasCaret = caretPos >= 0 && caretPos <= src.length;
+    let sentPrefix = '\u0000TX';
+    while (src.includes(sentPrefix)) sentPrefix += '_';
     const tokens = [];
     const stash = (html) => {
       const id = tokens.length;
       tokens.push(html);
-      return `\u0000X${id}\u0000`;
+      return `${sentPrefix}${id}\u0000`;
     };
 
     let out = '';
@@ -205,10 +208,14 @@
     for (let i = 0; i < src.length; i++) {
       if (hasCaret && !caretEmitted && i === caretPos) { out += stash(caretHtml); caretEmitted = true; }
       if (src[i] === '\\' && src[i + 1] === '$') {
-        out += stash('$');
-        if (hasCaret && caretPos === i + 1) { out += stash(caretHtml); caretEmitted = true; }
-        i++;
-        continue;
+        let bs = 0;
+        for (let k = i; k >= 0 && src[k] === '\\'; k--) bs++;
+        if (bs % 2 === 1) {
+          out += stash('$');
+          if (hasCaret && caretPos === i + 1) { out += stash(caretHtml); caretEmitted = true; }
+          i++;
+          continue;
+        }
       }
       if (src[i] === '\\' && src[i + 1] === '(') {
         const end = src.indexOf('\\)', i + 2);
@@ -223,8 +230,8 @@
       if (src[i] === '$' && src[i + 1] !== '$') {
         let j = i + 1;
         let found = -1;
-        while (j < src.length) {
-          if (src[j] === '\\') { j += 2; continue; }
+        while (j < src.length && src[j] !== '\n') {
+          if (src[j] === '\\' && j + 1 < src.length && src[j + 1] !== '\n') { j += 2; continue; }
           if (src[j] === '$') { found = j; break; }
           j++;
         }
@@ -241,12 +248,17 @@
     if (hasCaret && !caretEmitted) out += stash(caretHtml);
 
     let html = escHtml(out);
-    // Replace \href{url}{label} before simple 1-arg commands
+    html = html.replace(/\\label\s*\{[^}]*\}/g, '');
+    // Replace \href{url}{label} and \url{url} and stash <a> tags so later regexes cannot mutate href
     html = html.replace(/\\href\s*\{([^}]+)\}\s*\{([^}]+)\}/g, (_, u, lbl) => (
-      isSafeHref(u) ? `<a class="paper-link" href="${u.trim()}" target="_blank" rel="noopener noreferrer">${lbl}</a>` : lbl
+      isSafeHref(u)
+        ? `${stash(`<a class="paper-link" href="${u.trim()}" target="_blank" rel="noopener noreferrer">`)}${lbl}${stash('</a>')}`
+        : lbl
     ));
     html = replaceSimpleCmd(html, 'url', (u) => (
-      isSafeHref(u) ? `<a class="paper-link" href="${u.trim()}" target="_blank" rel="noopener noreferrer">${u.trim()}</a>` : u
+      isSafeHref(u)
+        ? stash(`<a class="paper-link" href="${u.trim()}" target="_blank" rel="noopener noreferrer">${u.trim()}</a>`)
+        : u
     ));
     html = replaceSimpleCmd(html, 'textbf', (c) => `<strong>${c}</strong>`);
     html = replaceSimpleCmd(html, 'textit', (c) => `<em>${c}</em>`);
@@ -256,12 +268,12 @@
     html = html.replace(/\\cite[pt]?\*?(?:\[[^\]]*\])*\s*\{([^}]+)\}/g, '<sup class="paper-cite">[$1]</sup>');
     html = html.replace(/\\eqref\s*\{([^}]+)\}/g, '<span class="tex-ref">($1)</span>');
     html = html.replace(/\\(?:ref|autoref|cref|Cref)\s*\{([^}]+)\}/g, '<span class="tex-ref">[$1]</span>');
-    html = html.replace(/\\label\s*\{[^}]*\}/g, '');
     html = html.replace(/\\(?:noindent|centering|quad|qquad)\b\s*/g, ' ');
     html = html.replace(/\\\\(?:\[[^\]]*\])?/g, '<br/>');
     html = html.replace(/\\([%&_#{}])/g, '$1');
     html = html.replace(/~/g, '&nbsp;');
-    return html.replace(/\u0000X(\d+)\u0000/g, (_, k) => tokens[Number(k)]);
+    const restoreRe = new RegExp(`${sentPrefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(\\d+)\u0000`, 'g');
+    return html.replace(restoreRe, (_, k) => tokens[Number(k)]);
   }
 
   function splitTexRowCells(row) {

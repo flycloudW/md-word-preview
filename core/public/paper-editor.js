@@ -529,11 +529,13 @@
   function renderInline(text, caretPos = -1) {
     const src = String(text || '');
     const hasCaret = Number.isInteger(caretPos) && caretPos >= 0 && caretPos <= src.length;
+    let sentPrefix = '\u0000TI';
+    while (src.includes(sentPrefix)) sentPrefix += '_';
     const tokens = [];
     const stash = (html) => {
       const idx = tokens.length;
       tokens.push(html);
-      return `\u0000T${idx}\u0000`;
+      return `${sentPrefix}${idx}\u0000`;
     };
     let caretEmitted = false;
     let out = '';
@@ -599,14 +601,132 @@
       const href = rawHref.trim();
       const probe = href.replace(/[\u0000-\u0020]+/g, '');
       const hasCtrlInScheme = /^[^:/?#]*[\u0000-\u001f]/.test(href);
-      const safe = !hasCtrlInScheme && (/^(?:https?:|mailto:|#|\/|\.\.?\/)/i.test(probe) || !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(probe));
+      const safe = !hasCtrlInScheme && (/^[^/?#]*:/.test(probe)
+        ? /^(?:https?:|mailto:)/i.test(probe)
+        : (/^(?:https?:|mailto:|#|\/|\.\.?\/)/i.test(probe) || !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(probe)));
       if (!safe) return label;
-      return `<a class="paper-link" href="${href}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+      return `${stash(`<a class="paper-link" href="${href}" target="_blank" rel="noopener noreferrer">`)}${label}${stash('</a>')}`;
     });
     html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
     html = html.replace(/(?<!\*)\*([^*]+)\*(?!\*)/g, '<em>$1</em>');
     html = html.replace(/\[(\d+(?:\s*[-–,，]\s*\d+)*)\]/g, '<sup class="paper-cite">[$1]</sup>');
-    return html.replace(/\u0000T(\d+)\u0000/g, (_, k) => tokens[Number(k)]);
+    const restoreInlineRe = new RegExp(`${sentPrefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(\\d+)\u0000`, 'g');
+    return html.replace(restoreInlineRe, (_, k) => tokens[Number(k)]);
+  }
+
+  const DOCX_FORMULA_STICKY_RE = /⟦公式(\d+)⟧/y;
+
+  function renderRichSnippetHtml(text, { isDocx = false, inlineMaths = null, bodyIndex = null, allowDisplayMath = true, allowMarkdown = !isDocx } = {}) {
+    const src = String(text ?? '').replace(/\r\n/g, '\n');
+    if (!src) return '';
+    let sentPrefix = '\u0000RS';
+    while (src.includes(sentPrefix)) sentPrefix += '_';
+    const tokens = [];
+    const stash = (html) => {
+      const idx = tokens.length;
+      tokens.push(html);
+      return `${sentPrefix}${idx}\u0000`;
+    };
+    const mathMap = new Map();
+    if (Array.isArray(inlineMaths)) {
+      inlineMaths.forEach((im, arrIdx) => {
+        if (!im) return;
+        const idxKey = String(im.idx || (arrIdx + 1));
+        const ommlIdx = Number.isInteger(im.idx) ? (im.idx - 1) : arrIdx;
+        const ph = im.placeholder || im.token || `⟦公式${idxKey}⟧`;
+        const mathSrc = im.latex ? `$${im.latex}$` : ph;
+        mathMap.set(idxKey, { mml: sanitizeDocxMathHtml(im.mathml || ''), mathSrc, ommlIdx });
+      });
+    }
+    const bodyAttr = Number.isInteger(bodyIndex) ? ` data-docx-body-idx="${bodyIndex}"` : '';
+    let out = '';
+    for (let i = 0; i < src.length; i++) {
+      if (src[i] === '⟦' && mathMap.size > 0) {
+        DOCX_FORMULA_STICKY_RE.lastIndex = i;
+        const dm = DOCX_FORMULA_STICKY_RE.exec(src);
+        if (dm) {
+          const entry = mathMap.get(dm[1]);
+          out += entry
+            ? stash(`<span class="paper-math-inline" data-math-src="${escHtml(entry.mathSrc)}" data-docx-omml-idx="${entry.ommlIdx}"${bodyAttr}>${entry.mml}</span>`)
+            : dm[0];
+          i += dm[0].length - 1;
+          continue;
+        }
+      }
+      if (src[i] === '`') {
+        const end = src.indexOf('`', i + 1);
+        if (end > i + 1 && !src.slice(i + 1, end).includes('\n')) {
+          out += stash(`<code class="paper-code-inline">${escHtml(src.slice(i + 1, end))}</code>`);
+          i = end;
+          continue;
+        }
+      }
+      if (src[i] === '\\' && src[i + 1] === '$') {
+        let bs = 0;
+        for (let k = i; k >= 0 && src[k] === '\\'; k--) bs++;
+        if (bs % 2 === 1) { out += stash('$'); i++; continue; }
+      }
+      if (src[i] === '$' && src[i + 1] === '$') {
+        const end = src.indexOf('$$', i + 2);
+        if (end > i + 2) {
+          const tex = src.slice(i + 2, end).trim();
+          const rawWithDelims = src.slice(i, end + 2);
+          out += allowDisplayMath
+            ? stash(`<span class="prop-math-display">${renderKatex(tex, true, rawWithDelims)}</span>`)
+            : stash(`<span class="paper-math-inline" data-math-src="${escHtml(rawWithDelims)}">${renderKatex(tex, false)}</span>`);
+          i = end + 1;
+          continue;
+        }
+      }
+      if (src[i] === '\\' && src[i + 1] === '[') {
+        const end = src.indexOf('\\]', i + 2);
+        if (end > i + 2) {
+          const tex = src.slice(i + 2, end).trim();
+          const rawWithDelims = src.slice(i, end + 2);
+          out += allowDisplayMath
+            ? stash(`<span class="prop-math-display">${renderKatex(tex, true, rawWithDelims)}</span>`)
+            : stash(`<span class="paper-math-inline" data-math-src="${escHtml(rawWithDelims)}">${renderKatex(tex, false)}</span>`);
+          i = end + 1;
+          continue;
+        }
+      }
+      if (src[i] === '\\' && src[i + 1] === '(') {
+        const end = src.indexOf('\\)', i + 2);
+        if (end > i + 2 && !src.slice(i + 2, end).includes('\n')) {
+          const tex = src.slice(i + 2, end);
+          out += stash(`<span class="paper-math-inline" data-math-src="${escHtml(src.slice(i, end + 2))}">${renderKatex(tex, false)}</span>`);
+          i = end + 1;
+          continue;
+        }
+      }
+      if (src[i] === '$' && src[i + 1] !== '$') {
+        let j = i + 1;
+        let found = -1;
+        while (j < src.length && src[j] !== '\n') {
+          if (src[j] === '\\' && j + 1 < src.length && src[j + 1] !== '\n') { j += 2; continue; }
+          if (src[j] === '$') { found = j; break; }
+          j++;
+        }
+        if (found > i + 1) {
+          const tex = src.slice(i + 1, found);
+          out += stash(`<span class="paper-math-inline" data-math-src="${escHtml(src.slice(i, found + 1))}">${renderKatex(tex, false)}</span>`);
+          i = found;
+          continue;
+        }
+      }
+      out += src[i];
+    }
+
+    let html = isDocx ? renderDocxRichInline(out, null, null, null) : escHtml(out).replace(/\n/g, '<br/>');
+    if (allowMarkdown) {
+      html = html.replace(/\*\*([^*<>\n]+)\*\*/g, '<strong>$1</strong>');
+      html = html.replace(/(?<!\*)\*([^*<>\n]+)\*(?!\*)/g, '<em>$1</em>');
+      if (!isDocx) {
+        html = html.replace(/\[(\d+(?:\s*[-–,，]\s*\d+)*)\]/g, '<sup class="paper-cite">[$1]</sup>');
+      }
+    }
+    const restoreRe = new RegExp(`${sentPrefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(\\d+)\u0000`, 'g');
+    return html.replace(restoreRe, (_, k) => tokens[Number(k)]);
   }
 
   function splitTableRow(line) {
@@ -1922,7 +2042,7 @@
           bar.className = `fig-tag-banner ${meta.cls}`;
           bar.innerHTML = `
             <span class="fig-badge ${meta.cls}">${meta.icon} ${meta.label}</span>
-            <span class="fig-note-text">${escHtml(tag.note || (tag.status === 'doing' ? '修改中，可双击或继续调整；完成后点「删除」清除标签' : '未填写具体修改说明，点右侧编辑补充'))}</span>
+            <span class="fig-note-text">${tag.note ? renderRichSnippetHtml(tag.note, { isDocx: false, allowDisplayMath: false }) : escHtml(tag.status === 'doing' ? '修改中，可双击或继续调整；完成后点「删除」清除标签' : '未填写具体修改说明，点右侧编辑补充')}</span>
             <div class="fig-banner-acts">
               ${canDispatch ? '<button type="button" class="fig-mini-btn fig-mini-dispatch" data-fact="dispatch" title="直接自动派发给子代理重绘/修改此图，完成后原地并排对比供你选择采纳或拒绝">⚡ 派子代理改</button>' : ''}
               <button type="button" class="fig-mini-btn" data-fact="edit">编辑</button>
@@ -2084,7 +2204,7 @@
           bar.className = `fig-tag-banner blk-tag-banner ${meta.cls}`;
           bar.innerHTML = `
             <span class="fig-badge ${meta.cls}">${meta.icon} ${meta.label}</span>
-            <span class="fig-note-text">${escHtml(tag.note || (tag.status === 'doing' ? '修改中，可双击段落继续微调；完成后点「删除」清除标签' : '未填写具体修改说明，点右侧编辑补充'))}</span>
+            <span class="fig-note-text">${tag.note ? renderRichSnippetHtml(tag.note, { isDocx: docKind === 'docx', inlineMaths: blk.inlineMaths, bodyIndex: blk.bodyIndex, allowDisplayMath: false, allowMarkdown: true }) : escHtml(tag.status === 'doing' ? '修改中，可双击段落继续微调；完成后点「删除」清除标签' : '未填写具体修改说明，点右侧编辑补充')}</span>
             <div class="fig-banner-acts">
               ${canDispatch ? '<button type="button" class="fig-mini-btn fig-mini-dispatch" data-bact="dispatch" title="直接自动派发给子代理修改此段，完成后原地弹 Diff 供你选择采纳或拒绝">⚡ 派子代理改</button>' : ''}
               <button type="button" class="fig-mini-btn" data-bact="edit">编辑</button>
@@ -2257,7 +2377,14 @@
           else if (head) card.appendChild(noteEl);
           else card.insertBefore(noteEl, card.firstChild);
         }
-        noteEl.textContent = `原标注：${origNote}`;
+        const blk = blocks[idx];
+        noteEl.innerHTML = `<span class="prop-note-label">原标注：</span><span class="prop-note-body">${renderRichSnippetHtml(origNote, {
+          isDocx: docKind === 'docx',
+          inlineMaths: blk && blk.inlineMaths,
+          bodyIndex: blk && blk.bodyIndex,
+          allowDisplayMath: false,
+          allowMarkdown: true,
+        })}</span>`;
       });
     }
 
@@ -2295,12 +2422,54 @@
       mounted.forEach(({ prop, idx, el }, pos) => {
         el.classList.add('blk-has-review');
         const origTagNote = getOrigTagNoteForBlock(idx, prop);
+        const blk = blocks[idx];
+        const isDocxCur = docKind === 'docx';
+        const isTexCur = !isDocxCur && isTexPath(filePath);
+        const renderRichOpts = {
+          isDocx: isDocxCur,
+          inlineMaths: blk && blk.inlineMaths,
+          bodyIndex: blk && blk.bodyIndex,
+        };
+        const renderRenderedPreview = (proposedText) => {
+          const text = String(proposedText ?? '');
+          if (isDocxCur) {
+            if (blk && blk.type === 'math' && text !== String(blk.raw || '')) {
+              return `<div class="paper-p no-indent">${renderRichSnippetHtml(text, { ...renderRichOpts, allowDisplayMath: true, allowMarkdown: false })}</div>`;
+            }
+            const fakeBlk = blk
+              ? { ...blk, raw: text, htmlPreview: '', mathml: blk.type === 'math' ? blk.mathml : '', hasRich: Boolean(blk.hasRich || DOCX_RICH_HINT_RE.test(text)) }
+              : { type: 'paragraph', raw: text, hasRich: DOCX_RICH_HINT_RE.test(text) };
+            return renderDocBlockHtml(fakeBlk, false, -1, 0, true);
+          }
+          const parsed = isTexCur && window.TexParser && typeof window.TexParser.parseTexBlocks === 'function'
+            ? window.TexParser.parseTexBlocks(text)
+            : parseBlocks(text);
+          const parsedBlocks = Array.isArray(parsed)
+            ? parsed
+            : (parsed && Array.isArray(parsed.blocks) ? parsed.blocks : []);
+          if (parsedBlocks.length) {
+            let eqNo = 0;
+            return parsedBlocks.map((b) => {
+              const autoNum = (isTexCur && b && b.type === 'math' && b.numbered) ? (++eqNo) : 0;
+              return renderDocBlockHtml(b, isTexCur, -1, autoNum, false);
+            }).join('');
+          }
+          const fakeBlk = blk ? { ...blk, raw: text } : { type: 'paragraph', raw: text };
+          return renderDocBlockHtml(fakeBlk, isTexCur, -1, 0, false);
+        };
         const card = window.ReviewQueue.buildProposalCardEl(prop, {
           isDrawer: false,
           origTagNote,
           loadImage,
           pendingIndex: pos,
           pendingTotal,
+          renderDiffSegment: (seg) => renderRichSnippetHtml(seg, { ...renderRichOpts, allowDisplayMath: true, allowMarkdown: !isDocxCur }),
+          renderNoteHtml: (txt) => renderRichSnippetHtml(txt, { ...renderRichOpts, allowDisplayMath: false, allowMarkdown: true }),
+          renderRenderedPreview,
+          onViewChange: (mode) => {
+            if (mode === 'preview' && card) hydrateImages(card, false);
+            schedulePaginate(40);
+          },
           onStep: (delta, p, curPos) => {
             if (typeof onStepProposal === 'function') {
               onStepProposal(delta, p, curPos);
@@ -3153,5 +3322,5 @@
     };
   }
 
-  window.PaperEditor = { createPaperEditor, parseBlocks, spliceBlockText };
+  window.PaperEditor = { createPaperEditor, parseBlocks, spliceBlockText, renderRichSnippetHtml };
 })();

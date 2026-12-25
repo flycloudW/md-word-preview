@@ -14,6 +14,7 @@ import tempfile
 import time
 import urllib.parse
 import urllib.request
+import zipfile
 from pathlib import Path
 
 import websocket
@@ -866,6 +867,151 @@ def verify_close_dark_drop_and_review(cdp: CDP, work_dir: Path, base_url: str):
     print("CLOSE_DARK_DROP_REVIEW_E2E_PASSED")
 
 
+def verify_rendered_proposal_and_tag_math(cdp, work_dir: Path, base_url: str):
+    md_file = work_dir / "render_prop_test.md"
+    orig_p = "频谱函数 $X(\\omega)$ 与核函数 $h(t)$ 决定滤波响应。"
+    prop_p = (
+        "频谱函数 $X(\\omega, t)$ 与核函数 $h(t)$ 共同决定**滤波响应**，且考虑 **对偶空间 $X^{**}$ 的性质**。\n\n"
+        "$$\\hat{x}(t) = \\int_{-\\infty}^{\\infty} h(\\tau) x(t-\\tau)\\,d\\tau$$"
+    )
+    md_file.write_text(f"# 渲染提案测试\n\n{orig_p}\n", encoding="utf-8")
+
+    cdp.eval(f"""(() => {{
+      const bar = document.getElementById('pathInputBar');
+      if (bar.classList.contains('hidden')) document.getElementById('btnTogglePathEdit').click();
+      document.getElementById('filePathInput').value = {json.dumps(str(md_file))};
+      document.getElementById('btnOpenPath').click();
+    }})()""")
+    wait_for(cdp, "document.getElementById('fileNameLabel').textContent === 'render_prop_test.md' && document.querySelectorAll('.paper-block').length >= 2")
+
+    # 1. Block tag note renders inline math + bold and blocks XSS
+    tag_req = urllib.request.Request(
+        f"{base_url}/api/block-tags",
+        data=json.dumps({
+            "mdPath": str(md_file), "rawText": orig_p, "status": "todo",
+            "note": "把 $X(\\omega)$ 改为 **时频谱** <img src=x onerror=\"window.__xssTag=1\">",
+        }).encode("utf-8"),
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    with urllib.request.urlopen(tag_req, timeout=15) as resp:
+        assert json.loads(resp.read().decode("utf-8"))["ok"]
+    wait_for(cdp, "document.querySelectorAll('.blk-tag-banner .fig-note-text math').length >= 1")
+    tag_chk = cdp.eval("""(() => ({
+      math: document.querySelectorAll('.blk-tag-banner .fig-note-text math').length,
+      strong: document.querySelector('.blk-tag-banner .fig-note-text strong')?.textContent || '',
+      xss: Boolean(window.__xssTag),
+    }))()""")
+    assert tag_chk["math"] >= 1 and tag_chk["strong"] == "时频谱" and not tag_chk["xss"], tag_chk
+
+    # 2. Proposal card: rendered diff (default, preserving $X^{**}$), multi-block preview (Blocker 2), raw diff, orig-note sync (I4)
+    prop_req = urllib.request.Request(
+        f"{base_url}/api/proposals/submit",
+        data=json.dumps({
+            "mdPath": str(md_file), "targetKind": "block", "baseText": orig_p, "proposedText": prop_p,
+            "rationale": "补充 $\\omega$ 卷积表达 <img src=x onerror=\"window.__xssProp=1\">",
+            "workerLabel": "主对话",
+        }).encode("utf-8"),
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    with urllib.request.urlopen(prop_req, timeout=15) as resp:
+        assert json.loads(resp.read().decode("utf-8"))["ok"]
+    wait_for(cdp, "document.querySelectorAll('.prop-review-card .prop-diff-rendered math').length >= 4")
+    md_chk = cdp.eval("""(() => ({
+      delMath: document.querySelectorAll('.prop-review-card .prop-diff-del math').length,
+      addMath: document.querySelectorAll('.prop-review-card .prop-diff-add math').length,
+      addStrong: document.querySelector('.prop-review-card .prop-diff-add strong')?.textContent || '',
+      ratMath: document.querySelectorAll('.prop-review-card .prop-rationale math').length,
+      origBodyMath: document.querySelectorAll('.prop-review-card .prop-orig-note .prop-note-body math').length,
+      xss: Boolean(window.__xssProp),
+    }))()""")
+    assert md_chk["delMath"] >= 1 and md_chk["addMath"] >= 2 and md_chk["addStrong"] == "滤波响应" and md_chk["ratMath"] >= 1 and md_chk["origBodyMath"] >= 1 and not md_chk["xss"], md_chk
+    cdp.shot(SHOT_DIR / "12_rendered_proposal_diff.png")
+
+    cdp.eval("document.querySelector('.prop-review-card [data-view-mode=\"preview\"]').click()")
+    wait_for(cdp, "document.querySelectorAll('.prop-review-card .prop-preview-box .paper-math-block math').length >= 1")
+    pv_chk = cdp.eval("""(() => ({
+      pCount: document.querySelectorAll('.prop-review-card .prop-preview-box p.paper-p').length,
+      dispMath: document.querySelectorAll('.prop-review-card .prop-preview-box .paper-math-block math').length,
+      allMath: document.querySelectorAll('.prop-review-card .prop-preview-box math').length,
+    }))()""")
+    assert pv_chk["pCount"] >= 1 and pv_chk["dispMath"] >= 1 and pv_chk["allMath"] >= 4, pv_chk
+
+    cdp.eval("document.querySelector('.prop-review-card [data-view-mode=\"raw_diff\"]').click()")
+    wait_for(cdp, "Boolean(document.querySelector('.prop-review-card .prop-diff-box:not(.prop-diff-rendered)'))")
+    raw_txt = cdp.eval("document.querySelector('.prop-review-card .prop-diff-box').textContent")
+    assert "$X(\\omega, t)$" in raw_txt and "$X^{**}$" in raw_txt, raw_txt
+
+    # 3. Blocker 1 regression: .tex preview blocks \url{javascript\label{x}:alert(1)}
+    tex_file = work_dir / "render_prop_sec.tex"
+    tex_base = "Baseline Fourier signal $f(t)$ analysis."
+    tex_file.write_text(f"\\section{{Signal}}\n{tex_base}\n", encoding="utf-8")
+    cdp.eval(f"""(() => {{
+      const bar = document.getElementById('pathInputBar');
+      if (bar.classList.contains('hidden')) document.getElementById('btnTogglePathEdit').click();
+      document.getElementById('filePathInput').value = {json.dumps(str(tex_file))};
+      document.getElementById('btnOpenPath').click();
+    }})()""")
+    wait_for(cdp, "document.getElementById('fileNameLabel').textContent === 'render_prop_sec.tex' && document.querySelectorAll('.paper-block').length >= 2")
+    tex_prop = urllib.request.Request(
+        f"{base_url}/api/proposals/submit",
+        data=json.dumps({
+            "mdPath": str(tex_file), "targetKind": "block", "baseText": tex_base,
+            "proposedText": "Safe link \\url{https://example.com} and blocked \\url{javascript\\label{x}:alert(1)}.",
+            "rationale": "检查链接安全", "workerLabel": "主对话",
+        }).encode("utf-8"),
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    with urllib.request.urlopen(tex_prop, timeout=15) as resp:
+        assert json.loads(resp.read().decode("utf-8"))["ok"]
+    wait_for(cdp, "Boolean(document.querySelector('.prop-review-card [data-view-mode=\"preview\"]'))")
+    cdp.eval("document.querySelector('.prop-review-card [data-view-mode=\"preview\"]').click()")
+    wait_for(cdp, "Boolean(document.querySelector('.prop-review-card .prop-preview-box'))")
+    tex_hrefs = cdp.eval("Array.from(document.querySelectorAll('.prop-review-card .prop-preview-box a')).map(a => a.getAttribute('href') || '')")
+    assert tex_hrefs == ["https://example.com"], f"Unsafe tex link leaked: {tex_hrefs}"
+
+    # 4. Native .docx proposal renders live OMML MathML (not raw ⟦公式1⟧), no double-wrapped <sup>, and works in preview
+    docx_file = work_dir / "render_prop_omml.docx"
+    W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    M = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+    with zipfile.ZipFile(docx_file, "w") as z:
+        z.writestr("[Content_Types].xml", '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>')
+        z.writestr("_rels/.rels", '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>')
+        z.writestr("word/document.xml", f'<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{W}" xmlns:m="{M}"><w:body><w:p><w:r><w:t>离散傅里叶变换满足 </w:t></w:r><m:oMath><m:r><m:t>F(k)=X(k)</m:t></m:r></m:oMath><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>[1]</w:t></w:r><w:r><w:t> 关系。</w:t></w:r></w:p></w:body></w:document>')
+    cdp.eval(f"""(() => {{
+      const bar = document.getElementById('pathInputBar');
+      if (bar.classList.contains('hidden')) document.getElementById('btnTogglePathEdit').click();
+      document.getElementById('filePathInput').value = {json.dumps(str(docx_file))};
+      document.getElementById('btnOpenPath').click();
+    }})()""")
+    wait_for(cdp, "document.getElementById('fileNameLabel').textContent === 'render_prop_omml.docx' && document.querySelectorAll('.paper-block').length >= 1")
+    sub_d = urllib.request.Request(
+        f"{base_url}/api/proposals/submit",
+        data=json.dumps({
+            "mdPath": str(docx_file), "targetKind": "block", "bodyIndex": 0,
+            "baseText": "离散傅里叶变换满足 ⟦公式1⟧<sup>[1]</sup> 关系。",
+            "proposedText": "快速傅里叶变换满足 ⟦公式1⟧<sup>[1]</sup> 与 p<0.05* 和 p<0.01* 关系。",
+            "rationale": "将 ⟦公式1⟧ 前缀改为快速变换", "workerLabel": "主对话",
+        }).encode("utf-8"),
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    with urllib.request.urlopen(sub_d, timeout=15) as resp:
+        assert json.loads(resp.read().decode("utf-8"))["ok"]
+    wait_for(cdp, "document.querySelectorAll('.prop-review-card .prop-diff-rendered math').length >= 1")
+    docx_chk = cdp.eval("""(() => ({
+      diffMath: document.querySelectorAll('.prop-review-card .prop-diff-rendered math').length,
+      ratMath: document.querySelectorAll('.prop-review-card .prop-rationale math').length,
+      nestedSup: document.querySelectorAll('.prop-review-card .prop-diff-rendered sup sup').length,
+      falseEm: document.querySelectorAll('.prop-review-card .prop-diff-rendered em').length,
+      hasRawTok: document.querySelector('.prop-review-card .prop-diff-rendered').textContent.includes('⟦公式1⟧'),
+    }))()""")
+    assert docx_chk["diffMath"] >= 1 and docx_chk["ratMath"] >= 1 and docx_chk["nestedSup"] == 0 and docx_chk["falseEm"] == 0 and not docx_chk["hasRawTok"], docx_chk
+    cdp.eval("document.querySelector('.prop-review-card [data-view-mode=\"preview\"]').click()")
+    wait_for(cdp, "document.querySelectorAll('.prop-review-card .prop-preview-box math').length >= 1")
+    cdp.eval("document.querySelector('.prop-review-card [data-view-mode=\"raw_diff\"]').click()")
+    wait_for(cdp, "document.querySelector('.prop-review-card .prop-diff-box').textContent.includes('⟦公式1⟧')")
+    print("RENDERED_PROPOSAL_AND_TAG_MATH_E2E_PASSED")
+
+
 def main():
     assert SAMPLE_MD.exists(), f"Missing sample fixture: {SAMPLE_MD}"
     assert EDGE_BIN.exists(), f"Missing browser binary: {EDGE_BIN}"
@@ -891,6 +1037,7 @@ def main():
         verify_tex_support(cdp, work_dir, base_url)
         verify_docx_support(cdp, work_dir, base_url)
         verify_close_dark_drop_and_review(cdp, work_dir, base_url)
+        verify_rendered_proposal_and_tag_math(cdp, work_dir, base_url)
         verify_real_word_render(base_url, work_dir)
 
         assert len(cdp.errors) == 0, f"Console/JS errors: {cdp.errors}"
