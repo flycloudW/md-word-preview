@@ -306,13 +306,26 @@
     return `**严禁直接修改或覆盖原文档/原图！** 改完后统一调用 MCP \`submit_revision_proposal(...)\` 暂存提案${cli}。提交后侧栏将自动弹出原地红绿 Diff / 新旧图对比卡片，由我点击「✓ 采纳修改」或「✕ 不修改」决定是否落盘。`;
   }
 
-  function buildSingleTicketPrompt(item, { proposalCliPath = '', extraFeedback = '' } = {}) {
+  function buildModelDirectiveLine(modelId, modelLabel) {
+    const id = String(modelId || '').trim();
+    if (!id || id === 'inherit') return '';
+    if (/^codex:/i.test(id)) {
+      return `> 指定子代理执行模型：\`${id}\`（请委派给对应本机 Codex 模型执行，完成后提交暂存提案）`;
+    }
+    const cleanLabel = String(modelLabel || '').trim();
+    const labelSuffix = cleanLabel && cleanLabel !== id ? `（${cleanLabel}）` : '';
+    return `> 指定子代理模型：\`${id}\`${labelSuffix}（请优先使用该模型/档位开启子代理执行本工单）`;
+  }
+
+  function buildSingleTicketPrompt(item, { proposalCliPath = '', extraFeedback = '', modelId = '', modelLabel = '' } = {}) {
     const isFig = item.targetKind === 'figure';
     const isDocxBlock = !isFig && (/\.docx$/i.test(String(item.mdPath || '')) || (Number.isInteger(item.bodyIndex) && item.bodyIndex >= 0));
     const lines = [
       `请开启一个**独立子代理**针对以下 1 处 PaperPane 论文标注进行修改（1-to-1 暂存提案模式）：`,
       `- 目标文档：\`${item.mdPath || ''}\``,
     ];
+    const modelLine = buildModelDirectiveLine(modelId, modelLabel);
+    if (modelLine) lines.unshift(modelLine);
     if (isFig) {
       lines.push(`- 目标插图：\`${item.relSrc || ''}\`（本机路径：\`${item.absPath || ''}\`）`);
       if (item.alt) lines.push(`- 图题说明：${item.alt}`);
@@ -349,7 +362,7 @@
     return lines.join('\n');
   }
 
-  function buildDispatchPromptText(filePath, openBlocks = [], openFigs = [], rejectedProps = [], { proposalCliPath = '' } = {}) {
+  function buildDispatchPromptText(filePath, openBlocks = [], openFigs = [], rejectedProps = [], { proposalCliPath = '', modelId = '', modelLabel = '' } = {}) {
     const cliQueue = proposalCliPath ? `（若无 MCP 可运行 \`node "${proposalCliPath}" queue "${filePath || ''}"\` 获取）` : '';
     const lines = [
       `请针对文档 \`${filePath || '(当前文档)'}\` 启动 **1-to-1 子代理并发修改（暂存提案模式）**：`,
@@ -357,6 +370,8 @@
       '2. 为每一项待修改工单（段落 B* 或插图 F*）各派一个独立子代理并发处理；',
       `3. ${buildSubmitInstruction(proposalCliPath)}`,
     ];
+    const modelLine = buildModelDirectiveLine(modelId, modelLabel);
+    if (modelLine) lines.unshift(modelLine);
     if (openBlocks.length || openFigs.length || rejectedProps.length) {
       lines.push('', `当前队列：待改段落 ${openBlocks.length} 处、待改插图 ${openFigs.length} 幅、已打回待重改 ${rejectedProps.length} 条。`);
     }
@@ -436,12 +451,41 @@
         <div class="rr-pop-list"></div>
       </div>
       <div class="rr-ticks" role="list" aria-label="快速刻度导览" title="点击固定或收起 AI 改稿审阅浮层"></div>`;
+    const popHead = railEl.querySelector('.rr-pop-head');
+    const modelRow = document.createElement('div');
+    modelRow.className = 'rr-model-row';
+    const modelSel = document.createElement('select');
+    modelSel.id = 'railAgentModel';
+    modelSel.className = 'rr-model-select';
+    modelSel.title = '选择派发给子代理的模型/档位';
+    modelSel.setAttribute('aria-label', '选择派发给子代理的模型/档位');
+    const defaultOpt = document.createElement('option');
+    defaultOpt.value = 'inherit';
+    defaultOpt.textContent = '默认（跟随当前）';
+    modelSel.appendChild(defaultOpt);
+    const btnRefreshModels = document.createElement('button');
+    btnRefreshModels.type = 'button';
+    btnRefreshModels.id = 'btnRailRefreshModels';
+    btnRefreshModels.className = 'rr-refresh-btn';
+    btnRefreshModels.title = '刷新可用模型列表';
+    btnRefreshModels.setAttribute('aria-label', '刷新可用模型列表');
+    const refreshGlyph = document.createElement('span');
+    refreshGlyph.className = 'rr-refresh-glyph';
+    refreshGlyph.setAttribute('aria-hidden', 'true');
+    refreshGlyph.textContent = '↻';
+    btnRefreshModels.appendChild(refreshGlyph);
+    modelRow.appendChild(modelSel);
+    modelRow.appendChild(btnRefreshModels);
+    if (popHead) popHead.appendChild(modelRow);
+
     return {
       railEl,
       popoverEl: railEl.querySelector('.rr-popover'),
       summaryEl: railEl.querySelector('#railSummary'),
       closeBtn: railEl.querySelector('.rr-close-btn'),
       modeSel: railEl.querySelector('#railDispatchMode'),
+      modelSel,
+      btnRefreshModels,
       btnDispatch: railEl.querySelector('#btnRailDispatch'),
       btnAcceptAll: railEl.querySelector('#btnRailAcceptAll'),
       listEl: railEl.querySelector('.rr-pop-list'),
@@ -490,6 +534,68 @@
     let acceptAllTimer = null;
     let cachedEntries = [];
     let cachedPending = [];
+    let agentModels = [];
+    let selectedModelId = (typeof opts.getSelectedModel === 'function' && String(opts.getSelectedModel() || '').trim()) || 'inherit';
+    let agentModelMeta = '';
+
+    const MODEL_GROUP_META = {
+      host: { order: 1, title: '宿主实时模型' },
+      tier: { order: 2, title: '标准档位' },
+      standard: { order: 2, title: '标准档位' },
+      builtin: { order: 2, title: '标准档位' },
+      preset: { order: 2, title: '标准档位' },
+      default: { order: 2, title: '标准档位' },
+      detected: { order: 3, title: '本机检测' },
+      local: { order: 3, title: '本机检测' },
+      cli: { order: 3, title: '本机检测' },
+      codex: { order: 3, title: '本机检测' },
+      custom: { order: 4, title: '自定义模型' },
+    };
+
+    function renderModelSelect() {
+      const sel = dom.modelSel;
+      if (!sel) return;
+      while (sel.firstChild) sel.removeChild(sel.firstChild);
+      const list = Array.isArray(agentModels) && agentModels.length
+        ? agentModels
+        : [{ id: 'inherit', label: '默认（跟随当前）', group: 'default' }];
+      const seen = new Set();
+      const buckets = new Map();
+      const appendOpt = (parent, item) => {
+        const opt = document.createElement('option');
+        opt.value = item.id;
+        opt.textContent = item.label || item.shortLabel || item.id;
+        if (item.desc) opt.title = item.desc;
+        parent.appendChild(opt);
+      };
+      for (const raw of list) {
+        if (!raw || typeof raw !== 'object') continue;
+        const id = String(raw.id || '').trim();
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        if (id === 'inherit') {
+          appendOpt(sel, { ...raw, id, label: raw.label || '默认（跟随当前）' });
+          continue;
+        }
+        const gKey = String(raw.group || 'tier').trim().toLowerCase();
+        const meta = MODEL_GROUP_META[gKey] || { order: 5, title: raw.group || '其他模型' };
+        const bucketKey = `${meta.order}:${meta.title}`;
+        if (!buckets.has(bucketKey)) buckets.set(bucketKey, { order: meta.order, title: meta.title, items: [] });
+        buckets.get(bucketKey).items.push({ ...raw, id });
+      }
+      const orderedBuckets = Array.from(buckets.values()).sort((a, b) => a.order - b.order);
+      for (const b of orderedBuckets) {
+        const grp = document.createElement('optgroup');
+        grp.label = b.title;
+        for (const item of b.items) appendOpt(grp, item);
+        sel.appendChild(grp);
+      }
+      if (selectedModelId && !seen.has(selectedModelId)) {
+        appendOpt(sel, { id: selectedModelId, label: selectedModelId });
+      }
+      sel.value = selectedModelId || 'inherit';
+      sel.title = agentModelMeta ? `选择派发给子代理的模型/档位 · ${agentModelMeta}` : '选择派发给子代理的模型/档位';
+    }
 
     function getSheetEl() {
       return opts.sheetEl || document.getElementById('paperSheet');
@@ -922,6 +1028,18 @@
       dom.modeSel.value = opts.getDispatchMode();
       dom.modeSel.onchange = () => opts.setDispatchMode(dom.modeSel.value);
     }
+    if (dom.modelSel) {
+      dom.modelSel.onchange = () => {
+        selectedModelId = String(dom.modelSel.value || 'inherit').trim() || 'inherit';
+        if (typeof opts.onSelectModel === 'function') opts.onSelectModel(selectedModelId);
+      };
+    }
+    if (dom.btnRefreshModels) {
+      dom.btnRefreshModels.onclick = (e) => {
+        e.stopPropagation();
+        if (typeof opts.onRefreshModels === 'function') opts.onRefreshModels();
+      };
+    }
     if (dom.btnDispatch) {
       dom.btnDispatch.onclick = () => { if (opts.onDispatchAll) opts.onDispatchAll(items); };
     }
@@ -1021,6 +1139,26 @@
       render();
     }
 
+    function setAgentModels(list, nextSelectedId, metaText) {
+      if (Array.isArray(list)) agentModels = list.slice();
+      if (nextSelectedId !== undefined && nextSelectedId !== null) {
+        selectedModelId = String(nextSelectedId || 'inherit').trim() || 'inherit';
+      } else if (typeof opts.getSelectedModel === 'function') {
+        selectedModelId = String(opts.getSelectedModel() || 'inherit').trim() || 'inherit';
+      }
+      if (typeof metaText === 'string') agentModelMeta = metaText;
+      renderModelSelect();
+    }
+
+    function setModelsRefreshing(flag) {
+      if (dom.btnRefreshModels) dom.btnRefreshModels.classList.toggle('is-spinning', Boolean(flag));
+    }
+
+    function getSelectedModel() {
+      return selectedModelId || 'inherit';
+    }
+
+    renderModelSelect();
     render();
 
     return {
@@ -1033,6 +1171,9 @@
       isPopoverOpen,
       setProposals,
       setTags,
+      setAgentModels,
+      setModelsRefreshing,
+      getSelectedModel,
       clear,
       destroy,
       getPendingCount: () => cachedPending.length,

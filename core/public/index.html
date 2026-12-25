@@ -121,6 +121,29 @@
             <span id="reviewBadge" class="review-badge hidden">0</span>
           </button>
           <span id="reviewStepper" class="review-stepper hidden" aria-label="上下待验收提案跳转"></span>
+          <div class="agent-model-wrap">
+            <button id="btnAgentModel" class="topbar-ghost-btn agent-model-trigger" type="button" aria-haspopup="dialog" aria-expanded="false" title="选择子代理模型/档位（点击实时拉取可用模型）">
+              <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/><path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16z"/></svg>
+              <span id="agentModelLabel" class="agent-model-label">默认</span>
+              <span class="agent-model-caret" aria-hidden="true">▾</span>
+            </button>
+            <div id="agentModelPopover" class="agent-model-popover hidden" role="dialog" aria-label="选择子代理模型">
+              <div class="am-head">
+                <div class="am-head-info">
+                  <span class="am-title">子代理模型</span>
+                  <span id="agentModelMeta" class="am-meta"></span>
+                </div>
+                <button id="btnRefreshAgentModels" class="icon-btn am-refresh-btn" type="button" title="重新拉取可用模型" aria-label="重新拉取可用模型">
+                  <svg class="ic ic-sm" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+                </button>
+              </div>
+              <div id="agentModelList" class="am-list" role="radiogroup" aria-label="可用子代理模型列表"></div>
+              <div class="am-custom-row">
+                <input id="customModelInput" class="field am-input" type="text" placeholder="输入自定义模型 ID（如 gemini-4-neon）" autocomplete="off" spellcheck="false" />
+                <button id="btnAddCustomModel" class="btn btn-soft btn-sm" type="button">添加</button>
+              </div>
+            </div>
+          </div>
           <button id="btnHistory" class="topbar-ghost-btn hist-trigger" type="button" title="版本历史与 AI 修改前自动备份（查看差异并一键回退）">
             <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><polyline points="3 3 3 8 8 8"/><polyline points="12 7 12 12 15 14"/></svg>
             <span>历史</span>

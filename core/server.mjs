@@ -4,6 +4,10 @@ import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathS
 import { createServer } from 'node:http';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import {
+  AGENT_MODEL_ID_RE, discoverAgentModels, loadAgentModelConfig,
+  mutateCustomAgentModel, selectAgentModel,
+} from './lib/agent-models.mjs';
 import { computeBlockAnchor, listBlockTags, normalizeBlockRaw, upsertBlockTag } from './lib/block-tags.mjs';
 import { createBridge, extractMarkdownImageRefs, resolveResourceCandidate } from './lib/bridge.mjs';
 import { CORE_DIR, PUBLIC_DIR, atomicWriteFileSync, isEntrypoint, normalizeConnectHost } from './lib/env.mjs';
@@ -577,17 +581,59 @@ export async function startServer(options = {}) {
       const state = bridge.loadState();
       const presets = bridge.listPresets();
       const agyAgentReady = isAgyAgentReady();
+      const modelCfg = loadAgentModelConfig(bridge.paths.statePath, () => state);
       return sendJson(res, 200, {
         ok: true, state, presets,
         capabilities: bridge.getCapabilities(),
         agentDispatch: {
           agyAgentApi: agyAgentReady,
           proposalCliPath: join(CORE_DIR, 'lib', 'proposal-cli.mjs'),
+          selectedModel: modelCfg.selectedModel,
         },
         initialFile, mode, bootId,
         assetVersion: computeUiAssetVersion(),
         dataDir: bridge.paths.dataDir,
       });
+    }
+
+    if (method === 'GET' && p === '/api/agent/models') {
+      const refreshRaw = String(url.searchParams.get('refresh') || '').trim().toLowerCase();
+      const forceRefresh = refreshRaw === '1' || refreshRaw === 'true';
+      const out = await discoverAgentModels({
+        mode,
+        agyAgentReady: isAgyAgentReady(),
+        statePath: bridge.paths.statePath,
+        forceRefresh,
+        loadCurrentState: () => bridge.loadState(),
+      });
+      return sendJson(res, 200, out);
+    }
+
+    if (method === 'POST' && p === '/api/agent/models/select') {
+      const body = await readJson(req);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return sendJson(res, 400, { ok: false, error: '请求体必须为 JSON 对象' });
+      }
+      const out = await selectAgentModel(bridge.paths.statePath, body.modelId, {
+        mode,
+        agyAgentReady: isAgyAgentReady(),
+        hostProvided: Boolean(body.hostProvided),
+        loadCurrentState: () => bridge.loadState(),
+      });
+      return sendJson(res, 200, out);
+    }
+
+    if (method === 'POST' && p === '/api/agent/models/custom') {
+      const body = await readJson(req);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return sendJson(res, 400, { ok: false, error: '请求体必须为 JSON 对象' });
+      }
+      const out = await mutateCustomAgentModel(bridge.paths.statePath, body, {
+        mode,
+        agyAgentReady: isAgyAgentReady(),
+        loadCurrentState: () => bridge.loadState(),
+      });
+      return sendJson(res, 200, out);
     }
 
     if (method === 'GET' && p === '/api/capabilities') {
@@ -1440,7 +1486,6 @@ export async function startServer(options = {}) {
   }
 
   const CONV_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
-  const MODEL_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,39}$/i;
   const MAX_AGENT_MESSAGE_CHARS = 24000;
 
   async function handleSidecarAgentApi(req, res, url, method) {
@@ -1453,12 +1498,14 @@ export async function startServer(options = {}) {
     if (rawProjectId.includes('\0')) return sendJson(res, 400, { ok: false, error: '非法 projectId 参数' });
     const projectId = rawProjectId.trim().slice(0, 200);
     const rawModel = body.model === undefined || body.model === null ? '' : String(body.model);
-    if (rawModel.includes('\0')) return sendJson(res, 400, { ok: false, error: '非法 model 参数' });
+    if (/[\x00-\x1f\x7f]/.test(rawModel)) return sendJson(res, 400, { ok: false, error: '非法 model 参数' });
     const trimmedModel = rawModel.trim();
-    if (trimmedModel && !MODEL_NAME_RE.test(trimmedModel)) {
+    if (trimmedModel && !AGENT_MODEL_ID_RE.test(trimmedModel)) {
       return sendJson(res, 400, { ok: false, error: '非法 model 参数' });
     }
-    const model = trimmedModel || 'flash';
+    const resolvedModel = (!trimmedModel || trimmedModel.toLowerCase() === 'inherit' || /^codex:/i.test(trimmedModel))
+      ? 'flash'
+      : trimmedModel;
 
     if (url.pathname === '/_sidecar/get-conversation-metadata') {
       const rawConvId = String(body.conversationId || process.env.ANTIGRAVITY_CONVERSATION_ID || '');
@@ -1491,13 +1538,19 @@ export async function startServer(options = {}) {
     if (url.pathname === '/_sidecar/new-conversation') {
       const rawMessage = body.message === undefined || body.message === null ? '' : String(body.message);
       const message = rawMessage.trim();
+      const rawTitle = body.title === undefined || body.title === null ? '' : String(body.title);
+      if (rawTitle.includes('\0')) return sendJson(res, 400, { ok: false, error: '非法 title 参数' });
+      const title = rawTitle.replace(/[\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 120);
       if (rawMessage.includes('\0') || !message || message.length > MAX_AGENT_MESSAGE_CHARS) {
         return sendJson(res, 400, { ok: false, error: `消息内容为空、含非法字符或超出 ${MAX_AGENT_MESSAGE_CHARS} 字符限制` });
       }
       const gateErr = checkAgyAgentHost();
       if (gateErr) return sendJson(res, gateErr.statusCode, { ok: false, error: gateErr.error });
       const safeMessage = message.startsWith('-') ? ` ${message}` : message;
-      return sendJson(res, 200, await runAgyAgentApi(['new-conversation', '--model', model, safeMessage], { projectId }));
+      const args = ['new-conversation', `--model=${resolvedModel}`];
+      if (title && !title.startsWith('-')) args.push(`--title=${title}`);
+      args.push(safeMessage);
+      return sendJson(res, 200, await runAgyAgentApi(args, { projectId }));
     }
     return sendJson(res, 404, { ok: false, error: 'Not Found' });
   }

@@ -748,7 +748,24 @@ def verify_close_dark_drop_and_review(cdp: CDP, work_dir: Path, base_url: str):
     pop_txt = cdp.eval("document.querySelector('#reviewRail .rr-popover').innerText")
     assert "TeX 插图配色微调" not in pop_txt, f"Cross-file tag leaked into Notion rail: {pop_txt}"
     cdp.shot(SHOT_DIR / "09_review_queue.png")
+
+    # Stage G: Subagent model picker (26px topbar height, live pull, custom add/remove, rail sync, Escape focus restore)
+    btn_h = cdp.eval("Math.round(document.getElementById('btnAgentModel').getBoundingClientRect().height)")
+    assert 24 <= btn_h <= 27, f"Topbar #btnAgentModel height must stay 26px, got {btn_h}"
+    cdp.eval("document.getElementById('btnAgentModel').click()")
+    wait_for(cdp, "!document.getElementById('agentModelPopover').classList.contains('hidden') && !document.getElementById('reviewRail').classList.contains('is-open') && document.querySelectorAll('#agentModelList .am-item').length >= 4")
+    cdp.eval("""(() => {
+      const inp = document.getElementById('customModelInput');
+      inp.value = 'gemini-4-neon';
+      document.getElementById('btnAddCustomModel').click();
+    })()""")
+    wait_for(cdp, "document.getElementById('railAgentModel').value === 'gemini-4-neon' && document.querySelectorAll('#agentModelList .am-del-btn').length >= 1")
+    time.sleep(0.25)
+    cdp.shot(SHOT_DIR / "10_agent_model_picker.png")
+    cdp.eval("document.querySelector('#agentModelList .am-del-btn').click()")
+    wait_for(cdp, "document.getElementById('railAgentModel').value === 'inherit' && document.querySelectorAll('#agentModelList .am-del-btn').length === 0")
     cdp.eval("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))")
+    wait_for(cdp, "document.getElementById('agentModelPopover').classList.contains('hidden')")
 
     # Accept 2nd proposal & dismiss 1st proposal -> disk updates accurately & badge clears!
     cdp.eval("document.querySelectorAll('#paperSheet .prop-review-card')[1].querySelector('.prop-btn-accept').click()")

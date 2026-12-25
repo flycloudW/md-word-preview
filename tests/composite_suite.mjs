@@ -1341,6 +1341,59 @@ async function testPartialRevertHistoryGovernanceAndMainChatProposal(root) {
   console.log('PASS [14] Per-hunk partial revert (.md + .docx OMML) + history delete/prune/quota + main-chat untagged proposal');
 }
 
+async function testAgentModelDiscoveryCustomAndDispatch(root) {
+  const dataDir = join(root, 'am_data');
+  mkdirSync(dataDir, { recursive: true });
+  const srv = await startServer({ port: 0, dataDir, token: 'am_tok_654', registerRuntime: false });
+  const hdr = { 'X-Sidecar-Token': srv.token, 'Content-Type': 'application/json' };
+  try {
+    // 1. Auth enforced + GET /api/agent/models returns tiers & default inherit
+    const rNoTok = await fetch(`${srv.url}/api/agent/models`);
+    assert.equal(rNoTok.status, 401, '/api/agent/models must require token');
+    const rList = await (await fetch(`${srv.url}/api/agent/models?refresh=1`, { headers: hdr })).json();
+    assert.equal(rList.ok, true, JSON.stringify(rList));
+    assert.equal(rList.selectedModel, 'inherit');
+    assert.ok(['inherit', 'flash_lite', 'flash', 'pro'].every((id) => rList.models.some((m) => m.id === id)), JSON.stringify(rList.models));
+
+    // 2. Select built-in tier + add/remove custom model + reject flag-like/invalid model IDs
+    const rSel = await (await fetch(`${srv.url}/api/agent/models/select`, {
+      method: 'POST', headers: hdr, body: JSON.stringify({ modelId: 'pro' }),
+    })).json();
+    assert.equal(rSel.ok && rSel.selectedModel === 'pro', true, JSON.stringify(rSel));
+
+    const rBad = await fetch(`${srv.url}/api/agent/models/custom`, {
+      method: 'POST', headers: hdr, body: JSON.stringify({ action: 'add', modelId: '--evil-flag' }),
+    });
+    assert.equal(rBad.status, 400, 'Flag-like custom modelId must be rejected');
+
+    const rAdd = await (await fetch(`${srv.url}/api/agent/models/custom`, {
+      method: 'POST', headers: hdr, body: JSON.stringify({ action: 'add', modelId: 'gemini-4-neon', label: 'Neon Custom', select: true }),
+    })).json();
+    assert.equal(rAdd.ok && rAdd.selectedModel === 'gemini-4-neon' && rAdd.models.some((m) => m.id === 'gemini-4-neon' && m.removable), true, JSON.stringify(rAdd));
+
+    const rBoot = await (await fetch(`${srv.url}/api/bootstrap`, { headers: hdr })).json();
+    assert.equal(rBoot.agentDispatch.selectedModel, 'gemini-4-neon', 'bootstrap must reflect persisted selectedModel');
+
+    const rRm = await (await fetch(`${srv.url}/api/agent/models/custom`, {
+      method: 'POST', headers: hdr, body: JSON.stringify({ action: 'remove', modelId: 'gemini-4-neon' }),
+    })).json();
+    assert.equal(rRm.ok && rRm.selectedModel === 'inherit' && !rRm.models.some((m) => m.id === 'gemini-4-neon'), true, JSON.stringify(rRm));
+
+    // 3. /_sidecar/new-conversation validates model & title cleanly (400 on bad, 501 outside AGY)
+    const rBadModel = await fetch(`${srv.url}/_sidecar/new-conversation`, {
+      method: 'POST', headers: hdr, body: JSON.stringify({ model: '-x', message: 'hi' }),
+    });
+    assert.equal(rBadModel.status, 400);
+    const rValidTitle = await fetch(`${srv.url}/_sidecar/new-conversation`, {
+      method: 'POST', headers: hdr, body: JSON.stringify({ model: 'pro', title: 'PaperPane Task', message: 'hi' }),
+    });
+    assert.equal(rValidTitle.status, 501);
+  } finally {
+    await srv.close();
+  }
+  console.log('PASS [15] Dynamic agent model discovery + custom model persistence + /_sidecar model/title validation');
+}
+
 async function main() {
   const root = mkdtempSync(join(tmpdir(), 'mdwp-composite-'));
   try {
@@ -1358,6 +1411,7 @@ async function main() {
     await testInlineMathDocxAndDirectDispatchBridge(root);
     await testDocxSoftUnlockAndOnboardingAssets(root);
     await testPartialRevertHistoryGovernanceAndMainChatProposal(root);
+    await testAgentModelDiscoveryCustomAndDispatch(root);
     console.log('ALL_COMPOSITE_SUITE_PASSED!');
   } finally {
     rmSync(root, { recursive: true, force: true });

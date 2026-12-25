@@ -51,6 +51,7 @@ const watched = [
   join(coreDir, 'lib', 'history.mjs'),
   join(coreDir, 'lib', 'env.mjs'),
   join(coreDir, 'lib', 'runtime-registry.mjs'),
+  join(coreDir, 'lib', 'agent-models.mjs'),
 ];
 const stamp = () => createHash('sha1').update(watched.map((f) => {
   try { const st = statSync(f); return `${Math.round(st.mtimeMs)}:${st.size}`; } catch { return '0:0'; }

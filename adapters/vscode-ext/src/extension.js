@@ -164,6 +164,52 @@ function escHtmlAttr(s) {
   return String(s || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
+async function queryAvailableVsCodeModels() {
+  let timer = null;
+  try {
+    if (!vscode || !vscode.lm || typeof vscode.lm.selectChatModels !== 'function') {
+      return { available: false, source: 'vscode.lm', models: [], fetchedAt: new Date().toISOString() };
+    }
+    const raw = await Promise.race([
+      Promise.resolve().then(() => vscode.lm.selectChatModels()),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('vscode.lm.selectChatModels timeout')), 5000);
+        if (typeof timer.unref === 'function') timer.unref();
+      }),
+    ]);
+    const list = Array.isArray(raw) ? raw : [];
+    const deduped = new Map();
+    for (const m of list) {
+      if (!m || typeof m !== 'object') continue;
+      const id = String(m.id ?? m.name ?? '').trim().slice(0, 120);
+      if (!id) continue;
+      const name = (String(m.name ?? '').trim() || id).slice(0, 120);
+      const vendor = String(m.vendor ?? '').trim().slice(0, 64);
+      const family = String(m.family ?? '').trim().slice(0, 64);
+      const rawTokens = Number(m.maxInputTokens);
+      const maxInputTokens = Number.isFinite(rawTokens) && rawTokens >= 0 ? Math.floor(rawTokens) : 0;
+      const key = id.toLowerCase();
+      if (!deduped.has(key)) {
+        deduped.set(key, { id, name, vendor, family, maxInputTokens });
+      }
+    }
+    const models = Array.from(deduped.values())
+      .sort((a, b) => {
+        const ka = `${a.vendor}/${a.name}`.toLowerCase();
+        const kb = `${b.vendor}/${b.name}`.toLowerCase();
+        if (ka < kb) return -1;
+        if (ka > kb) return 1;
+        return a.id.localeCompare(b.id);
+      })
+      .slice(0, 60);
+    return { available: true, source: 'vscode.lm', models, fetchedAt: new Date().toISOString() };
+  } catch {
+    return { available: false, source: 'vscode.lm', models: [], fetchedAt: new Date().toISOString() };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 async function buildWebviewHtml(info, initialFile = '') {
   const extOriginUri = await vscode.env.asExternalUri(vscode.Uri.parse(info.baseUrl));
   const target = new URL(extOriginUri.toString(true));
@@ -190,15 +236,40 @@ async function buildWebviewHtml(info, initialFile = '') {
     const frame = document.getElementById('mdwpFrame');
     const targetOrigin = ${JSON.stringify(frameOrigin)};
     window.addEventListener('message', (ev) => {
-      if (ev.origin === targetOrigin && frame && ev.source === frame.contentWindow && ev.data && ev.data.type === 'mdwp:dispatch-agent' && vscodeApi) {
-        vscodeApi.postMessage({
-          type: 'mdwp:dispatch-agent',
-          prompt: String(ev.data.prompt || '').slice(0, 65536),
-        });
+      if (!ev.data || typeof ev.data !== 'object') return;
+      if (frame && ev.source === frame.contentWindow) {
+        if (ev.origin !== targetOrigin || !vscodeApi) return;
+        if (ev.data.type === 'mdwp:dispatch-agent') {
+          vscodeApi.postMessage({
+            type: 'mdwp:dispatch-agent',
+            prompt: String(ev.data.prompt || '').slice(0, 65536),
+            modelId: typeof ev.data.modelId === 'string' ? ev.data.modelId.slice(0, 120) : '',
+          });
+          return;
+        }
+        if (ev.data.type === 'mdwp:request-models') {
+          vscodeApi.postMessage({
+            type: 'mdwp:request-models',
+            refresh: Boolean(ev.data.refresh),
+          });
+          return;
+        }
         return;
       }
-      if (ev.data && ev.data.type === 'mdwp:open-file' && frame && frame.contentWindow) {
+      if (!frame || !frame.contentWindow) return;
+      if (ev.origin && ev.origin !== window.location.origin) return;
+      if (ev.data.type === 'mdwp:open-file') {
         frame.contentWindow.postMessage({ type: 'mdwp:open-file', path: String(ev.data.path || '') }, targetOrigin);
+        return;
+      }
+      if (ev.data.type === 'mdwp:host-models') {
+        frame.contentWindow.postMessage({
+          type: 'mdwp:host-models',
+          available: Boolean(ev.data.available),
+          source: String(ev.data.source || 'vscode.lm'),
+          models: Array.isArray(ev.data.models) ? ev.data.models : [],
+          fetchedAt: String(ev.data.fetchedAt || ''),
+        }, targetOrigin);
       }
     });
   </script>
@@ -206,16 +277,49 @@ async function buildWebviewHtml(info, initialFile = '') {
 </html>`;
 }
 
+async function postHostModelsToWebview(webview, payload) {
+  if (!webview || typeof webview.postMessage !== 'function') return;
+  try {
+    await webview.postMessage({ type: 'mdwp:host-models', ...payload });
+  } catch {}
+}
+
 async function handleWebviewDispatchMessage(msg) {
   if (!msg || msg.type !== 'mdwp:dispatch-agent' || typeof msg.prompt !== 'string') return;
   const prompt = msg.prompt.trim().slice(0, 65536);
   if (!prompt) return;
+  const modelId = typeof msg.modelId === 'string'
+    ? msg.modelId.replace(/[\x00-\x1f\x7f]+/g, '').trim().slice(0, 120)
+    : '';
   try { await vscode.env.clipboard.writeText(prompt); } catch {}
+  const chatOpts = modelId ? { query: prompt, modelId } : { query: prompt };
   try {
-    await vscode.commands.executeCommand('workbench.action.chat.open', { query: prompt });
+    await vscode.commands.executeCommand('workbench.action.chat.open', chatOpts);
     return;
   } catch {}
-  vscode.window.showInformationMessage('PaperPane：已将子代理修改指令复制到剪贴板，可直接粘贴到对话窗口执行。');
+  if (modelId) {
+    try {
+      await vscode.commands.executeCommand('workbench.action.chat.open', { query: prompt });
+      return;
+    } catch {}
+  }
+  vscode.window.showInformationMessage(
+    modelId
+      ? `PaperPane：已将子代理修改指令复制到剪贴板（目标模型：${modelId}），可直接粘贴到对话窗口执行。`
+      : 'PaperPane：已将子代理修改指令复制到剪贴板，可直接粘贴到对话窗口执行。',
+  );
+}
+
+async function handleWebviewMessage(webview, msg) {
+  if (!msg || typeof msg !== 'object') return;
+  if (msg.type === 'mdwp:request-models') {
+    const payload = await queryAvailableVsCodeModels();
+    await postHostModelsToWebview(webview, payload);
+    return;
+  }
+  if (msg.type === 'mdwp:dispatch-agent') {
+    await handleWebviewDispatchMessage(msg);
+  }
 }
 
 class MdWordPreviewViewProvider {
@@ -230,7 +334,7 @@ class MdWordPreviewViewProvider {
     if (this.msgSubscription) { try { this.msgSubscription.dispose(); } catch {} this.msgSubscription = null; }
     this.view = webviewView;
     webviewView.webview.options = { enableScripts: true };
-    const msgSub = webviewView.webview.onDidReceiveMessage((msg) => { handleWebviewDispatchMessage(msg).catch(() => {}); });
+    const msgSub = webviewView.webview.onDidReceiveMessage((msg) => handleWebviewMessage(webviewView.webview, msg).catch(() => {}));
     this.msgSubscription = msgSub;
     webviewView.onDidDispose(() => {
       try { msgSub.dispose(); } catch {}
@@ -326,7 +430,7 @@ function activate(context) {
       );
       splitPanel = panel;
       splitPanelToken = info.token;
-      const panelMsgSub = panel.webview.onDidReceiveMessage((msg) => { handleWebviewDispatchMessage(msg).catch(() => {}); });
+      const panelMsgSub = panel.webview.onDidReceiveMessage((msg) => handleWebviewMessage(panel.webview, msg).catch(() => {}));
       panel.onDidDispose(() => {
         try { panelMsgSub.dispose(); } catch {}
         if (splitPanel === panel) {
@@ -379,6 +483,27 @@ function activate(context) {
       }
     }),
   );
+
+  let modelsPushSeq = 0;
+  async function broadcastHostModels() {
+    if (!provider.view && !splitPanel) return;
+    const seq = ++modelsPushSeq;
+    const payload = await queryAvailableVsCodeModels();
+    if (seq !== modelsPushSeq) return;
+    if (provider.view && provider.view.webview) {
+      await postHostModelsToWebview(provider.view.webview, payload);
+    }
+    if (splitPanel && splitPanel.webview) {
+      await postHostModelsToWebview(splitPanel.webview, payload);
+    }
+  }
+
+  try {
+    if (vscode.lm && typeof vscode.lm.onDidChangeChatModels === 'function') {
+      const lmSub = vscode.lm.onDidChangeChatModels(() => broadcastHostModels().catch(() => {}));
+      if (lmSub) context.subscriptions.push(lmSub);
+    }
+  } catch {}
 }
 
 function cleanupStaleRuntime(pid, customDataDir) {

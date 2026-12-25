@@ -19,6 +19,13 @@
     capabilities: null,
     hostMode: window.__WORD_PREVIEW_HOST__ || 'standalone',
     agentDispatch: { agyAgentApi: false, proposalCliPath: '' },
+    agentModelId: 'inherit',
+    agentModels: [],
+    hostAgentModels: [],
+    hostModelsMeta: null,
+    agentModelsMeta: '',
+    agentModelsLive: false,
+    agentModelsLoading: false,
     figureTags: {},
     figureTagItems: [],
     blockTags: {},
@@ -308,6 +315,350 @@
     }
   }
 
+  let agentModelSelectSeq = 0;
+
+  function isVscodeHost() {
+    return (state.hostMode === 'vscode' || window.__WORD_PREVIEW_HOST__ === 'vscode')
+      && Boolean(window.parent && window.parent !== window);
+  }
+
+  function getSavedAgentModelId() {
+    try {
+      const v = String(localStorage.getItem('wp_agent_model') || '').trim();
+      return v || '';
+    } catch { return ''; }
+  }
+
+  function saveAgentModelIdLocal(modelId) {
+    try { localStorage.setItem('wp_agent_model', String(modelId || 'inherit').trim() || 'inherit'); } catch {}
+  }
+
+  function shortenModelLabel(raw) {
+    const s = String(raw || '').trim();
+    if (!s || s === 'inherit') return '默认';
+    return s.length > 16 ? `${s.slice(0, 15)}…` : s;
+  }
+
+  function getMergedAgentModels() {
+    const fallbackInherit = {
+      id: 'inherit', label: '默认（跟随当前）', shortLabel: '默认',
+      group: 'default', desc: '沿用当前对话默认模型', removable: false,
+    };
+    const backend = Array.isArray(state.agentModels) ? state.agentModels : [];
+    const seen = new Set();
+    let inheritItem = null;
+    const hostItems = [];
+    const restItems = [];
+
+    for (const raw of backend) {
+      if (!raw || typeof raw !== 'object') continue;
+      const id = String(raw.id || '').trim();
+      if (!id) continue;
+      if (id === 'inherit') {
+        if (!inheritItem) inheritItem = { ...fallbackInherit, ...raw, id: 'inherit', removable: false };
+      } else if (String(raw.group || '').toLowerCase() === 'host') {
+        if (!seen.has(id)) { seen.add(id); hostItems.push({ ...raw, id }); }
+      }
+    }
+    for (const hm of (Array.isArray(state.hostAgentModels) ? state.hostAgentModels : [])) {
+      if (!hm || typeof hm !== 'object') continue;
+      const id = String(hm.id || '').trim();
+      if (!id || id === 'inherit' || seen.has(id)) continue;
+      seen.add(id);
+      const label = String(hm.name || id).trim();
+      const descParts = [hm.vendor, hm.family, hm.maxInputTokens ? `${Math.round(Number(hm.maxInputTokens) / 1000)}k` : ''].filter(Boolean);
+      hostItems.push({
+        id,
+        label,
+        shortLabel: shortenModelLabel(label),
+        group: 'host',
+        desc: descParts.join(' · ') || 'VS Code 宿主实时模型',
+        removable: false,
+      });
+    }
+    for (const raw of backend) {
+      if (!raw || typeof raw !== 'object') continue;
+      const id = String(raw.id || '').trim();
+      if (!id || id === 'inherit' || seen.has(id)) continue;
+      seen.add(id);
+      restItems.push({ ...raw, id });
+    }
+    return [inheritItem || fallbackInherit, ...hostItems, ...restItems];
+  }
+
+  function getSelectedModelInfo() {
+    const id = String(state.agentModelId || 'inherit').trim() || 'inherit';
+    const merged = getMergedAgentModels();
+    const hit = merged.find((m) => m.id === id);
+    if (hit) {
+      return {
+        id: hit.id,
+        label: hit.label || hit.id,
+        shortLabel: hit.shortLabel || shortenModelLabel(hit.label || hit.id),
+      };
+    }
+    return { id, label: id, shortLabel: shortenModelLabel(id) };
+  }
+
+  function getAgentModelsMetaText() {
+    const hm = state.hostModelsMeta;
+    const hostCount = Array.isArray(state.hostAgentModels) ? state.hostAgentModels.length : 0;
+    if (hm && hm.available && hostCount > 0) {
+      const src = hm.source || 'vscode.lm';
+      return `${src} · ${hostCount} 个实时`;
+    }
+    if (state.agentModelsMeta) return state.agentModelsMeta;
+    return state.agentModelsLive ? '已实时刷新' : '内置档位';
+  }
+
+  function positionAgentModelPopover() {
+    const pop = $('agentModelPopover');
+    const btn = $('btnAgentModel');
+    if (!pop || !btn || pop.classList.contains('hidden')) return;
+    const rect = btn.getBoundingClientRect();
+    const popW = Math.min(268, Math.max(220, window.innerWidth - 16));
+    let left = rect.right - popW;
+    if (left < 8) left = 8;
+    if (left + popW > window.innerWidth - 8) left = Math.max(8, window.innerWidth - popW - 8);
+    const top = Math.min(Math.max(8, rect.bottom + 6), Math.max(8, window.innerHeight - 180));
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.right = 'auto';
+    pop.style.top = `${Math.round(top)}px`;
+    pop.style.maxHeight = `${Math.max(180, Math.min(410, window.innerHeight - top - 12))}px`;
+  }
+
+  function scrollSelectedAgentModelIntoView() {
+    const listEl = $('agentModelList');
+    if (!listEl) return;
+    const sel = listEl.querySelector('.am-item.is-selected');
+    if (sel && typeof sel.scrollIntoView === 'function') {
+      sel.scrollIntoView({ block: 'nearest' });
+    }
+  }
+
+  function closeAgentModelPopover(restoreFocus = false) {
+    const pop = $('agentModelPopover');
+    const btn = $('btnAgentModel');
+    const wasOpen = Boolean(pop && !pop.classList.contains('hidden'));
+    const hadFocus = Boolean(
+      (pop && document.activeElement && pop.contains(document.activeElement))
+      || (btn && document.activeElement === btn)
+    );
+    if (pop) pop.classList.add('hidden');
+    if (btn) {
+      btn.classList.remove('is-open');
+      btn.setAttribute('aria-expanded', 'false');
+      if (restoreFocus && wasOpen && hadFocus) btn.focus();
+    }
+  }
+
+  const AGENT_MODEL_GROUPS = {
+    host: { order: 1, title: '宿主实时模型' },
+    tier: { order: 2, title: '标准档位' },
+    standard: { order: 2, title: '标准档位' },
+    builtin: { order: 2, title: '标准档位' },
+    preset: { order: 2, title: '标准档位' },
+    default: { order: 2, title: '标准档位' },
+    detected: { order: 3, title: '本机检测' },
+    local: { order: 3, title: '本机检测' },
+    cli: { order: 3, title: '本机检测' },
+    codex: { order: 3, title: '本机检测' },
+    custom: { order: 4, title: '自定义模型' },
+  };
+
+  function renderAgentModelUi() {
+    const merged = getMergedAgentModels();
+    const cur = getSelectedModelInfo();
+    const metaText = state.agentModelsLoading ? '正在实时拉取…' : getAgentModelsMetaText();
+    const lbl = $('agentModelLabel');
+    const btn = $('btnAgentModel');
+    const metaEl = $('agentModelMeta');
+    const refreshBtn = $('btnRefreshAgentModels');
+    const listEl = $('agentModelList');
+
+    if (lbl) lbl.textContent = cur.shortLabel || '默认';
+    if (btn) {
+      btn.classList.toggle('is-custom', cur.id !== 'inherit');
+      btn.title = `子代理模型：${cur.label}（${cur.id}）· 点击切换或实时拉取`;
+    }
+    if (metaEl) metaEl.textContent = metaText;
+    if (refreshBtn) refreshBtn.classList.toggle('is-spinning', Boolean(state.agentModelsLoading));
+
+    if (listEl) {
+      while (listEl.firstChild) listEl.removeChild(listEl.firstChild);
+      const buckets = new Map();
+      const topItems = [];
+      for (const item of merged) {
+        if (item.id === 'inherit') { topItems.push(item); continue; }
+        const gKey = String(item.group || 'tier').trim().toLowerCase();
+        const gMeta = AGENT_MODEL_GROUPS[gKey] || { order: 5, title: item.group || '其他模型' };
+        const bKey = `${gMeta.order}:${gMeta.title}`;
+        if (!buckets.has(bKey)) buckets.set(bKey, { order: gMeta.order, title: gMeta.title, items: [] });
+        buckets.get(bKey).items.push(item);
+      }
+      const appendItemRow = (item) => {
+        const isSel = item.id === cur.id;
+        const row = document.createElement('div');
+        row.className = 'am-item-row';
+        const optBtn = document.createElement('button');
+        optBtn.type = 'button';
+        optBtn.className = `am-item${isSel ? ' is-selected' : ''}`;
+        optBtn.setAttribute('role', 'radio');
+        optBtn.setAttribute('aria-checked', isSel ? 'true' : 'false');
+        optBtn.title = `${item.label || item.id} (${item.id})`;
+        const main = document.createElement('span');
+        main.className = 'am-item-main';
+        const nameEl = document.createElement('span');
+        nameEl.className = 'am-item-name';
+        nameEl.textContent = item.label || item.id;
+        main.appendChild(nameEl);
+        const subText = item.desc || (item.label && item.label !== item.id ? item.id : '');
+        if (subText) {
+          const descEl = document.createElement('span');
+          descEl.className = 'am-item-desc';
+          descEl.textContent = subText;
+          main.appendChild(descEl);
+        }
+        const chk = document.createElement('span');
+        chk.className = 'am-item-check';
+        chk.setAttribute('aria-hidden', 'true');
+        chk.textContent = isSel ? '✓' : '';
+        optBtn.appendChild(main);
+        optBtn.appendChild(chk);
+        optBtn.onclick = () => selectAgentModel(item.id, { closeAfter: true });
+        row.appendChild(optBtn);
+        if (item.id !== 'inherit' && (item.removable || String(item.group || '').toLowerCase() === 'custom')) {
+          const delBtn = document.createElement('button');
+          delBtn.type = 'button';
+          delBtn.className = 'am-del-btn';
+          delBtn.title = `移除自定义模型 ${item.id}`;
+          delBtn.setAttribute('aria-label', `移除自定义模型 ${item.id}`);
+          delBtn.textContent = '×';
+          delBtn.onclick = (ev) => { ev.stopPropagation(); removeCustomAgentModel(item.id); };
+          row.appendChild(delBtn);
+        }
+        listEl.appendChild(row);
+      };
+      for (const item of topItems) appendItemRow(item);
+      for (const b of Array.from(buckets.values()).sort((a, b) => a.order - b.order)) {
+        const hdr = document.createElement('div');
+        hdr.className = 'am-group-label';
+        hdr.textContent = b.title;
+        listEl.appendChild(hdr);
+        for (const item of b.items) appendItemRow(item);
+      }
+    }
+    if (reviewQueue && typeof reviewQueue.setAgentModels === 'function') {
+      reviewQueue.setAgentModels(merged, cur.id, metaText);
+    }
+    if (reviewQueue && typeof reviewQueue.setModelsRefreshing === 'function') {
+      reviewQueue.setModelsRefreshing(state.agentModelsLoading);
+    }
+  }
+
+  function isHostOnlyModel(modelId) {
+    const id = String(modelId || '').trim();
+    if (!id || id === 'inherit') return false;
+    const inBackend = Array.isArray(state.agentModels) && state.agentModels.some((m) => m && m.id === id);
+    if (inBackend) return false;
+    return Array.isArray(state.hostAgentModels) && state.hostAgentModels.some((m) => m && String(m.id || '').trim() === id);
+  }
+
+  async function loadAgentModels({ refresh = false, silent = true } = {}) {
+    const seqAtStart = agentModelSelectSeq;
+    state.agentModelsLoading = true;
+    renderAgentModelUi();
+    if (isVscodeHost()) {
+      postToHostParent({ type: 'mdwp:request-models', refresh: Boolean(refresh) });
+    }
+    try {
+      const url = refresh ? '/api/agent/models?refresh=1' : '/api/agent/models';
+      const res = await api(url);
+      if (Array.isArray(res.models)) state.agentModels = res.models;
+      state.agentModelsLive = Boolean(res.live);
+      state.agentModelsMeta = String(res.sourceLabel || '').trim();
+      if (seqAtStart === agentModelSelectSeq && typeof res.selectedModel === 'string' && res.selectedModel.trim()) {
+        state.agentModelId = res.selectedModel.trim();
+        saveAgentModelIdLocal(state.agentModelId);
+      }
+      if (!silent) toast(`已刷新可用模型列表（${getMergedAgentModels().length} 项）`);
+    } catch (err) {
+      if (!silent) toast(`拉取模型列表失败: ${err.message}`, true);
+    } finally {
+      state.agentModelsLoading = false;
+      renderAgentModelUi();
+    }
+  }
+
+  async function selectAgentModel(modelId, { closeAfter = false } = {}) {
+    const id = String(modelId || 'inherit').trim() || 'inherit';
+    const mySeq = ++agentModelSelectSeq;
+    const hostProvided = isHostOnlyModel(id);
+    state.agentModelId = id;
+    saveAgentModelIdLocal(id);
+    renderAgentModelUi();
+    if (closeAfter) closeAgentModelPopover(false);
+    try {
+      const res = await api('/api/agent/models/select', { method: 'POST', body: { modelId: id, hostProvided } });
+      if (mySeq !== agentModelSelectSeq) return;
+      if (Array.isArray(res.models)) state.agentModels = res.models;
+      if (typeof res.selectedModel === 'string' && res.selectedModel.trim()) {
+        state.agentModelId = res.selectedModel.trim();
+        saveAgentModelIdLocal(state.agentModelId);
+      }
+      renderAgentModelUi();
+    } catch (err) {
+      toast(`保存模型偏好失败（已本地暂存）: ${err.message}`, true);
+    }
+  }
+
+  async function addCustomAgentModel(rawId) {
+    const id = String(rawId || '').trim();
+    if (!id) { toast('请输入自定义模型 ID', true); return; }
+    if (!/^[A-Za-z0-9][A-Za-z0-9 ._()/:+-]{0,119}$/.test(id)) {
+      toast('非法模型 ID（须以字母或数字开头，长度 ≤ 120，禁止引号与控制字符）', true);
+      return;
+    }
+    const mySeq = ++agentModelSelectSeq;
+    try {
+      const res = await api('/api/agent/models/custom', {
+        method: 'POST',
+        body: { action: 'add', modelId: id, select: true },
+      });
+      if (mySeq !== agentModelSelectSeq) return;
+      if (Array.isArray(res.models)) state.agentModels = res.models;
+      state.agentModelId = String(res.selectedModel || id).trim() || id;
+      saveAgentModelIdLocal(state.agentModelId);
+      const inp = $('customModelInput');
+      if (inp) inp.value = '';
+      renderAgentModelUi();
+      scrollSelectedAgentModelIntoView();
+      toast(`已添加并选中自定义模型：${state.agentModelId}`);
+    } catch (err) {
+      toast(`添加自定义模型失败: ${err.message}`, true);
+    }
+  }
+
+  async function removeCustomAgentModel(modelId) {
+    const id = String(modelId || '').trim();
+    if (!id) return;
+    const mySeq = ++agentModelSelectSeq;
+    try {
+      const res = await api('/api/agent/models/custom', {
+        method: 'POST',
+        body: { action: 'remove', modelId: id },
+      });
+      if (mySeq !== agentModelSelectSeq) return;
+      if (Array.isArray(res.models)) state.agentModels = res.models;
+      state.agentModelId = String(res.selectedModel || (state.agentModelId === id ? 'inherit' : state.agentModelId)).trim() || 'inherit';
+      saveAgentModelIdLocal(state.agentModelId);
+      renderAgentModelUi();
+      toast(`已移除自定义模型：${id}`);
+    } catch (err) {
+      toast(`移除自定义模型失败: ${err.message}`, true);
+    }
+  }
+
   function syncDocxUiBar() {
     const isDocx = state.docKind === 'docx';
     if ($('docxFormatBar')) $('docxFormatBar').classList.toggle('hidden', !isDocx || !state.filePath);
@@ -498,6 +849,7 @@
     $('mdEditor').value = content;
     $('pathInputBar').classList.add('hidden');
     closeMoreMenu();
+    closeAgentModelPopover();
     syncDocxUiBar();
     if (paperEditor) {
       if (isDocx && data.docx) {
@@ -573,6 +925,7 @@
     if (reviewQueue) reviewQueue.clear();
     if (outlineRail) outlineRail.clear();
     closeMoreMenu();
+    closeAgentModelPopover();
     syncDocxUiBar();
     updateMeta();
     await api('/api/state', { method: 'POST', body: { lastFile: '' } }).catch(() => {});
@@ -1496,6 +1849,8 @@
   }
 
   function openFormatModal() {
+    closeAgentModelPopover(false);
+    closeMoreMenu(false);
     const cur = state.presets.find((p) => p.id === state.presetId);
     if (cur && cur.kind === 'spec') fillSpecForm(cur);
     $('parseNotes').classList.add('hidden');
@@ -1509,14 +1864,15 @@
     $('btnForceRender').onclick = () => renderPreview(true);
     $('btnSave').onclick = () => saveFile().catch((e) => toast(e.message, true));
     if ($('btnReviewQueue')) $('btnReviewQueue').onclick = () => {
+      closeAgentModelPopover();
       if (!state.filePath) return toast('请先打开一个论文文档后再使用子代理审阅');
       if (!reviewQueue) return;
       if (state.mode !== 'paper') setMode('paper');
       reviewQueue.jumpToFirstPending();
     };
-    if ($('btnTutorial')) $('btnTutorial').onclick = () => window.PaperPaneOnboarding && window.PaperPaneOnboarding.open(0);
+    if ($('btnTutorial')) $('btnTutorial').onclick = () => { closeAgentModelPopover(false); if (window.PaperPaneOnboarding) window.PaperPaneOnboarding.open(0); };
     if ($('btnPasteOpen')) $('btnPasteOpen').onclick = () => openFromClipboardText();
-    if ($('btnHistory')) $('btnHistory').onclick = () => historyPanel && historyPanel.open();
+    if ($('btnHistory')) $('btnHistory').onclick = () => { closeAgentModelPopover(false); if (historyPanel) historyPanel.open(); };
     if ($('fileFilterBar')) {
       $('fileFilterBar').addEventListener('click', (e) => {
         const chip = e.target.closest('.filter-chip');
@@ -1542,6 +1898,7 @@
         if (!pop) return;
         const willOpen = pop.classList.contains('hidden');
         if (willOpen) {
+          closeAgentModelPopover();
           if (outlineRail) outlineRail.closeAll();
           if (reviewQueue) reviewQueue.close();
         }
@@ -1558,6 +1915,58 @@
       }, true);
     }
 
+    if ($('btnAgentModel')) {
+      $('btnAgentModel').onclick = (e) => {
+        e.stopPropagation();
+        const pop = $('agentModelPopover');
+        if (!pop) return;
+        const willOpen = pop.classList.contains('hidden');
+        if (willOpen) {
+          closeMoreMenu();
+          if (outlineRail) outlineRail.closeAll();
+          if (reviewQueue) reviewQueue.close();
+          pop.classList.remove('hidden');
+          $('btnAgentModel').classList.add('is-open');
+          $('btnAgentModel').setAttribute('aria-expanded', 'true');
+          positionAgentModelPopover();
+          scrollSelectedAgentModelIntoView();
+          loadAgentModels({ refresh: true, silent: true }).then(() => {
+            if (!pop.classList.contains('hidden')) scrollSelectedAgentModelIntoView();
+          }).catch(() => {});
+        } else {
+          closeAgentModelPopover();
+        }
+      };
+      document.addEventListener('pointerdown', (e) => {
+        const pop = $('agentModelPopover');
+        const btn = $('btnAgentModel');
+        if (!pop || pop.classList.contains('hidden')) return;
+        if (pop.contains(e.target) || (btn && btn.contains(e.target))) return;
+        closeAgentModelPopover();
+      }, true);
+      window.addEventListener('resize', () => positionAgentModelPopover());
+    }
+    if ($('btnRefreshAgentModels')) {
+      $('btnRefreshAgentModels').onclick = (e) => {
+        e.stopPropagation();
+        loadAgentModels({ refresh: true, silent: false }).catch(() => {});
+      };
+    }
+    if ($('btnAddCustomModel')) {
+      $('btnAddCustomModel').onclick = () => {
+        const inp = $('customModelInput');
+        addCustomAgentModel(inp ? inp.value : '');
+      };
+    }
+    if ($('customModelInput')) {
+      $('customModelInput').addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          addCustomAgentModel(e.target.value);
+        }
+      });
+    }
+
     $('btnTogglePathEdit').onclick = () => {
       $('pathInputBar').classList.toggle('hidden');
       if (!$('pathInputBar').classList.contains('hidden')) $('filePathInput').focus();
@@ -1569,8 +1978,8 @@
       if (e.key === 'Enter') openFile($('filePathInput').value, false).catch((err) => toast(err.message, true));
     });
 
-    $('btnPickFile').onclick = () => { $('fileModal').classList.remove('hidden'); loadFileList(); };
-    $('btnWelcomePick').onclick = () => { $('fileModal').classList.remove('hidden'); loadFileList(); };
+    $('btnPickFile').onclick = () => { closeAgentModelPopover(false); $('fileModal').classList.remove('hidden'); loadFileList(); };
+    $('btnWelcomePick').onclick = () => { closeAgentModelPopover(false); $('fileModal').classList.remove('hidden'); loadFileList(); };
     $('btnWelcomeImport').onclick = openFormatModal;
     $('btnImportFormat').onclick = openFormatModal;
     $('btnScanFiles').onclick = () => loadFileList();
@@ -1620,6 +2029,9 @@
         renderPreview(false);
       } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'z' && !inEditable && state.mode === 'paper' && paperEditor && !paperEditor.isEditing()) {
         if (paperEditor.undo()) { e.preventDefault(); toast('已撤销上一次段落修改'); }
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'o') {
+        closeAgentModelPopover(false);
+        closeMoreMenu(false);
       } else if (e.key === 'Escape') {
         $('fileModal').classList.add('hidden');
         $('formatModal').classList.add('hidden');
@@ -1627,6 +2039,7 @@
         if (reviewQueue) reviewQueue.close();
         if (outlineRail) outlineRail.closeAll();
         closeMoreMenu(true);
+        closeAgentModelPopover(true);
         if (paperEditor && paperEditor.closeTagEditors) paperEditor.closeTagEditors();
       }
     });
@@ -2212,11 +2625,42 @@
     try { localStorage.setItem('wp_dispatch_mode', valid); } catch {}
   }
 
-  async function dispatchPromptToAgent(prompt, { title = 'PaperPane 论文修改', selection = '', mode = getDispatchMode() } = {}) {
+  let cachedAgyProjectId = '';
+
+  async function resolveAgyProjectId(sc) {
+    if (cachedAgyProjectId) return cachedAgyProjectId;
+    if (!sc || !sc.agent || typeof sc.agent.getConversationMetadata !== 'function' || !sc.conversationId) {
+      return '';
+    }
+    let timer = null;
+    try {
+      const meta = await Promise.race([
+        Promise.resolve().then(() => sc.agent.getConversationMetadata(sc.conversationId)),
+        new Promise((resolveP) => {
+          timer = setTimeout(() => resolveP(null), 3000);
+        }),
+      ]);
+      if (meta && typeof meta === 'object') {
+        const ev = meta.response && (meta.response.conversationMetadata || meta.response.conversation_metadata);
+        const inner = (ev && ev.metadata) || meta.metadata || meta || {};
+        const pid = String(inner.projectId || inner.project_id || (meta.project && meta.project.id) || '').trim();
+        if (pid) {
+          cachedAgyProjectId = pid;
+          return pid;
+        }
+      }
+    } catch {} finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+    return '';
+  }
+
+  async function dispatchPromptToAgent(prompt, { title = 'PaperPane 论文修改', selection = '', mode = getDispatchMode(), modelId = state.agentModelId } = {}) {
     const sc = window.sidecar || null;
     const canAgyAgent = Boolean(state.agentDispatch && state.agentDispatch.agyAgentApi && sc && sc.agent);
     const canComment = Boolean(sc && sc.ui && typeof sc.ui.addArtifactComment === 'function');
-    const isVscode = (state.hostMode === 'vscode' || window.__WORD_PREVIEW_HOST__ === 'vscode') && window.parent && window.parent !== window;
+    const isVscode = isVscodeHost();
+    const selectedModelId = String(modelId || 'inherit').trim() || 'inherit';
     let fallbackReason = '';
 
     if (mode === 'comment' && canComment) {
@@ -2230,11 +2674,25 @@
       toast('已挂入主对话输入框，点发送即可让主对话派发子代理修改');
       return { ok: true, channel: 'comment' };
     }
-    if (mode === 'new_conv' && canAgyAgent && typeof sc.agent.startConversation === 'function') {
+    if (mode === 'new_conv' && canAgyAgent && typeof sc.fetch === 'function') {
       try {
-        await sc.agent.startConversation(prompt, title);
-        toast('已自动开启独立子对话修改（不占主对话），完成后将原地弹 Diff 供采纳或拒绝');
-        return { ok: true, channel: 'agy_new_conv' };
+        const effectiveModel = (!selectedModelId || selectedModelId === 'inherit' || /^codex:/i.test(selectedModelId))
+          ? 'flash'
+          : selectedModelId;
+        const projectId = await resolveAgyProjectId(sc);
+        const reqBody = { message: prompt, title, model: effectiveModel };
+        if (projectId) reqBody.projectId = projectId;
+        const resp = await sc.fetch('/_sidecar/new-conversation', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(reqBody),
+        });
+        const data = await resp.json().catch(() => null);
+        if (!resp.ok || !data || data.ok === false) {
+          throw new Error((data && data.error) || `HTTP ${resp.status}`);
+        }
+        toast(`已自动开启独立子对话修改（模型：${effectiveModel}，不占主对话），完成后将原地弹 Diff 供采纳或拒绝`);
+        return { ok: true, channel: 'agy_new_conv', model: effectiveModel };
       } catch (err) {
         fallbackReason = `新开子对话失败: ${formatDispatchError(err)}`;
       }
@@ -2260,10 +2718,11 @@
       }
     }
     if (mode !== 'copy' && isVscode) {
-      postToHostParent({ type: 'mdwp:dispatch-agent', prompt });
+      const hostModelId = selectedModelId === 'inherit' ? '' : selectedModelId;
+      postToHostParent({ type: 'mdwp:dispatch-agent', prompt, modelId: hostModelId });
       await copyTextSafe(prompt);
       toast('已向 IDE 对话区转发派单并同步复制剪贴板，改完后原地弹 Diff 供采纳或拒绝');
-      return { ok: true, channel: 'vscode' };
+      return { ok: true, channel: 'vscode', modelId: hostModelId };
     }
     const ok = await copyTextSafe(prompt);
     if (fallbackReason) {
@@ -2288,12 +2747,19 @@
     const targetPath = item.mdPath || state.filePath;
     state.dispatchBusy = true;
     try {
+      const selModel = getSelectedModelInfo();
       const prompt = window.ReviewQueue.buildSingleTicketPrompt(item, {
         proposalCliPath: state.agentDispatch.proposalCliPath || '',
         extraFeedback,
+        modelId: selModel.id,
+        modelLabel: selModel.label,
       });
       const label = item.targetKind === 'figure' ? `改图: ${item.alt || item.relSrc}` : `改段: ${(item.snippet || '').slice(0, 24)}`;
-      const res = await dispatchPromptToAgent(prompt, { title: `PaperPane ${label}`, selection: item.snippet || item.alt || '' });
+      const res = await dispatchPromptToAgent(prompt, {
+        title: `PaperPane ${label}`,
+        selection: item.snippet || item.alt || '',
+        modelId: selModel.id,
+      });
       if (seq !== fileSessionSeq || !isSameFilePath(targetPath, state.filePath)) return;
       if (!res || !res.ok) return;
 
@@ -2345,12 +2811,16 @@
       if (!forceCopy && !openFigs.length && !openBlks.length && !rej.length) {
         return toast('当前文档还没有待改标注，请先点击段落或插图上的「标记待改」');
       }
+      const selModel = getSelectedModelInfo();
       const txt = window.ReviewQueue.buildDispatchPromptText(targetPath, openBlks, openFigs, rej, {
         proposalCliPath: state.agentDispatch.proposalCliPath || '',
+        modelId: selModel.id,
+        modelLabel: selModel.label,
       });
       const res = await dispatchPromptToAgent(txt, {
         title: `PaperPane 批量修改 · ${baseName(targetPath)}`,
         mode: forceCopy ? 'copy' : getDispatchMode(),
+        modelId: selModel.id,
       });
       if (seq !== fileSessionSeq || !isSameFilePath(targetPath, state.filePath)) return;
       if (!forceCopy && res && res.ok) {
@@ -2678,6 +3148,16 @@
         loadFigureTagsForFile(state.filePath).catch(() => {});
         loadBlockTagsForFile(state.filePath).catch(() => {});
         loadProposalsForFile(state.filePath).catch(() => {});
+      } else if (msg.type === 'mdwp:host-models') {
+        state.hostModelsMeta = {
+          source: String(msg.source || 'vscode.lm').trim() || 'vscode.lm',
+          available: Boolean(msg.available),
+          fetchedAt: msg.fetchedAt || Date.now(),
+        };
+        state.hostAgentModels = Array.isArray(msg.models)
+          ? msg.models.filter((m) => m && typeof m === 'object' && String(m.id || '').trim())
+          : [];
+        renderAgentModelUi();
       }
     });
     syncHostTheme();
@@ -2739,6 +3219,9 @@
         fetchBlobUrl: fetchPaperAssetUrl,
         getDispatchMode,
         setDispatchMode,
+        getSelectedModel: () => state.agentModelId,
+        onSelectModel: (modelId) => selectAgentModel(modelId, { closeAfter: false }),
+        onRefreshModels: () => loadAgentModels({ refresh: true, silent: false }).catch(() => {}),
         onJump: (p) => {
           if (state.mode !== 'paper') setMode('paper');
           if (paperEditor && paperEditor.scrollToProposal) {
@@ -2764,6 +3247,12 @@
         canvasEl: $('paperCanvas'),
         sheetEl: $('paperSheet'),
       });
+    }
+    for (const railNode of [reviewQueue && reviewQueue.railEl, $('outlineRail'), $('outlineCrumbBar')]) {
+      if (railNode && typeof railNode.addEventListener === 'function') {
+        railNode.addEventListener('mouseenter', () => closeAgentModelPopover(false));
+        railNode.addEventListener('focusin', () => closeAgentModelPopover(false));
+      }
     }
     if (window.HistoryPanel) {
       historyPanel = window.HistoryPanel.createHistoryPanel({
@@ -2818,6 +3307,12 @@
       state.presets = boot.presets || [];
       state.capabilities = boot.capabilities || null;
       state.agentDispatch = boot.agentDispatch || { agyAgentApi: false, proposalCliPath: '' };
+      const savedLocalModel = getSavedAgentModelId();
+      const bootSelectedModel = String((state.agentDispatch && state.agentDispatch.selectedModel) || '').trim();
+      state.agentModelId = bootSelectedModel || savedLocalModel || 'inherit';
+      saveAgentModelIdLocal(state.agentModelId);
+      renderAgentModelUi();
+      loadAgentModels({ refresh: false, silent: true }).catch(() => {});
       state.presetId = (boot.state && boot.state.lastPresetId) || (state.presets[0] && state.presets[0].id) || 'cn-thesis';
       state.autoRefresh = boot.state && typeof boot.state.autoRefresh === 'boolean' ? boot.state.autoRefresh : true;
       state.bootId = boot.bootId || '';
