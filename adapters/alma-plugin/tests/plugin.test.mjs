@@ -12,8 +12,10 @@ import {
   buildManagedSpawnSpec,
   isPidAlive,
   PaperPaneClient,
+  parseAlmaCmdWrapper,
   probeHealth,
   redactSecret,
+  resolveAlmaCliInvocation,
   resolveDataDir,
 } from '../paperpane-client.mjs';
 
@@ -32,6 +34,11 @@ function createMockAlmaContext(
   const tools = new Map();
   const commands = new Map();
   const notifications = [];
+  const statusBarItems = [];
+  const quickPickCalls = [];
+  const inputBoxCalls = [];
+  let nextQuickPick = undefined;
+  let nextInputBox = undefined;
 
   // Use rest args (...args) so register.length === 0, proving compatibility without .length heuristics
   const registerTool = registerStyle === 'single-id'
@@ -85,11 +92,44 @@ function createMockAlmaContext(
       showNotification: (message, opts) => {
         notifications.push({ message, opts });
       },
+      createStatusBarItem: (opts) => {
+        const item = {
+          ...opts,
+          text: '',
+          tooltip: '',
+          command: '',
+          visible: false,
+          disposed: false,
+          show() { this.visible = true; },
+          hide() { this.visible = false; },
+          dispose() { this.visible = false; this.disposed = true; },
+        };
+        statusBarItems.push(item);
+        return item;
+      },
+      showQuickPick: async (items, opts) => {
+        quickPickCalls.push({ items, opts });
+        return typeof nextQuickPick === 'function' ? nextQuickPick(items, opts) : nextQuickPick;
+      },
+      showInputBox: async (opts) => {
+        inputBoxCalls.push(opts);
+        return typeof nextInputBox === 'function' ? nextInputBox(opts) : nextInputBox;
+      },
     },
     logger: { info() {}, warn() {}, error() {} },
   };
 
-  return { context, tools, commands, notifications };
+  return {
+    context,
+    tools,
+    commands,
+    notifications,
+    statusBarItems,
+    quickPickCalls,
+    inputBoxCalls,
+    setQuickPick: (v) => { nextQuickPick = v; },
+    setInputBox: (v) => { nextInputBox = v; },
+  };
 }
 
 function readJsonBody(req) {
@@ -117,6 +157,7 @@ async function startMockPaperPaneServer({ token = 'mock-tok+secret/1234' } = {})
     redirectMode: null,
     redirectTarget: '',
     lastOpenedPath: '',
+    files: [],
     docxBlocks: [
       { bodyIndex: 0, type: 'heading', role: 'h1', level: 1, raw: 'Chapter 1', editable: true },
       {
@@ -168,6 +209,9 @@ async function startMockPaperPaneServer({ token = 'mock-tok+secret/1234' } = {})
       const b = await readJsonBody(req);
       state.lastOpenedPath = b.path;
       return send(res, 200, { ok: true, path: b.path, listeners: state.listeners });
+    }
+    if (req.method === 'GET' && url.pathname === '/api/files') {
+      return send(res, 200, { ok: true, roots: [url.searchParams.get('root') || ''], files: state.files });
     }
     if (req.method === 'GET' && url.pathname === '/api/block-tags') {
       return send(res, 200, { ok: true, items: state.blockTags });
@@ -240,8 +284,11 @@ async function startMockPaperPaneServer({ token = 'mock-tok+secret/1234' } = {})
 
 test('standalone mock server: all 10 tools, schemas, validation, anti-orphan 409, and open URL token boundary', async (t) => {
   const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, 'manifest.json'), 'utf8'));
+  assert.equal(manifest.type, 'composite');
   assert.ok(manifest.permissions.includes('filesystem:read'));
   assert.equal(manifest.contributes.tools.length, 10);
+  assert.equal(manifest.contributes.commands.length, 3);
+  assert.equal(manifest.contributes.configuration.properties['paperPane.showInStatusBar'].default, true);
   for (const entry of manifest.contributes.tools) {
     assert.ok(typeof entry.name === 'string' && entry.name.trim().length > 0, `tool ${entry.id} must have name`);
   }
@@ -253,11 +300,19 @@ test('standalone mock server: all 10 tools, schemas, validation, anti-orphan 409
     rmSync(fakeWorkspace, { recursive: true, force: true });
   });
 
+  const openedUrls = [];
+  let openerShouldFail = false;
   const mock = createMockAlmaContext(
     { 'paperPane.serverUrl': srv.url, 'paperPane.token': srv.token, 'paperPane.autoStart': false },
     { workspaceRoot: fakeWorkspace },
   );
-  const plugin = await activate(mock.context);
+  const plugin = await activate(mock.context, {
+    sidebarOpener: async (u) => {
+      openedUrls.push(u);
+      if (openerShouldFail) return { opened: false, reason: `CLI error on ${u}` };
+      return { opened: true };
+    },
+  });
 
   // Verify nested 2D rows schema required by OpenAI / Gemini strict function calling
   const patchSchema = mock.tools.get('paperpane_patch_docx').inputSchema;
@@ -272,29 +327,36 @@ test('standalone mock server: all 10 tools, schemas, validation, anti-orphan 409
   await mock.commands.get('paper-pane.openStatus')();
   assert.match(mock.notifications[0].message, /xelatex/);
 
-  // 2. open: first open in Alma session (even when another IDE has listeners=1) returns `alma iab goto` + token;
-  //    subsequent open with listeners>0 switches via SSE without token; open_new_tab=true re-issues open_command
+  // 2. open: direct sidebar open hides token from LLM; subsequent SSE reuse skips opener; failure falls back cleanly
   srv.state.listeners = 1;
   const openFirst = await mock.tools.get('paperpane_open').execute({ file_path: 'ch1.md' });
   assert.equal(openFirst.ok, true);
   assert.equal(openFirst.file_path, resolve(fakeWorkspace, 'ch1.md'));
-  assert.equal(openFirst.token_included_in_url, true);
-  assert.equal(new URL(openFirst.url).searchParams.get('token'), srv.token);
-  assert.equal(openFirst.open_command, `alma iab goto "${openFirst.url}"`);
-  assert.match(openFirst.next_action, /alma iab goto/);
+  assert.equal(openFirst.sidebar_opened, true);
+  assert.equal(openFirst.url, srv.url);
+  assert.equal(openFirst.token_included_in_url, false);
+  assert.equal(openFirst.open_command, '');
+  assert.match(openFirst.next_action, /No extra Bash command is needed/);
+  assert.equal(openedUrls.length, 1);
+  assert.equal(new URL(openedUrls[0]).searchParams.get('token'), srv.token);
 
   srv.state.listeners = 2;
   const openLive = await mock.tools.get('paperpane_open').execute({ file_path: 'ch1.md' });
   assert.equal(openLive.ok, true);
+  assert.equal(openLive.sidebar_opened, true);
   assert.equal(openLive.url, srv.url);
   assert.equal(openLive.open_command, '');
   assert.equal(openLive.token_included_in_url, false);
-  assert.equal(openLive.url.includes('token='), false);
+  assert.equal(openedUrls.length, 1, 'SSE reuse must not re-invoke sidebarOpener');
 
-  const openReopen = await mock.tools.get('paperpane_open').execute({ file_path: 'ch1.md', open_new_tab: true });
-  assert.equal(openReopen.ok, true);
-  assert.equal(openReopen.token_included_in_url, true);
-  assert.equal(openReopen.open_command, `alma iab goto "${openReopen.url}"`);
+  openerShouldFail = true;
+  const openFallback = await mock.tools.get('paperpane_open').execute({ file_path: 'ch1.md', open_new_tab: true });
+  assert.equal(openFallback.ok, true);
+  assert.equal(openFallback.sidebar_opened, false);
+  assert.equal(openFallback.token_included_in_url, true);
+  assert.equal(openFallback.open_command, `alma iab goto "${openFallback.url}"`);
+  assert.equal(String(openFallback.sidebar_open_error).includes(srv.token), false, 'fallback error must redact token');
+  openerShouldFail = false;
 
   // 3. submit_proposal validation + list + reply + list_queue
   const badBodyIdx = await mock.tools.get('paperpane_submit_proposal').execute({
@@ -529,7 +591,13 @@ test('parent-repo real E2E: autoStart 10-tool closed loop with real core/server.
     'paperPane.dataDir': ws.dataDir,
     'paperPane.autoStart': true,
   });
-  plugin = await activate(mock.context);
+  const e2eOpenedUrls = [];
+  plugin = await activate(mock.context, {
+    sidebarOpener: async (u) => {
+      e2eOpenedUrls.push(u);
+      return { opened: true };
+    },
+  });
 
   const [st1, st2] = await Promise.all([
     mock.tools.get('paperpane_status').execute({}),
@@ -545,7 +613,11 @@ test('parent-repo real E2E: autoStart 10-tool closed loop with real core/server.
 
   const openRes = await mock.tools.get('paperpane_open').execute({ file_path: ws.mdPath });
   assert.equal(openRes.ok, true, openRes.error);
-  const token = new URL(openRes.url).searchParams.get('token');
+  assert.equal(openRes.sidebar_opened, true);
+  assert.equal(openRes.token_included_in_url, false);
+  assert.equal(openRes.open_command, '');
+  assert.equal(e2eOpenedUrls.length, 1);
+  const token = new URL(e2eOpenedUrls[0]).searchParams.get('token');
   assert.ok(token && token.length >= 16);
   assert.equal((await fetch(`${openRes.base_url}/api/capabilities`)).status, 401);
 
@@ -610,4 +682,140 @@ test('parent-repo real E2E: dispose() never terminates externally launched real 
   assert.equal(st.managed_by_plugin, false);
   await plugin.dispose();
   assert.equal((await fetch(`${extServer.url}/health`)).status, 200);
+});
+
+test('alma CLI resolution: parses Windows .cmd wrapper without cmd.exe, resolves macOS/Linux, and guards loopback', async () => {
+  const winCmd = '@echo off\r\n"D:\\Alma\\alma-server\\resources\\bun\\bun.exe" "D:\\Alma\\alma-server\\resources\\cli\\alma" %*\r\n';
+  const parsed = parseAlmaCmdWrapper(winCmd);
+  assert.deepEqual(parsed, {
+    command: 'D:\\Alma\\alma-server\\resources\\bun\\bun.exe',
+    prefixArgs: ['D:\\Alma\\alma-server\\resources\\cli\\alma'],
+  });
+  assert.equal(parseAlmaCmdWrapper('@echo off\r\n"%UNSAFE%\\bun.exe" "C:\\cli\\alma" %*'), null);
+
+  const winFiles = new Set([
+    'C:\\Users\\demo\\AppData\\Local\\Alma\\bin\\alma.cmd',
+    'D:\\Alma\\alma-server\\resources\\bun\\bun.exe',
+    'D:\\Alma\\alma-server\\resources\\cli\\alma',
+  ]);
+  const winInv = resolveAlmaCliInvocation({
+    platform: 'win32',
+    env: { LOCALAPPDATA: 'C:\\Users\\demo\\AppData\\Local', PATH: '' },
+    execPath: 'C:\\Program Files\\nodejs\\node.exe',
+    isFile: (p) => winFiles.has(p),
+    readText: () => winCmd,
+  });
+  assert.deepEqual(winInv, {
+    command: 'D:\\Alma\\alma-server\\resources\\bun\\bun.exe',
+    prefixArgs: ['D:\\Alma\\alma-server\\resources\\cli\\alma'],
+  });
+  assert.equal(/cmd\.exe|\.cmd$/i.test(winInv.command), false, 'must never invoke cmd.exe or .cmd directly');
+
+  const macFiles = new Set(['/opt/homebrew/bin/alma']);
+  const macInv = resolveAlmaCliInvocation({
+    platform: 'darwin',
+    env: { PATH: '/usr/bin' },
+    homeDir: '/Users/demo',
+    isFile: (p) => macFiles.has(p),
+  });
+  assert.deepEqual(macInv, { command: '/opt/homebrew/bin/alma', prefixArgs: [] });
+
+  let openerCalled = 0;
+  const client = new PaperPaneClient({}, {
+    sidebarOpener: async () => { openerCalled += 1; return { opened: true }; },
+  });
+  const badUrlRes = await client.openInAlmaSidebar('https://evil.example/?token=secret1234');
+  assert.equal(badUrlRes.opened, false);
+  assert.equal(openerCalled, 0, 'non-loopback URL must never reach sidebarOpener');
+  assert.equal(badUrlRes.reason.includes('secret1234'), false);
+  await client.dispose();
+});
+
+test('UI commands: StatusBarItem visibility, openSidebar, and pickAndOpenFile (QuickPick + InputBox + fallback)', async (t) => {
+  const srv = await startMockPaperPaneServer();
+  const fakeWorkspace = mkdtempSync(join(tmpdir(), 'paperpane-ui-'));
+  const recentDoc = join(fakeWorkspace, 'thesis_ch1.md');
+  srv.state.files = [{ path: recentDoc, name: 'thesis_ch1.md', dir: fakeWorkspace }];
+  t.after(async () => {
+    await srv.close();
+    rmSync(fakeWorkspace, { recursive: true, force: true });
+  });
+
+  const openedUrls = [];
+  let openerOk = true;
+  const mock = createMockAlmaContext(
+    {
+      'paperPane.serverUrl': srv.url,
+      'paperPane.token': srv.token,
+      'paperPane.autoStart': false,
+      'paperPane.showInStatusBar': true,
+    },
+    { workspaceRoot: fakeWorkspace },
+  );
+  const plugin = await activate(mock.context, {
+    sidebarOpener: async (u) => {
+      openedUrls.push(u);
+      return openerOk ? { opened: true } : { opened: false, reason: `missing alma for ${u}` };
+    },
+  });
+
+  // StatusBarItem created, configured, visible, and reacts to showInStatusBar
+  assert.equal(mock.statusBarItems.length, 1);
+  const sb = mock.statusBarItems[0];
+  assert.equal(sb.id, 'paper-pane');
+  assert.equal(sb.alignment, 'right');
+  assert.equal(sb.priority, 90);
+  assert.equal(sb.text, 'PaperPane');
+  assert.equal(sb.command, 'paper-pane.openSidebar');
+  assert.equal(sb.visible, true);
+
+  mock.context.settings.set('paperPane.showInStatusBar', false);
+  assert.equal(sb.visible, false);
+  mock.context.settings.set('paperPane.showInStatusBar', true);
+  assert.equal(sb.visible, true);
+
+  // Command 1: paper-pane.openSidebar (clicking status bar item)
+  const openCmdRes = await mock.commands.get(sb.command)();
+  assert.equal(openCmdRes.ok, true);
+  assert.equal(openCmdRes.sidebar_opened, true);
+  assert.equal(openCmdRes.url, srv.url);
+  assert.equal(mock.notifications.at(-1).opts?.type, 'success');
+  assert.equal(mock.notifications.at(-1).message.includes(srv.token), false);
+
+  // Command 2a: pickAndOpenFile -> choose recent paper from QuickPick
+  mock.setQuickPick((items) => {
+    assert.equal(items[0].value, '__home__');
+    assert.equal(items[1].value, '__input__');
+    assert.equal(items[2].value, recentDoc);
+    return items[2].value;
+  });
+  const pickFileRes = await mock.commands.get('paper-pane.pickAndOpenFile')();
+  assert.equal(pickFileRes.ok, true);
+  assert.equal(pickFileRes.file_path, recentDoc);
+  assert.equal(srv.state.lastOpenedPath, recentDoc);
+  assert.equal(new URL(openedUrls.at(-1)).searchParams.get('file'), recentDoc);
+
+  // Command 2b: pickAndOpenFile -> Enter Paper File Path... -> InputBox
+  mock.setQuickPick('__input__');
+  mock.setInputBox('chapters/ch2.tex');
+  const inputRes = await mock.commands.get('paper-pane.pickAndOpenFile')();
+  assert.equal(inputRes.ok, true);
+  assert.equal(inputRes.file_path, resolve(fakeWorkspace, 'chapters/ch2.tex'));
+  assert.equal(mock.inputBoxCalls.length, 1);
+
+  // Command 2c: pickAndOpenFile -> cancel
+  mock.setQuickPick(undefined);
+  const cancelRes = await mock.commands.get('paper-pane.pickAndOpenFile')();
+  assert.equal(cancelRes.cancelled, true);
+
+  // Command 1 fallback when alma CLI is unavailable: info notification without token
+  openerOk = false;
+  const fallbackCmdRes = await mock.commands.get('paper-pane.openSidebar')();
+  assert.equal(fallbackCmdRes.ok, true);
+  assert.equal(fallbackCmdRes.sidebar_opened, false);
+  assert.equal(mock.notifications.at(-1).opts?.type, 'info');
+  assert.equal(mock.notifications.at(-1).message.includes(srv.token), false);
+
+  await plugin.dispose();
+  assert.equal(sb.disposed, true);
 });

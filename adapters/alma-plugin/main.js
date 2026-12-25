@@ -1,4 +1,4 @@
-import { extname, isAbsolute, resolve } from 'node:path';
+import { basename, dirname, extname, isAbsolute, resolve } from 'node:path';
 import {
   LoopbackSecurityError,
   PaperPaneClient,
@@ -212,8 +212,14 @@ function wrapExecute(fn) {
   };
 }
 
-function buildCoreTools(client, getBaseDir) {
-  let lastOpenedSessionKey = '';
+function buildAuthLoopbackUrl(instance, absPath = '') {
+  const u = new URL('/', instance.baseUrl);
+  if (instance.token) u.searchParams.set('token', instance.token);
+  if (absPath) u.searchParams.set('file', absPath);
+  return u.toString();
+}
+
+function buildCoreTools(client, getBaseDir, sessionState) {
   return [
     {
       id: 'paperpane_status',
@@ -240,7 +246,7 @@ function buildCoreTools(client, getBaseDir) {
     },
     {
       id: 'paperpane_open',
-      description: 'Open a local .md / .tex / .docx paper in PaperPane and return the exact `alma iab goto "<url>"` command to display it immediately in Alma\'s built-in sidebar browser (never use `alma browser` for external Chrome).',
+      description: 'Open a local .md / .tex / .docx paper in PaperPane and display it directly in Alma\'s built-in sidebar browser (falls back to returning `alma iab goto "<url>"` only if Alma CLI is unavailable).',
       schema: {
         type: 'object',
         properties: {
@@ -251,7 +257,12 @@ function buildCoreTools(client, getBaseDir) {
           open_new_tab: {
             type: 'boolean',
             default: false,
-            description: 'Set true to force returning a fresh authenticated loopback URL and `alma iab goto` command (e.g., if the user closed the sidebar tab).',
+            description: 'Set true to force reopening PaperPane in Alma\'s sidebar browser (e.g., if the user closed the sidebar tab).',
+          },
+          auto_open_sidebar: {
+            type: 'boolean',
+            default: true,
+            description: 'Automatically open PaperPane inside Alma\'s built-in sidebar browser without requiring a follow-up Bash command (default: true).',
           },
         },
         required: ['file_path'],
@@ -265,33 +276,62 @@ function buildCoreTools(client, getBaseDir) {
         const listeners = Number(data.listeners) || 0;
         const sessionKey = `${instance.baseUrl}|${instance.bootId || ''}`;
         const forceNewTab = params.open_new_tab === true;
-        const needOpenInSidebar = forceNewTab || listeners === 0 || lastOpenedSessionKey !== sessionKey;
-        let url = instance.baseUrl;
-        let tokenIncludedInUrl = false;
-        let openCommand = '';
-        if (needOpenInSidebar) {
-          const openUrl = new URL('/', instance.baseUrl);
-          if (instance.token) {
-            openUrl.searchParams.set('token', instance.token);
-            tokenIncludedInUrl = true;
-          }
-          openUrl.searchParams.set('file', absPath);
-          url = openUrl.toString();
-          openCommand = `alma iab goto "${url}"`;
-          lastOpenedSessionKey = sessionKey;
+        const needOpenInSidebar = forceNewTab || listeners === 0 || sessionState.lastOpenedSessionKey !== sessionKey;
+
+        if (!needOpenInSidebar) {
+          const msg = 'PaperPane is already open in Alma\'s built-in sidebar browser and switched to this paper automatically via SSE (no token query param needed). If the sidebar tab was closed, call paperpane_open again with open_new_tab: true.';
+          return {
+            ok: true,
+            file_path: absPath,
+            url: instance.baseUrl,
+            base_url: instance.baseUrl,
+            open_command: '',
+            authenticated: Boolean(instance.token),
+            token_included_in_url: false,
+            listeners,
+            sidebar_opened: true,
+            next_action: msg,
+            hint: msg,
+          };
         }
-        const nextAction = needOpenInSidebar
-          ? `Run this exact command via Bash right now to open PaperPane inside Alma's built-in sidebar browser: ${openCommand} (Do NOT use \`alma browser\`, which controls external Chrome, and do NOT merely print the URL to the user.)`
-          : 'PaperPane is already open in Alma\'s sidebar browser and switched to this file automatically via SSE (no token query param needed). If the sidebar browser tab was closed, call paperpane_open again with open_new_tab: true and run the returned open_command.';
+
+        const authUrl = buildAuthLoopbackUrl(instance, absPath);
+        let openAttempt = { opened: false, reason: '' };
+        if (params.auto_open_sidebar !== false) {
+          openAttempt = await client.openInAlmaSidebar(authUrl);
+        }
+
+        if (openAttempt.opened) {
+          sessionState.lastOpenedSessionKey = sessionKey;
+          const msg = 'PaperPane is now open in Alma\'s built-in sidebar browser showing this paper. No extra Bash command is needed.';
+          return {
+            ok: true,
+            file_path: absPath,
+            url: instance.baseUrl,
+            base_url: instance.baseUrl,
+            open_command: '',
+            authenticated: Boolean(instance.token),
+            token_included_in_url: false,
+            listeners,
+            sidebar_opened: true,
+            next_action: msg,
+            hint: msg,
+          };
+        }
+
+        const openCommand = `alma iab goto "${authUrl}"`;
+        const nextAction = `Run this exact command via Bash right now to open PaperPane inside Alma's built-in sidebar browser: ${openCommand} (Do NOT use \`alma browser\`, which controls external Chrome, and do NOT merely print the URL to the user.)`;
         return {
           ok: true,
           file_path: absPath,
-          url,
+          url: authUrl,
           base_url: instance.baseUrl,
           open_command: openCommand,
           authenticated: Boolean(instance.token),
-          token_included_in_url: tokenIncludedInUrl,
+          token_included_in_url: Boolean(instance.token),
           listeners,
+          sidebar_opened: false,
+          ...(openAttempt.reason ? { sidebar_open_error: openAttempt.reason } : {}),
           next_action: nextAction,
           hint: nextAction,
         };
@@ -707,6 +747,7 @@ function readPluginSettings(context) {
     repoPath: String(getVal('repoPath', '') ?? ''),
     dataDir: String(getVal('dataDir', '') ?? ''),
     autoStart: getVal('autoStart', true) !== false,
+    showInStatusBar: getVal('showInStatusBar', true) !== false,
   };
 }
 
@@ -754,22 +795,63 @@ function notifyUi(ui, message, type = 'info') {
   }
 }
 
-export async function activate(context = {}) {
-  const client = new PaperPaneClient(readPluginSettings(context), { logger: context.logger });
+function extractQuickPickValue(selection) {
+  if (selection === undefined || selection === null) return '';
+  if (typeof selection === 'string') return selection;
+  if (typeof selection === 'object' && typeof selection.value === 'string') return selection.value;
+  return '';
+}
+
+export async function activate(context = {}, options = {}) {
+  const initialSettings = readPluginSettings(context);
+  const client = new PaperPaneClient(initialSettings, {
+    logger: context.logger,
+    sidebarOpener: options.sidebarOpener,
+  });
+  const sessionState = { lastOpenedSessionKey: '' };
   const disposables = [];
   const track = (d) => {
     if (d && (typeof d.dispose === 'function' || typeof d === 'function')) disposables.push(d);
   };
 
+  let statusBarItem = null;
+  const syncStatusBar = (show) => {
+    if (!statusBarItem) return;
+    try {
+      if (show) statusBarItem.show();
+      else statusBarItem.hide();
+    } catch {}
+  };
+  if (context.ui && typeof context.ui.createStatusBarItem === 'function') {
+    try {
+      statusBarItem = context.ui.createStatusBarItem({
+        id: 'paper-pane',
+        alignment: 'right',
+        priority: 90,
+      });
+      if (statusBarItem) {
+        statusBarItem.text = 'PaperPane';
+        statusBarItem.tooltip = 'Open PaperPane editor in Alma sidebar';
+        statusBarItem.command = 'paper-pane.openSidebar';
+        syncStatusBar(initialSettings.showInStatusBar);
+        track(statusBarItem);
+      }
+    } catch {
+      statusBarItem = null;
+    }
+  }
+
   if (context.settings && typeof context.settings.onDidChange === 'function') {
     track(context.settings.onDidChange(() => {
-      client.updateConfig(readPluginSettings(context));
+      const nextSettings = readPluginSettings(context);
+      client.updateConfig(nextSettings);
+      syncStatusBar(nextSettings.showInStatusBar);
     }));
   }
 
   const getBaseDir = () => getWorkspaceRoot(context);
   const allTools = [
-    ...buildCoreTools(client, getBaseDir),
+    ...buildCoreTools(client, getBaseDir, sessionState),
     ...buildProposalTools(client, getBaseDir),
     ...buildDocxTools(client, getBaseDir),
     ...buildHistoryAndBookmarkTools(client, getBaseDir),
@@ -779,6 +861,129 @@ export async function activate(context = {}) {
   for (const toolDef of allTools) {
     track(registerToolCompat(context.tools, toolDef));
   }
+
+  const openSidebarHandler = async (rawFilePath = '') => {
+    try {
+      const hasFile = typeof rawFilePath === 'string' && rawFilePath.trim().length > 0;
+      let absPath = '';
+      let instance;
+      if (hasFile) {
+        absPath = requireFilePath(rawFilePath, 'file_path', getBaseDir());
+        const openApiRes = await client.request('/api/open-file', {
+          method: 'POST',
+          body: { path: absPath, source: 'alma-command' },
+        });
+        instance = openApiRes.instance;
+      } else {
+        instance = await client.ensureConnected();
+      }
+      const authUrl = buildAuthLoopbackUrl(instance, absPath);
+      const openRes = await client.openInAlmaSidebar(authUrl);
+      if (openRes.opened) {
+        sessionState.lastOpenedSessionKey = `${instance.baseUrl}|${instance.bootId || ''}`;
+        notifyUi(
+          context.ui,
+          absPath ? `Opened ${basename(absPath)} in PaperPane sidebar.` : 'PaperPane opened in Alma sidebar.',
+          'success',
+        );
+        return { ok: true, sidebar_opened: true, url: instance.baseUrl, ...(absPath ? { file_path: absPath } : {}) };
+      }
+      notifyUi(
+        context.ui,
+        `PaperPane is running at ${instance.baseUrl}. Open it in Alma's Browser pane (${openRes.reason || 'alma CLI not found'}).`,
+        'info',
+      );
+      return {
+        ok: true,
+        sidebar_opened: false,
+        url: instance.baseUrl,
+        ...(absPath ? { file_path: absPath } : {}),
+        reason: openRes.reason || '',
+      };
+    } catch (err) {
+      const formatted = formatToolError(err);
+      notifyUi(context.ui, `PaperPane unavailable: ${formatted.error}`, 'warning');
+      return formatted;
+    }
+  };
+
+  track(registerCommandCompat(
+    context.commands,
+    'paper-pane.openSidebar',
+    'Open PaperPane Sidebar',
+    openSidebarHandler,
+  ));
+
+  track(registerCommandCompat(
+    context.commands,
+    'paper-pane.pickAndOpenFile',
+    'Pick & Open Paper in PaperPane',
+    async () => {
+      if (!context.ui || typeof context.ui.showQuickPick !== 'function') {
+        return openSidebarHandler('');
+      }
+      let files = [];
+      try {
+        const root = getBaseDir();
+        const { data } = await client.request('/api/files', { query: root ? { root } : {} });
+        files = Array.isArray(data.files) ? data.files : [];
+      } catch (err) {
+        const formatted = formatToolError(err);
+        notifyUi(context.ui, `PaperPane unavailable: ${formatted.error}`, 'warning');
+        return formatted;
+      }
+
+      const items = [
+        {
+          label: 'Open PaperPane Home / Last Paper',
+          description: 'Launch sidebar with the last active paper',
+          value: '__home__',
+        },
+        {
+          label: 'Enter Paper File Path...',
+          description: 'Type or paste a local .md, .tex, or .docx path',
+          value: '__input__',
+        },
+        ...files.slice(0, 50).map((f) => ({
+          label: f.name || basename(f.path || ''),
+          description: f.dir || dirname(f.path || ''),
+          detail: f.path || '',
+          value: f.path || '',
+        })).filter((it) => it.value),
+      ];
+
+      let rawChoice;
+      try {
+        rawChoice = await context.ui.showQuickPick(items, {
+          title: 'Open Paper in PaperPane',
+          placeholder: 'Select a recent paper or enter a file path...',
+        });
+      } catch {
+        return { ok: true, cancelled: true };
+      }
+      const choice = extractQuickPickValue(rawChoice);
+      if (!choice) return { ok: true, cancelled: true };
+      if (choice === '__home__') return openSidebarHandler('');
+      if (choice === '__input__') {
+        if (typeof context.ui.showInputBox !== 'function') return openSidebarHandler('');
+        let entered;
+        try {
+          entered = await context.ui.showInputBox({
+            title: 'Open Paper in PaperPane',
+            prompt: 'Enter a local .md, .tex, or .docx file path',
+            placeholder: 'e.g. ./chapters/ch1.md or paper.docx',
+            validateInput: (v) => (String(v || '').trim() ? undefined : 'File path is required'),
+          });
+        } catch {
+          return { ok: true, cancelled: true };
+        }
+        const trimmed = typeof entered === 'string' ? entered.trim() : '';
+        if (!trimmed) return { ok: true, cancelled: true };
+        return openSidebarHandler(trimmed);
+      }
+      return openSidebarHandler(choice);
+    },
+  ));
 
   track(registerCommandCompat(
     context.commands,

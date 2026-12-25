@@ -11,7 +11,7 @@
   "engines": {
     "alma": "^0.1.0"
   },
-  "type": "tool",
+  "type": "composite",
   "permissions": [
     "tools:register",
     "settings:read",
@@ -78,6 +78,16 @@
     ],
     "commands": [
       {
+        "id": "paper-pane.openSidebar",
+        "title": "Open PaperPane Sidebar",
+        "category": "PaperPane"
+      },
+      {
+        "id": "paper-pane.pickAndOpenFile",
+        "title": "Pick & Open Paper in PaperPane",
+        "category": "PaperPane"
+      },
+      {
         "id": "paper-pane.openStatus",
         "title": "Check PaperPane Server Status",
         "category": "PaperPane"
@@ -110,6 +120,11 @@
           "type": "boolean",
           "default": true,
           "description": "Automatically start a local PaperPane server on demand when no running instance is discovered and paperPane.repoPath is configured."
+        },
+        "paperPane.showInStatusBar": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show a one-click PaperPane button in Alma's status bar to open the sidebar editor without chatting."
         }
       }
     }

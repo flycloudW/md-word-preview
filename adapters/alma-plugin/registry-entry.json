@@ -7,7 +7,7 @@
     "name": "flycloudW",
     "url": "https://github.com/flycloudW/paper-pane"
   },
-  "type": ["tool"],
+  "type": ["tool", "ui"],
   "tags": [
     "academic",
     "writing",
@@ -15,7 +15,9 @@
     "latex",
     "markdown",
     "paper-editor",
-    "inline-diff"
+    "inline-diff",
+    "sidebar",
+    "status-bar"
   ],
   "repository": "https://github.com/yetone/alma-plugins",
   "path": "plugins/paper-pane",

@@ -1,8 +1,8 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, posix as posixPath, resolve, win32 as win32Path } from 'node:path';
 
 export const AUTH_HEADER = 'X-Sidecar-Token';
 export const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
@@ -276,6 +276,120 @@ export function buildManagedSpawnSpec({
   };
 }
 
+function expandDp0(rawPath, wrapperDir) {
+  let out = String(rawPath || '').trim();
+  if (wrapperDir && /^%~dp0/i.test(out)) {
+    const rest = out.slice(5).replace(/^[\\/]+/, '');
+    out = win32Path.join(wrapperDir, rest);
+  }
+  return out;
+}
+
+export function parseAlmaCmdWrapper(cmdContent, { wrapperDir = '' } = {}) {
+  const lines = String(cmdContent || '').split(/\r?\n/);
+  const re = /^(?:@?\s*(?:call\s+)?)?"([^"\r\n]+)"\s+"([^"\r\n]+)"(?:\s+%\*|\s*$)/i;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || /^@?echo\b/i.test(trimmed) || /^rem\b/i.test(trimmed) || trimmed.startsWith('::')) continue;
+    const match = re.exec(trimmed);
+    if (!match) continue;
+    const command = expandDp0(match[1], wrapperDir);
+    const script = expandDp0(match[2], wrapperDir);
+    if (!command || !script) continue;
+    if (command.includes('\0') || script.includes('\0') || command.includes('%') || script.includes('%')) continue;
+    if (!/\.exe$/i.test(command) || /(?:^|[\\/])cmd\.exe$/i.test(command)) continue;
+    return { command, prefixArgs: [script] };
+  }
+  return null;
+}
+
+function splitPathEnv(rawPath, sep) {
+  const seen = new Set();
+  const out = [];
+  for (const part of String(rawPath || '').split(sep)) {
+    const cleaned = part.trim().replace(/^"+|"+$/g, '');
+    if (!cleaned || cleaned.includes('\0')) continue;
+    const key = sep === ';' ? cleaned.toLowerCase() : cleaned;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(cleaned);
+  }
+  return out;
+}
+
+export function resolveAlmaCliInvocation({
+  platform = process.platform,
+  env = process.env,
+  execPath = process.execPath,
+  homeDir = homedir(),
+  exists = existsSync,
+  isFile,
+  readText = (p) => readFileSync(p, 'utf8'),
+} = {}) {
+  const checkFile = typeof isFile === 'function'
+    ? isFile
+    : (p) => {
+      try { return Boolean(p && exists(p) && statSync(p).isFile()); } catch { return false; }
+    };
+  const pathVal = env?.PATH ?? env?.Path ?? '';
+
+  if (platform === 'win32') {
+    const p = win32Path;
+    if (execPath && !String(execPath).includes('\0')) {
+      const execDir = p.dirname(String(execPath));
+      const parentDir = p.dirname(execDir);
+      const bundlePairs = [
+        [p.join(execDir, 'resources', 'bun', 'bun.exe'), p.join(execDir, 'resources', 'cli', 'alma')],
+        [p.join(execDir, 'alma-server', 'resources', 'bun', 'bun.exe'), p.join(execDir, 'alma-server', 'resources', 'cli', 'alma')],
+        [p.join(parentDir, 'resources', 'bun', 'bun.exe'), p.join(parentDir, 'resources', 'cli', 'alma')],
+      ];
+      for (const [bunExe, cliScript] of bundlePairs) {
+        if (checkFile(bunExe) && checkFile(cliScript)) {
+          return { command: bunExe, prefixArgs: [cliScript] };
+        }
+      }
+    }
+
+    const candidates = [];
+    const localAppData = String(env?.LOCALAPPDATA || env?.LocalAppData || '').trim();
+    if (localAppData && !localAppData.includes('\0')) {
+      candidates.push(
+        p.join(localAppData, 'Alma', 'bin', 'alma.cmd'),
+        p.join(localAppData, 'Alma', 'bin', 'alma.exe'),
+      );
+    }
+    for (const dir of splitPathEnv(pathVal, ';')) {
+      candidates.push(p.join(dir, 'alma.cmd'), p.join(dir, 'alma.exe'));
+    }
+
+    for (const cand of candidates) {
+      if (!checkFile(cand)) continue;
+      if (/\.exe$/i.test(cand)) return { command: cand, prefixArgs: [] };
+      if (/\.cmd$/i.test(cand)) {
+        let content = '';
+        try { content = readText(cand); } catch { continue; }
+        const parsed = parseAlmaCmdWrapper(content, { wrapperDir: p.dirname(cand) });
+        if (parsed && checkFile(parsed.command) && checkFile(parsed.prefixArgs[0])) {
+          return parsed;
+        }
+      }
+    }
+    return null;
+  }
+
+  const p = posixPath;
+  const unixCandidates = [
+    ...(homeDir && !String(homeDir).includes('\0') ? [p.join(String(homeDir), '.local', 'bin', 'alma')] : []),
+    '/usr/local/bin/alma',
+    '/opt/homebrew/bin/alma',
+    ...splitPathEnv(pathVal, ':').map((dir) => p.join(dir, 'alma')),
+  ];
+  for (const cand of unixCandidates) {
+    if (checkFile(cand)) return { command: cand, prefixArgs: [] };
+  }
+  return null;
+}
+
 function normalizeConfig(raw = {}) {
   return {
     serverUrl: String(raw.serverUrl || '').trim(),
@@ -291,9 +405,11 @@ function waitMs(ms) {
 }
 
 export class PaperPaneClient {
-  constructor(config = {}, { logger = null } = {}) {
+  constructor(config = {}, { logger = null, sidebarOpener = null } = {}) {
     this._config = normalizeConfig(config);
     this._logger = logger;
+    this._sidebarOpener = typeof sidebarOpener === 'function' ? sidebarOpener : null;
+    this._activeToken = '';
     this._cached = null;
     this._ownedChild = null;
     this._startPromise = null;
@@ -429,6 +545,7 @@ export class PaperPaneClient {
       if (!probed) {
         throw new Error(`PaperPane server at ${origin} is not reachable.`);
       }
+      this._activeToken = this._config.token;
       return {
         baseUrl: probed.origin,
         token: this._config.token,
@@ -446,7 +563,10 @@ export class PaperPaneClient {
         expectedBootId: this._cached.bootId,
         timeoutMs: HEALTH_TIMEOUT_MS,
       });
-      if (probed) return { ...this._cached, health: probed.health };
+      if (probed) {
+        this._activeToken = this._cached.token || '';
+        return { ...this._cached, health: probed.health };
+      }
       this._cached = null;
     }
 
@@ -457,12 +577,14 @@ export class PaperPaneClient {
         managedByPlugin: Boolean(this._ownedChild && discovered.pid === this._ownedChild.pid),
       };
       this._cached = inst;
+      this._activeToken = inst.token || '';
       return inst;
     }
 
     if (allowAutoStart && this._config.autoStart) {
       const started = await this._startManagedServer();
       this._cached = started;
+      this._activeToken = started.token || '';
       return started;
     }
 
@@ -523,9 +645,72 @@ export class PaperPaneClient {
     }
   }
 
+  async openInAlmaSidebar(rawUrl, { timeoutMs = 8_000 } = {}) {
+    if (this._disposed) {
+      return { opened: false, reason: 'PaperPane client has been disposed.' };
+    }
+    let parsed;
+    try {
+      parsed = new URL(String(rawUrl || '').trim());
+      if (parsed.username || parsed.password) {
+        throw new LoopbackSecurityError('Credentials in URL are not allowed.');
+      }
+      assertLoopbackUrl(parsed.origin);
+    } catch (err) {
+      return {
+        opened: false,
+        reason: redactSecret(err?.message || 'Refused non-loopback URL for Alma sidebar.', this._activeToken),
+      };
+    }
+    const cleanUrl = parsed.toString();
+    const secret = parsed.searchParams.get('token') || this._activeToken;
+
+    if (this._sidebarOpener) {
+      try {
+        const res = await this._sidebarOpener(cleanUrl, { timeoutMs });
+        if (res && res.opened === true) return { opened: true };
+        return {
+          opened: false,
+          reason: redactSecret(res?.reason || 'Sidebar opener reported failure.', secret),
+        };
+      } catch (err) {
+        return {
+          opened: false,
+          reason: redactSecret(err?.message || String(err), secret),
+        };
+      }
+    }
+
+    const inv = resolveAlmaCliInvocation();
+    if (!inv) {
+      return { opened: false, reason: 'Alma CLI executable not found on this machine.' };
+    }
+    return await new Promise((resolveDone) => {
+      try {
+        execFile(
+          inv.command,
+          [...inv.prefixArgs, 'iab', 'goto', cleanUrl],
+          { shell: false, windowsHide: true, timeout: timeoutMs, maxBuffer: 512 * 1024 },
+          (err, _stdout, stderr) => {
+            if (!err) {
+              this._log('info', 'Opened PaperPane directly in Alma sidebar browser.');
+              resolveDone({ opened: true });
+              return;
+            }
+            const detail = String(stderr || '').trim() || err.message || 'Failed to invoke alma iab goto.';
+            resolveDone({ opened: false, reason: redactSecret(detail, secret) });
+          },
+        );
+      } catch (err) {
+        resolveDone({ opened: false, reason: redactSecret(err?.message || String(err), secret) });
+      }
+    });
+  }
+
   async dispose() {
     this._disposed = true;
     this._cached = null;
+    this._activeToken = '';
     const child = this._ownedChild;
     this._ownedChild = null;
     if (child) {
