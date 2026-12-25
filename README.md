@@ -132,7 +132,7 @@ paper-pane/ (package: md-word-preview)
    - 插件包已原生内置 `sidecars/word-preview/mcp`、`mcp_config.json`（自动配置 `NODE_USE_ENV_PROXY=0`）与 `rules/AGENTS.md`（段内提案优先协作规范），同步或解压后即可直接拥有侧栏 UI + 14 项 MCP 工具 + 协作规则。
 
 4. **Alma（官方工具插件 / Skill-first + 右侧内置 Browser 侧栏）**：
-   - **方式 A（Alma 插件包）**：将 `adapters/alma-plugin/`（除 `registry-entry.json` 外）复制到 Alma 插件目录（Windows `%APPDATA%/Alma/plugins/paper-pane`、macOS `~/Library/Application Support/Alma/plugins/paper-pane`、Linux `~/.config/Alma/plugins/paper-pane`），在插件设置里填好 `paperPane.repoPath`（或保持本地 PaperPane 服务运行），重启后即获 10 项原生工具；
+   - **方式 A（Alma 插件包）**：将 `adapters/alma-plugin/`（除 `registry-entry.json` 外）复制到 Alma 全局插件目录 `~/.config/alma/plugins/paper-pane`（Windows/macOS/Linux 统一为该路径），在插件设置里填好 `paperPane.repoPath`（或保持本地 PaperPane 服务运行），重启或刷新插件后即获 10 项原生工具；
    - **方式 B（MCP + Skill）**：在 Alma **Settings → MCP** 添加 stdio 服务（`node` + `mcp/server.mjs`，`MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW=1`），并将 `adapters/alma-skill/SKILL.md` 复制到 `.alma/skills/md-word-preview/SKILL.md`；
    - 对话中调用 `paperpane_open` / `open_in_preview` 后在 Alma 右侧 `Artifacts → Browser` 侧栏打开本地地址，即可原生无损直改 `.docx` / `.tex` / `.md` 与段内红绿 Diff 审阅。
 
@@ -193,7 +193,7 @@ A local-first **Markdown (`.md`), LaTeX (`.tex`), and Word (`.docx`)** live pape
    Register `mcp/server.mjs` in `~/.codex/config.toml` with `MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW = "1"` (see config snippet above) and optionally copy `adapters/codex-skill/SKILL.md` to `~/.codex/skills/md-word-preview/SKILL.md`, or run `node core/server.mjs --port 3789` and open `http://127.0.0.1:3789` in Codex's right-side Browser pane.
 3. **Antigravity (Native Side-Pane Plugin with Bundled MCP & Rules)**:
    Unzip `md-word-preview-agy-plugin.zip` into `~/.gemini/config/plugins/` or run `node adapters/agy-plugin/sync-to-agy.mjs --apply`. The bundle natively ships `sidecars/word-preview/mcp`, `mcp_config.json` (`NODE_USE_ENV_PROXY=0`), and `rules/AGENTS.md`, enabling the sidebar UI, 14 MCP tools, and inline-proposal workflow out of the box.
-4. **Alma (Marketplace Tool Plugin or MCP + Skill + Built-in Browser Side Pane)**: Copy `adapters/alma-plugin/` into Alma's plugins folder (`%APPDATA%/Alma/plugins/paper-pane` on Windows, `~/Library/Application Support/Alma/plugins/paper-pane` on macOS, `~/.config/Alma/plugins/paper-pane` on Linux) for 10 zero-dep native tools (with auto-discovery via `runtime.json` and on-demand local server start), or register `mcp/server.mjs` (`MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW = "1"`) + `adapters/alma-skill/SKILL.md` and open PaperPane inside Alma's `Artifacts → Browser` side pane.
+4. **Alma (Marketplace Tool Plugin or MCP + Skill + Built-in Browser Side Pane)**: Copy `adapters/alma-plugin/` into Alma's global plugins folder (`~/.config/alma/plugins/paper-pane` across Windows, macOS, and Linux) for 10 zero-dep native tools (with auto-discovery via `runtime.json` and on-demand local server start), or register `mcp/server.mjs` (`MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW = "1"`) + `adapters/alma-skill/SKILL.md` and open PaperPane inside Alma's `Artifacts → Browser` side pane.
 5. **Standalone Frameless Companion**: `node adapters/cli-app/index.mjs path/to/chapter.md`
 
 ### Testing & Environment
