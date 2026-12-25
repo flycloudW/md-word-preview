@@ -890,6 +890,12 @@ async function testSubagentProposalQueueAndDropResolution(root) {
     assert.ok(Buffer.compare(readFileSync(fig1), candPng) === 0, 'Figure bytes not replaced on accept');
     const hist = await (await fetch(`${srv.url}/api/history?path=${encodeURIComponent(mdPath)}`, { headers: hdr })).json();
     assert.ok(hist.count >= 2, 'Accepting proposals must auto-snapshot before apply');
+    const [bAfter, fAfter] = await Promise.all([
+      (await fetch(`${srv.url}/api/block-tags?file=${encodeURIComponent(mdPath)}`, { headers: hdr })).json(),
+      (await fetch(`${srv.url}/api/figure-tags?file=${encodeURIComponent(mdPath)}`, { headers: hdr })).json(),
+    ]);
+    assert.ok(bAfter.items.length === 2 && bAfter.items.every((x) => x.status === 'doing'), `Accepted blocks must stay doing: ${JSON.stringify(bAfter.items)}`);
+    assert.ok(fAfter.items.length === 1 && fAfter.items[0].status === 'doing', `Accepted figure must stay doing: ${JSON.stringify(fAfter.items)}`);
 
     // 4b. Security regressions: non-image figure target rejected, rejecting accepted proposal blocked, resolve into dataDir blocked
     const rNonImg = await fetch(`${srv.url}/api/proposals/submit`, {

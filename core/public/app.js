@@ -1897,7 +1897,7 @@
           loadBlockTagsForFile(targetPath, mySeq).catch(() => {}),
           loadProposalsForFile(targetPath, mySeq).catch(() => {}),
         ]);
-        toast(`已采纳提案 ${prop.ticketId || prop.id}（采纳前原版已自动进历史）`);
+        toast(`已采纳提案 ${prop.ticketId || prop.id}（原版已进历史，标注保留为「修改中」供继续微调）`);
       } catch (err) {
         toast(`采纳失败: ${err.message}`, true);
       }
@@ -1929,7 +1929,7 @@
         ]);
         const okN = (res.applied || []).length;
         const errN = (res.conflicts || []).length;
-        toast(errN ? `已采纳 ${okN} 条，${errN} 条因原文已改跳过（请通过右侧刻度条或上下箭头逐条确认）` : `已全部原子采纳 ${okN} 条提案`, errN > 0);
+        toast(errN ? `已采纳 ${okN} 条，${errN} 条因原文已改跳过（请通过右侧刻度条或上下箭头逐条确认）` : `已全部原子采纳 ${okN} 条提案（标注保留为「修改中」供继续微调）`, errN > 0);
       } catch (err) {
         toast(`批量采纳失败: ${err.message}`, true);
       }

@@ -375,7 +375,7 @@ export async function startServer(options = {}) {
         }
         atomicWriteFileSync(targetImg, staged.buffer, null);
         try {
-          upsertFigureTag(bridge.paths.figureTagsPath, { mdPath: abs, relSrc: prop.relSrc, status: 'done' });
+          upsertFigureTag(bridge.paths.figureTagsPath, { mdPath: abs, relSrc: prop.relSrc, status: 'doing' });
         } catch {}
         const updated = markProposalStatus(bridge.paths.proposalsPath, bridge.paths.stagedAssetsDir, prop.id, 'accepted', { acceptedAt: new Date().toISOString() });
         const ts = currentTagsStamp();
@@ -429,7 +429,7 @@ export async function startServer(options = {}) {
           const newAnchor = computeBlockAnchor(prop.proposedText || '', 0);
           try {
             upsertBlockTag(bridge.paths.blockTagsPath, {
-              mdPath: abs, prevAnchor: prop.anchor, anchor: newAnchor, status: 'done',
+              mdPath: abs, prevAnchor: prop.anchor, anchor: newAnchor, status: 'doing',
             });
           } catch {}
         }
@@ -457,7 +457,7 @@ export async function startServer(options = {}) {
       if (prop.anchor) {
         try {
           upsertBlockTag(bridge.paths.blockTagsPath, {
-            mdPath: abs, prevAnchor: prop.anchor, anchor: spliced.newAnchor, status: 'done',
+            mdPath: abs, prevAnchor: prop.anchor, anchor: spliced.newAnchor, status: 'doing',
             startLine: spliced.startLine, endLine: spliced.endLine, snippet: spliced.newSnippet,
           });
         } catch {}
