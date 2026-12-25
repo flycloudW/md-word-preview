@@ -1,9 +1,12 @@
 import { randomBytes } from 'node:crypto';
 import { copyFileSync, existsSync, lstatSync, mkdirSync, realpathSync, statSync, unlinkSync } from 'node:fs';
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { computeBlockAnchor, makeBlockSnippet, normalizeBlockRaw } from './block-tags.mjs';
+import { computeBlockAnchor, listBlockTags, loadBlockTags, makeBlockSnippet, normalizeBlockRaw, saveBlockTags, upsertBlockTag } from './block-tags.mjs';
 import { atomicWriteFileSync } from './env.mjs';
-import { assertDocPath, isDocxPath, normPathKey, readFileRetrySync, resolveFigureAbs, withFileLock } from './figure-tags.mjs';
+import {
+  assertDocPath, cleanAssetRelPath, isDocxPath, listFigureTags, loadFigureTags,
+  normPathKey, readFileRetrySync, resolveFigureAbs, saveFigureTags, withFileLock,
+} from './figure-tags.mjs';
 
 const MAX_PROPOSALS = 400;
 const MAX_STAGED_IMAGE_BYTES = 25 * 1024 * 1024;
@@ -13,6 +16,14 @@ const IMG_MIME = {
   '.gif': 'image/gif', '.webp': 'image/webp', '.svg': 'image/svg+xml; charset=utf-8', '.bmp': 'image/bmp',
 };
 const PROPOSAL_ID_RE = /^p_[a-z0-9]+_[a-f0-9]{6}$/;
+const STAGED_IMAGE_NAME_RE = /^p_[a-z0-9]+_[a-f0-9]{6}\.(?:png|jpe?g|gif|webp|svg|bmp)$/i;
+
+function unlinkStagedImageSafe(stagedDir, stagedImageName) {
+  if (!stagedDir || !stagedImageName) return;
+  const safeName = basename(String(stagedImageName));
+  if (!STAGED_IMAGE_NAME_RE.test(safeName)) return;
+  try { unlinkSync(join(stagedDir, safeName)); } catch {}
+}
 
 function makeProposalId() {
   return `p_${Date.now().toString(36)}_${randomBytes(3).toString('hex')}`;
@@ -40,7 +51,7 @@ function saveProposalsUnlocked(storePath, stagedDir, allMap) {
       if (item && item.status === 'pending_review') continue;
       delete allMap[id];
       if (item && item.stagedImageName && stagedDir) {
-        try { unlinkSync(join(stagedDir, basename(item.stagedImageName))); } catch {}
+        unlinkStagedImageSafe(stagedDir, item.stagedImageName);
       }
     }
   }
@@ -102,7 +113,7 @@ export function submitProposal(storePath, stagedDir, payload = {}) {
   const id = makeProposalId();
   const stagedImageName = targetKind === 'figure' ? stageCandidateImage(stagedDir, id, payload.proposedImagePath) : '';
   if (targetKind === 'figure' && extname(stagedImageName).toLowerCase() !== extname(targetAbsPath).toLowerCase()) {
-    try { unlinkSync(join(stagedDir, basename(stagedImageName))); } catch {}
+    unlinkStagedImageSafe(stagedDir, stagedImageName);
     throw Object.assign(new Error(`候选新图格式 (${extname(stagedImageName)}) 与原图 (${extname(targetAbsPath)}) 不一致`), { statusCode: 400 });
   }
   const now = new Date().toISOString();
@@ -112,6 +123,7 @@ export function submitProposal(storePath, stagedDir, payload = {}) {
       const all = loadProposals(storePath, { strict: true });
       let prevFeedback = [];
       let nextRound = 1;
+      const superseded = [];
       for (const item of Object.values(all)) {
         if (!item || normPathKey(item.mdPath) !== mdKey || item.targetKind !== targetKind) continue;
         const sameTarget = targetKind === 'block'
@@ -126,9 +138,16 @@ export function submitProposal(storePath, stagedDir, payload = {}) {
           item.status = 'superseded';
           item.updatedAt = now;
           if (item.stagedImageName && stagedDir) {
-            try { unlinkSync(join(stagedDir, basename(item.stagedImageName))); } catch {}
+            unlinkStagedImageSafe(stagedDir, item.stagedImageName);
             item.stagedImageName = '';
           }
+          superseded.push({
+            id: item.id,
+            targetKind: item.targetKind,
+            anchor: item.anchor || '',
+            relSrc: item.relSrc || '',
+            targetAbsPath: item.targetAbsPath || '',
+          });
         }
       }
       const rationale = String(payload.rationale || '').trim().slice(0, 800);
@@ -156,11 +175,11 @@ export function submitProposal(storePath, stagedDir, payload = {}) {
       all[id] = entry;
       saveProposalsUnlocked(storePath, stagedDir, all);
       const pendingCount = Object.values(all).filter((x) => x && normPathKey(x.mdPath) === mdKey && x.status === 'pending_review').length;
-      return { proposal: entry, pendingCount, storePath };
+      return { proposal: entry, pendingCount, superseded, storePath };
     });
   } catch (err) {
     if (stagedImageName && stagedDir) {
-      try { unlinkSync(join(stagedDir, basename(stagedImageName))); } catch {}
+      unlinkStagedImageSafe(stagedDir, stagedImageName);
     }
     throw err;
   }
@@ -204,6 +223,10 @@ export function markProposalStatus(storePath, stagedDir, id, nextStatus, extra =
     item.status = nextStatus;
     item.updatedAt = new Date().toISOString();
     Object.assign(item, extra);
+    if (nextStatus === 'dismissed' && item.stagedImageName) {
+      unlinkStagedImageSafe(stagedDir, item.stagedImageName);
+      item.stagedImageName = '';
+    }
     saveProposalsUnlocked(storePath, stagedDir, all);
     return { proposal: item };
   });
@@ -392,4 +415,440 @@ export function locateAndSpliceTextBlock(fullText, { anchor = '', baseText = '',
     }
   }
   return { ok: false, conflict: true, error: '原段落已被手动改动或无法唯一定位，已中止自动落盘以防误覆盖' };
+}
+
+
+const IMG_EXT_SUFFIX_RE = /\.(?:png|jpe?g|gif|webp|svg|bmp)$/i;
+const TEX_SIGNAL_RE = /\\(?:documentclass|usepackage|section|subsection|subsubsection|chapter|begin\{|end\{|includegraphics)\b/;
+const TEX_MATH_ENVS = new Set([
+  'equation', 'equation*', 'align', 'align*', 'gather', 'gather*',
+  'multline', 'multline*', 'eqnarray', 'eqnarray*', 'flalign', 'flalign*',
+]);
+const TEX_BLOCK_ENVS = new Set([
+  'figure', 'figure*', 'table', 'table*', 'tabular', 'tabular*', 'longtable',
+  'itemize', 'enumerate', 'description', 'abstract', 'quote', 'quotation',
+  'verbatim', 'lstlisting', 'minted',
+]);
+const TEX_META_CMD_RE = /^(?:\\(?:begin|end)\{document\}|\\(?:documentclass|usepackage|RequirePackage|title|author|date|thanks|institute|affiliation|maketitle|tableofcontents|listoffigures|listoftables|bibliography|bibliographystyle|addbibresource|printbibliography|newcommand|renewcommand|DeclareMathOperator|newtheorem|geometry|hypersetup|graphicspath|setlength|pagestyle|thispagestyle|input|include|appendix|clearpage|newpage|vspace|hspace|noindent)\b)/;
+const TEX_HEADING_RE = /^\\(chapter|section|subsection|subsubsection|paragraph)\*?(?:\s*\[[^\]]*\])?\s*\{/;
+
+function normRelKey(rel) {
+  return cleanAssetRelPath(rel).replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+}
+
+function isFigureLive(relSrc, liveFigRels) {
+  if (liveFigRels == null) return true;
+  const target = normRelKey(relSrc);
+  if (!target) return false;
+  const exact = new Set();
+  const stems = new Set();
+  const extless = new Set();
+  for (const r of liveFigRels) {
+    const k = normRelKey(r);
+    if (!k) continue;
+    exact.add(k);
+    stems.add(k.replace(IMG_EXT_SUFFIX_RE, ''));
+    if (!IMG_EXT_SUFFIX_RE.test(k)) extless.add(k);
+  }
+  if (exact.has(target)) return true;
+  if (!IMG_EXT_SUFFIX_RE.test(target) && stems.has(target)) return true;
+  if (IMG_EXT_SUFFIX_RE.test(target) && extless.has(target.replace(IMG_EXT_SUFFIX_RE, ''))) return true;
+  return false;
+}
+
+function buildLiveFigureAbsSet(mdAbs, liveFigRels) {
+  if (liveFigRels == null) return null;
+  const absSet = new Set();
+  for (const r of liveFigRels) {
+    const raw = String(r || '').trim();
+    if (!raw) continue;
+    try {
+      const resolved = resolveFigureAbs(mdAbs, raw);
+      if (resolved && resolved.absPath) absSet.add(normPathKey(resolved.absPath));
+    } catch {}
+  }
+  return absSet;
+}
+
+function isFigureLiveWithAbs(mdAbs, relSrc, absPath, liveFigRels, liveFigAbs) {
+  if (liveFigRels == null) return true;
+  if (isFigureLive(relSrc, liveFigRels)) return true;
+  if (!liveFigAbs || liveFigAbs.size === 0) return false;
+  if (absPath && liveFigAbs.has(normPathKey(absPath))) return true;
+  if (relSrc) {
+    try {
+      const resolved = resolveFigureAbs(mdAbs, relSrc);
+      if (resolved && resolved.absPath && liveFigAbs.has(normPathKey(resolved.absPath))) return true;
+    } catch {}
+  }
+  return false;
+}
+
+function isTexBoundaryLite(lines, i) {
+  const t = (lines[i] || '').trim();
+  if (!t || t.startsWith('%')) return true;
+  if (TEX_HEADING_RE.test(t) || TEX_META_CMD_RE.test(t)) return true;
+  if (t.startsWith('$$') || t.startsWith('\\[') || /^\\includegraphics(?:\s*\[[^\]]*\])?\s*\{/.test(t)) return true;
+  const bm = t.match(/^\\begin\{([a-zA-Z*]+)\}/);
+  return Boolean(bm && (TEX_MATH_ENVS.has(bm[1]) || TEX_BLOCK_ENVS.has(bm[1])));
+}
+
+function parseTexBlocksLite(text) {
+  const lines = String(text || '').split(/\r?\n/);
+  const blocks = [];
+  let i = 0;
+  while (i < lines.length) {
+    const t = lines[i].trim();
+    if (!t) { i++; continue; }
+    const start = i;
+    const bm = t.match(/^\\begin\{([a-zA-Z*]+)\}/);
+    if (t.startsWith('%')) {
+      i++; while (i < lines.length && lines[i].trim().startsWith('%')) i++;
+    } else if (bm && (TEX_MATH_ENVS.has(bm[1]) || TEX_BLOCK_ENVS.has(bm[1]))) {
+      const endTok = `\\end{${bm[1]}}`;
+      if (!t.includes(endTok)) { i++; while (i < lines.length && !lines[i].includes(endTok)) i++; }
+      if (i < lines.length) i++;
+    } else if (t.startsWith('\\[')) {
+      if (!t.includes('\\]')) { i++; while (i < lines.length && !lines[i].includes('\\]')) i++; }
+      if (i < lines.length) i++;
+    } else if (t.startsWith('$$')) {
+      if (t.length >= 4 && t.endsWith('$$')) i++;
+      else { i++; while (i < lines.length && !lines[i].trim().endsWith('$$')) i++; if (i < lines.length) i++; }
+    } else if (TEX_HEADING_RE.test(t) || /^\\includegraphics(?:\s*\[[^\]]*\])?\s*\{/.test(t)) {
+      i++;
+    } else if (TEX_META_CMD_RE.test(t)) {
+      i++; while (i < lines.length && lines[i].trim() && (TEX_META_CMD_RE.test(lines[i].trim()) || lines[i].trim().startsWith('%'))) i++;
+    } else {
+      i++; while (i < lines.length && !isTexBoundaryLite(lines, i)) i++;
+    }
+    blocks.push({ raw: lines.slice(start, i).join('\n') });
+  }
+  const counts = new Map();
+  for (const b of blocks) {
+    const base = computeBlockAnchor(b.raw, 0);
+    const occ = counts.get(base) || 0;
+    counts.set(base, occ + 1);
+    b.anchor = occ > 0 ? `${base}#${occ}` : base;
+  }
+  return blocks;
+}
+
+export function collectLiveTextBlockSignatures(fullText, { isTex = false } = {}) {
+  const src = String(fullText ?? '');
+  const anchors = new Set();
+  const baseNorms = new Set();
+  const addBlocks = (blks) => {
+    for (const b of blks) {
+      if (!b) continue;
+      if (b.anchor) anchors.add(b.anchor);
+      const norm = normalizeBlockRaw(b.raw);
+      if (norm) baseNorms.add(norm);
+    }
+  };
+  addBlocks(parseMdBlocksLite(src).blocks);
+  if (isTex || TEX_SIGNAL_RE.test(src)) {
+    addBlocks(parseTexBlocksLite(src));
+    const blankChunks = src.split(/\r?\n\s*\r?\n/);
+    const chunkCounts = new Map();
+    for (const ch of blankChunks) {
+      const norm = normalizeBlockRaw(ch);
+      if (!norm) continue;
+      baseNorms.add(norm);
+      const base = computeBlockAnchor(ch, 0);
+      const occ = chunkCounts.get(base) || 0;
+      chunkCounts.set(base, occ + 1);
+      anchors.add(occ > 0 ? `${base}#${occ}` : base);
+    }
+  }
+  return { anchors, baseNorms };
+}
+
+export function collectLiveDocxSignatures(parsedDocx) {
+  const anchors = new Set();
+  const baseNorms = new Set();
+  const bodyIndices = new Map();
+  const figRels = new Set();
+  const occCounts = new Map();
+  const blks = (parsedDocx && Array.isArray(parsedDocx.blocks)) ? parsedDocx.blocks : [];
+  for (const b of blks) {
+    if (!b || typeof b !== 'object') continue;
+    const raw = String(b.raw || '');
+    const base = computeBlockAnchor(raw, 0);
+    const occ = occCounts.get(base) || 0;
+    occCounts.set(base, occ + 1);
+    anchors.add(occ > 0 ? `${base}#${occ}` : base);
+    const norm = normalizeBlockRaw(raw);
+    if (norm) baseNorms.add(norm);
+    if (Number.isInteger(b.bodyIndex) && b.bodyIndex >= 0) {
+      bodyIndices.set(b.bodyIndex, norm);
+      anchors.add(`docx_b${b.bodyIndex}`);
+    }
+    if (b.imageRel) figRels.add(normRelKey(b.imageRel));
+  }
+  return { anchors, baseNorms, bodyIndices, figRels };
+}
+
+function lookupBodyNorm(liveBodyIndices, bodyIndex) {
+  if (!liveBodyIndices || !Number.isInteger(bodyIndex) || bodyIndex < 0) return { hit: false, norm: null };
+  if (liveBodyIndices instanceof Map) {
+    return liveBodyIndices.has(bodyIndex) ? { hit: true, norm: String(liveBodyIndices.get(bodyIndex) ?? '') } : { hit: false, norm: null };
+  }
+  if (liveBodyIndices instanceof Set) {
+    return liveBodyIndices.has(bodyIndex) ? { hit: true, norm: null } : { hit: false, norm: null };
+  }
+  if (typeof liveBodyIndices === 'object' && Object.prototype.hasOwnProperty.call(liveBodyIndices, String(bodyIndex))) {
+    return { hit: true, norm: String(liveBodyIndices[String(bodyIndex)] ?? '') };
+  }
+  return { hit: false, norm: null };
+}
+
+export function clearStaleProposals(storePath, stagedDir, {
+  filePath, clearAllPending = false,
+  liveAnchors = null, liveBaseNorms = null, liveBodyIndices = null, liveFigRels = null,
+} = {}) {
+  const mdAbs = assertDocPath(filePath);
+  const mdKey = normPathKey(mdAbs);
+  const docxMode = isDocxPath(mdAbs);
+  const liveFigAbs = buildLiveFigureAbsSet(mdAbs, liveFigRels);
+  const now = new Date().toISOString();
+
+  const isProposalLive = (item) => {
+    if (item.targetKind === 'figure') {
+      return isFigureLiveWithAbs(mdAbs, item.relSrc, item.targetAbsPath, liveFigRels, liveFigAbs);
+    }
+    const anchor = String(item.anchor || '').trim();
+    const baseNorm = normalizeBlockRaw(item.baseText || '');
+    const hasDupSuffix = anchor.includes('#');
+    if (docxMode) {
+      if (liveBodyIndices == null && liveAnchors == null && liveBaseNorms == null) return true;
+      const bi = lookupBodyNorm(liveBodyIndices, Number(item.bodyIndex));
+      if (bi.hit && (!baseNorm || bi.norm === null || bi.norm === baseNorm)) return true;
+      if (anchor && liveAnchors != null && liveAnchors.has(anchor) && (!baseNorm || !liveBaseNorms || liveBaseNorms.has(baseNorm))) return true;
+      if (!hasDupSuffix && baseNorm && liveBaseNorms != null && liveBaseNorms.has(baseNorm)) return true;
+      return false;
+    }
+    if (liveAnchors == null && liveBaseNorms == null) return true;
+    if (anchor && liveAnchors != null && liveAnchors.has(anchor) && (!baseNorm || !liveBaseNorms || liveBaseNorms.has(baseNorm))) return true;
+    if (!hasDupSuffix && baseNorm && liveBaseNorms != null && liveBaseNorms.has(baseNorm)) return true;
+    return false;
+  };
+
+  return withFileLock(storePath, () => {
+    const all = loadProposals(storePath, { strict: true });
+    const clearedProposals = [];
+    let remainingPending = 0;
+    for (const item of Object.values(all)) {
+      if (!item || !item.mdPath || normPathKey(item.mdPath) !== mdKey) continue;
+      if (item.status !== 'pending_review') continue;
+      if (clearAllPending || !isProposalLive(item)) {
+        item.status = 'dismissed';
+        item.staleCleared = true;
+        item.updatedAt = now;
+        if (item.stagedImageName) {
+          unlinkStagedImageSafe(stagedDir, item.stagedImageName);
+          item.stagedImageName = '';
+        }
+        clearedProposals.push(item);
+      } else {
+        remainingPending += 1;
+      }
+    }
+    if (clearedProposals.length > 0) saveProposalsUnlocked(storePath, stagedDir, all);
+    return { clearedProposals, clearedCount: clearedProposals.length, remainingPending };
+  });
+}
+
+export function cleanupTagAfterProposalRemoved(paths, prop, {
+  forceClearIfOrphan = false, liveAnchors = null, liveFigRels = null, onlyClearEmptyNote = false,
+} = {}) {
+  const noop = { changed: false, kind: '', nextStatus: '', anchor: '', relSrc: '' };
+  if (!paths || !prop || !prop.mdPath) return noop;
+  const remaining = listProposals(paths.proposalsPath, { filePath: prop.mdPath, status: 'pending_review' }).items;
+
+  if (prop.targetKind === 'figure' && prop.relSrc) {
+    const targetRelKey = normRelKey(prop.relSrc);
+    let targetAbsKey = prop.targetAbsPath ? normPathKey(prop.targetAbsPath) : '';
+    if (!targetAbsKey) {
+      try { targetAbsKey = normPathKey(resolveFigureAbs(prop.mdPath, prop.relSrc).absPath); } catch {}
+    }
+    const hasOtherPending = remaining.some((x) => {
+      if (!x || x.id === prop.id || x.targetKind !== 'figure') return false;
+      if (targetAbsKey) {
+        let xAbsKey = x.targetAbsPath ? normPathKey(x.targetAbsPath) : '';
+        if (!xAbsKey && x.relSrc) {
+          try { xAbsKey = normPathKey(resolveFigureAbs(prop.mdPath, x.relSrc).absPath); } catch {}
+        }
+        if (xAbsKey && xAbsKey === targetAbsKey) return true;
+      }
+      return Boolean(targetRelKey && normRelKey(x.relSrc) === targetRelKey);
+    });
+    if (hasOtherPending) return { ...noop, kind: 'figure', relSrc: prop.relSrc };
+    try {
+      const figList = listFigureTags(paths.figureTagsPath, { filePath: prop.mdPath });
+      let curTag = (figList.byRel && figList.byRel[targetRelKey]) || null;
+      if (!curTag && targetAbsKey) {
+        curTag = (figList.items || []).find((it) => it && normPathKey(it.absPath || '') === targetAbsKey) || null;
+      }
+      if (!curTag || curTag.status !== 'review') return { ...noop, kind: 'figure', relSrc: prop.relSrc };
+      const hasNote = Boolean(String(curTag.note || '').trim());
+      const liveFigAbs = buildLiveFigureAbsSet(prop.mdPath, liveFigRels);
+      const isOrphan = liveFigRels != null
+        ? !isFigureLiveWithAbs(prop.mdPath, curTag.relSrc || prop.relSrc, curTag.absPath || prop.targetAbsPath, liveFigRels, liveFigAbs)
+        : false;
+      if (onlyClearEmptyNote && hasNote) return { ...noop, kind: 'figure', relSrc: curTag.relSrc || prop.relSrc };
+      const nextStatus = (!hasNote || (forceClearIfOrphan && isOrphan)) ? 'none' : 'todo';
+      const updated = withFileLock(paths.figureTagsPath, () => {
+        const allTags = loadFigureTags(paths.figureTagsPath, { strict: true });
+        const cur = allTags[curTag.key];
+        if (!cur || cur.status !== 'review') return false;
+        if (nextStatus === 'none') delete allTags[curTag.key];
+        else allTags[curTag.key] = { ...cur, status: nextStatus, updatedAt: new Date().toISOString() };
+        saveFigureTags(paths.figureTagsPath, allTags);
+        return true;
+      });
+      return { changed: updated, kind: 'figure', nextStatus: updated ? nextStatus : '', anchor: '', relSrc: curTag.relSrc || prop.relSrc };
+    } catch {
+      return { ...noop, kind: 'figure', relSrc: prop.relSrc };
+    }
+  }
+
+  if (prop.anchor) {
+    const hasOtherPending = remaining.some((x) => x && x.id !== prop.id && x.targetKind !== 'figure' && x.anchor === prop.anchor);
+    if (hasOtherPending) return { ...noop, kind: 'block', anchor: prop.anchor };
+    try {
+      const blkList = listBlockTags(paths.blockTagsPath, { filePath: prop.mdPath });
+      const curTag = (blkList.byAnchor && blkList.byAnchor[prop.anchor]) || null;
+      if (!curTag || curTag.status !== 'review') return { ...noop, kind: 'block', anchor: prop.anchor };
+      const hasNote = Boolean(String(curTag.note || '').trim());
+      const isOrphan = liveAnchors != null ? !liveAnchors.has(prop.anchor) : false;
+      if (onlyClearEmptyNote && hasNote) return { ...noop, kind: 'block', anchor: prop.anchor };
+      const nextStatus = (!hasNote || (forceClearIfOrphan && isOrphan)) ? 'none' : 'todo';
+      upsertBlockTag(paths.blockTagsPath, { mdPath: prop.mdPath, anchor: prop.anchor, status: nextStatus });
+      return { changed: true, kind: 'block', nextStatus, anchor: prop.anchor, relSrc: '' };
+    } catch {
+      return { ...noop, kind: 'block', anchor: prop.anchor };
+    }
+  }
+  return noop;
+}
+
+export function cleanupSupersededTags(paths, mdPath, newProp, supersededList = []) {
+  const result = { blockChanged: false, figureChanged: false, clearedAnchors: [], clearedFigRels: [] };
+  if (!paths || !mdPath || !Array.isArray(supersededList) || !supersededList.length) return result;
+  const newAnchor = String((newProp && newProp.anchor) || '').trim();
+  const newRelKey = normRelKey((newProp && newProp.relSrc) || '');
+  let newAbsKey = (newProp && newProp.targetAbsPath) ? normPathKey(newProp.targetAbsPath) : '';
+  if (!newAbsKey && newProp && newProp.targetKind === 'figure' && newProp.relSrc) {
+    try { newAbsKey = normPathKey(resolveFigureAbs(mdPath, newProp.relSrc).absPath); } catch {}
+  }
+  for (const oldProp of supersededList) {
+    if (!oldProp || typeof oldProp !== 'object') continue;
+    if (oldProp.targetKind === 'figure') {
+      const oldRelKey = normRelKey(oldProp.relSrc || '');
+      let oldAbsKey = oldProp.targetAbsPath ? normPathKey(oldProp.targetAbsPath) : '';
+      if (!oldAbsKey && oldProp.relSrc) {
+        try { oldAbsKey = normPathKey(resolveFigureAbs(mdPath, oldProp.relSrc).absPath); } catch {}
+      }
+      if ((!oldRelKey && !oldAbsKey) || (oldRelKey && oldRelKey === newRelKey) || (oldAbsKey && newAbsKey && oldAbsKey === newAbsKey)) continue;
+      const r = cleanupTagAfterProposalRemoved(paths, { ...oldProp, mdPath });
+      if (r.changed) { result.figureChanged = true; result.clearedFigRels.push(r.relSrc || oldProp.relSrc); }
+    } else {
+      const oldAnchor = String(oldProp.anchor || '').trim();
+      if (!oldAnchor || oldAnchor === newAnchor) continue;
+      const r = cleanupTagAfterProposalRemoved(paths, { ...oldProp, mdPath });
+      if (r.changed) { result.blockChanged = true; result.clearedAnchors.push(oldAnchor); }
+    }
+  }
+  return result;
+}
+
+export function cleanupStaleTagsForDocument(paths, {
+  filePath, liveAnchors = null, liveFigRels = null, clearOrphanTags = false,
+} = {}) {
+  const mdAbs = assertDocPath(filePath);
+  const mdKey = normPathKey(mdAbs);
+  const liveFigAbs = buildLiveFigureAbsSet(mdAbs, liveFigRels);
+  const remaining = listProposals(paths.proposalsPath, { filePath: mdAbs, status: 'pending_review' }).items;
+  const pendingBlockAnchors = new Set();
+  const pendingFigRels = new Set();
+  const pendingFigAbs = new Set();
+  for (const p of remaining) {
+    if (!p) continue;
+    if (p.targetKind === 'figure') {
+      if (p.relSrc) pendingFigRels.add(normRelKey(p.relSrc));
+      if (p.targetAbsPath) pendingFigAbs.add(normPathKey(p.targetAbsPath));
+      else if (p.relSrc) {
+        try { pendingFigAbs.add(normPathKey(resolveFigureAbs(mdAbs, p.relSrc).absPath)); } catch {}
+      }
+    } else if (p.anchor) {
+      pendingBlockAnchors.add(String(p.anchor));
+    }
+  }
+
+  const clearedBlockTags = [];
+  const revertedBlockTags = [];
+  const clearedFigureTags = [];
+  const revertedFigureTags = [];
+  const now = new Date().toISOString();
+
+  withFileLock(paths.blockTagsPath, () => {
+    const allTags = loadBlockTags(paths.blockTagsPath, { strict: true });
+    let dirty = false;
+    for (const [key, item] of Object.entries(allTags)) {
+      if (!item || !item.mdPath || normPathKey(item.mdPath) !== mdKey) continue;
+      const anchor = String(item.anchor || '');
+      const hasPending = pendingBlockAnchors.has(anchor);
+      const isLive = liveAnchors != null ? liveAnchors.has(anchor) : true;
+      const hasNote = Boolean(String(item.note || '').trim());
+      if (!hasPending && !isLive && (clearOrphanTags || item.status === 'review')) {
+        delete allTags[key];
+        clearedBlockTags.push(anchor);
+        dirty = true;
+      } else if (item.status === 'review' && !hasPending) {
+        if (!hasNote) {
+          delete allTags[key];
+          clearedBlockTags.push(anchor);
+        } else {
+          allTags[key] = { ...item, status: 'todo', updatedAt: now };
+          revertedBlockTags.push(anchor);
+        }
+        dirty = true;
+      }
+    }
+    if (dirty) saveBlockTags(paths.blockTagsPath, allTags);
+  });
+
+  withFileLock(paths.figureTagsPath, () => {
+    const allTags = loadFigureTags(paths.figureTagsPath, { strict: true });
+    let dirty = false;
+    for (const [key, item] of Object.entries(allTags)) {
+      if (!item || !item.mdPath || normPathKey(item.mdPath) !== mdKey) continue;
+      const rel = String(item.relSrc || '');
+      let itemAbsKey = item.absPath ? normPathKey(item.absPath) : '';
+      if (!itemAbsKey && rel) {
+        try { itemAbsKey = normPathKey(resolveFigureAbs(mdAbs, rel).absPath); } catch {}
+      }
+      const hasPending = Boolean(itemAbsKey && pendingFigAbs.has(itemAbsKey))
+        || (pendingFigRels.size > 0 && isFigureLive(rel, pendingFigRels));
+      const isLive = isFigureLiveWithAbs(mdAbs, rel, item.absPath, liveFigRels, liveFigAbs);
+      const hasNote = Boolean(String(item.note || '').trim());
+      if (!hasPending && !isLive && (clearOrphanTags || item.status === 'review')) {
+        delete allTags[key];
+        clearedFigureTags.push(rel || key);
+        dirty = true;
+      } else if (item.status === 'review' && !hasPending) {
+        if (!hasNote) {
+          delete allTags[key];
+          clearedFigureTags.push(rel || key);
+        } else {
+          allTags[key] = { ...item, status: 'todo', updatedAt: now };
+          revertedFigureTags.push(rel || key);
+        }
+        dirty = true;
+      }
+    }
+    if (dirty) saveFigureTags(paths.figureTagsPath, allTags);
+  });
+
+  return { clearedBlockTags, revertedBlockTags, clearedFigureTags, revertedFigureTags };
 }

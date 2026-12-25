@@ -11,9 +11,9 @@
 [![Node.js >= 18.17](https://img.shields.io/badge/Node.js-%3E%3D18.17-339933.svg)](https://nodejs.org/)
 [![Cross-Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-blue.svg)](#跨平台依赖说明)
 
-> **跨平台、多 ADE 通用的本地 Markdown / LaTeX（`.tex`）/ Word（`.docx`）论文实时编辑与 AI 审阅侧栏**（`v2.4.0` · 1 个共享核心 + 3 个薄壳 + 14 项零依赖标准 MCP）
+> **跨平台、多 ADE 通用的本地 Markdown / LaTeX（`.tex`）/ Word（`.docx`）论文实时编辑与 AI 审阅侧栏**（`v2.4.0` · 1 个共享核心 + 3 个薄壳 + 16 项零依赖标准 MCP）
 >
-> **Cross-platform, multi-ADE live paper editor & AI review sidebar for Markdown, LaTeX (`.tex`), and Word (`.docx`)** (`v2.4.0` · 1 shared core + 3 thin adapters + 14-tool zero-dep stdio MCP)
+> **Cross-platform, multi-ADE live paper editor & AI review sidebar for Markdown, LaTeX (`.tex`), and Word (`.docx`)** (`v2.4.0` · 1 shared core + 3 thin adapters + 16-tool zero-dep stdio MCP)
 
 ### 效果预览 / Preview
 
@@ -61,7 +61,7 @@
 - **原生 Word（`.docx`）手术刀直改 + 期刊 LaTeX / Word 模板导入**：直接原地改写 `.docx` 标题/正文/列表/三线表（`docx_bridge.py`），100% 保留页眉页脚、自动目录（`<w:sdt>`）、分节符、书签与原生 OMML 公式；提供 `锁定规范` + `全篇排版` + 语义角色选择器 + 软保护段双击确认解锁；支持导入官方 `.docx` 模板或期刊 LaTeX 模板（`.tex/.cls/.zip`），并配有双虚线拖放分区（编辑区 vs 格式模板区）、文件夹拖入与空白处 `Ctrl+V` 粘贴路径打开。
 - **原生 Markdown（`.md`）与 LaTeX（`.tex`）双格式 + 离线高精度公式**：`.tex` 走独立无损行级解析器（`tex-parser.js`），零编译等待直出 `equation/align/gather` 自动编号公式、`booktabs` 三线表、摘要与无扩展名 `\includegraphics`，内置离线 `Temml 0.14.1`（`Cambria Math`）+ `KaTeX 0.16.22` 自动兜底；支持 `XeLaTeX/pdfLaTeX`（强制 `-no-shell-escape`）真 PDF 预览、Microsoft Word / LibreOffice 真分页渲染与 `Pandoc` 一键导出 `.docx`。
 - **纯滚动历史时光机 + 按块局部回退 + 空间配额管理**：AI 或外部修改前自动拍快照备份至 `~/.md-word-preview/history/`，并发编辑自动触发 `baseHash` 409 校验与整行锚定三方合并，主对话与外部更新实时同步历史徽章；在「与当前文件对比」中支持对任意差异块点击 `↩ 仅还原这一处`（不波及同文档其他手改段落），并支持单条手动删除、一键清理旧版及自定义保留条数与空间上限。
-- **原生打包开箱即用**：Antigravity 插件已原生内置 `mcp_config.json`（自动配置 `NODE_USE_ENV_PROXY=0`）、`sidecars/word-preview/mcp` 与 `rules/AGENTS.md`（段内提案优先协作规范），一行同步或解压 Release zip 即可同时拥有侧栏 UI + 14 项 MCP 工具 + 协作规则；外挂插图/段落标签独立存储于 `~/.md-word-preview/`（跨进程文件锁），绝不污染论文源码。
+- **原生打包开箱即用**：Antigravity 插件已原生内置 `mcp_config.json`（自动配置 `NODE_USE_ENV_PROXY=0`）、`sidecars/word-preview/mcp` 与 `rules/AGENTS.md`（段内提案优先协作规范），一行同步或解压 Release zip 即可同时拥有侧栏 UI + 16 项 MCP 工具（含 `dismiss_proposal` / `clear_stale_proposals` 失效锚点联动清理）+ 协作规则；外挂插图/段落标签独立存储于 `~/.md-word-preview/`（跨进程文件锁），绝不污染论文源码。
 
 ### 架构总览
 ```text
@@ -71,7 +71,7 @@ paper-pane/ (package: md-word-preview)
 │   ├── lib/                   # bridge · env · figure-tags · block-tags · bookmarks · proposals · history · agent-models · runtime-registry
 │   ├── engine/                # docx_bridge.py (OOXML 手术刀) · latex_template.py · render_word.py · format_builder.py
 │   └── public/                # Modern Studio 纸面编辑器 · 双边缘极简刻度条 · 统一段内审阅 · 按块回退时光机 · 交互式引导 · 离线 Temml/KaTeX
-├── mcp/server.mjs             # 零依赖标准 stdio MCP（14 项工具：预览联动 / 图段标签 / 统一段内提案 / 改前快照 / .docx 手术刀改写）
+├── mcp/server.mjs             # 零依赖标准 stdio MCP（16 项工具：预览联动 / 图段标签 / 统一段内提案与失效锚点清理 / 改前快照 / .docx 手术刀改写）
 ├── adapters/
 │   ├── vscode-ext/            # 1 个 .vsix 通吃 VS Code / Cursor / Windsurf / Trae
 │   ├── cli-app/               # 零 Electron 系统 Edge/Chrome --app 无边框伴侣窗
@@ -129,7 +129,7 @@ paper-pane/ (package: md-word-preview)
    ```bash
    node adapters/agy-plugin/sync-to-agy.mjs --apply
    ```
-   - 插件包已原生内置 `sidecars/word-preview/mcp`、`mcp_config.json`（自动配置 `NODE_USE_ENV_PROXY=0`）与 `rules/AGENTS.md`（段内提案优先协作规范），同步或解压后即可直接拥有侧栏 UI + 14 项 MCP 工具 + 协作规则。
+   - 插件包已原生内置 `sidecars/word-preview/mcp`、`mcp_config.json`（自动配置 `NODE_USE_ENV_PROXY=0`）与 `rules/AGENTS.md`（段内提案优先协作规范），同步或解压后即可直接拥有侧栏 UI + 16 项 MCP 工具 + 协作规则。
 
 4. **Alma（官方工具插件 / Skill-first + 右侧内置 Browser 侧栏）**：
    - **方式 A（Alma 插件包）**：将 `adapters/alma-plugin/`（除 `registry-entry.json` 外）复制到 Alma 全局插件目录 `~/.config/alma/plugins/paper-pane`（Windows/macOS/Linux 统一为该路径），在插件设置里填好 `paperPane.repoPath`（或保持本地 PaperPane 服务运行），重启或刷新插件后即获 10 项原生工具；
@@ -162,7 +162,7 @@ A local-first **Markdown (`.md`), LaTeX (`.tex`), and Word (`.docx`)** live pape
 - **Unified Inline Proposals (Main Chat & 1-to-1 Subagents) + Live Model Picker**: Whether edits come from main chat or parallel 1-to-1 subagents, `submit_revision_proposal` stages a unified single-card red-green diff or side-by-side image comparison directly under the target block (one primary `✓ 采纳修改` button + three subtle actions: dismiss, request revision, or discuss in main chat). Live-fetch available host models (`agentapi`, `vscode.lm`, Codex config) or enter a custom model ID right from the top bar and right edge.
 - **Surgical OOXML Word (`.docx`) Editing & Template Import**: Edit `.docx` headings, paragraphs, lists, and tables in-place (`core/engine/docx_bridge.py`) while 100% preserving headers, footers, TOC (`<w:sdt>`), section breaks, bookmarks, and native OMML equations. Includes format lock, one-click full-document formatting, semantic role picker, double-click unlock for soft-protected blocks, dual-zone dashed drag-and-drop (Edit vs. Format Template), folder drag-in, blank-area `Ctrl+V` path open, and direct `.docx` / journal LaTeX (`.tex`/`.cls`/`.zip`) template import.
 - **Scrollable History Time Machine with Per-Hunk Partial Revert & Retention Quota**: Auto-snapshots before external/AI edits, performs 409 conflict-safe line-anchored three-way merges, and live-syncs the history badge on external updates. Revert any individual diff hunk with one click (`↩ 仅还原这一处`) without touching other manual edits, delete single entries, prune old snapshots, and configure count/size retention caps.
-- **Out-of-the-Box Bundled Packaging & 14-Tool MCP**: The Antigravity plugin ships with embedded `sidecars/word-preview/mcp`, `mcp_config.json` (preconfigured with `NODE_USE_ENV_PROXY=0`), and `rules/AGENTS.md` (inline-proposal-first workflow) — one sync or zip extract gives you the sidebar UI, all 14 stdio MCP tools, and collaboration rules immediately.
+- **Out-of-the-Box Bundled Packaging & 16-Tool MCP**: The Antigravity plugin ships with embedded `sidecars/word-preview/mcp`, `mcp_config.json` (preconfigured with `NODE_USE_ENV_PROXY=0`), and `rules/AGENTS.md` (inline-proposal-first workflow) — one sync or zip extract gives you the sidebar UI, all 16 stdio MCP tools (including `dismiss_proposal` and `clear_stale_proposals` for stale-anchor & orphan-tag sync), and collaboration rules immediately.
 
 ### Requirements
 - **Paper Edit Mode (offline Temml `Cambria Math` + KaTeX fallback, visual A4 pagination, auto-save, bookmarks, figure & paragraph tags, MCP)**: **Node.js ≥ 18.17** only (zero npm runtime deps, zero Python/Office needed; building `.vsix` from source uses Python `zipfile`).
@@ -192,7 +192,7 @@ A local-first **Markdown (`.md`), LaTeX (`.tex`), and Word (`.docx`)** live pape
 2. **OpenAI Codex (In-App Browser Side Pane + MCP)**:
    Register `mcp/server.mjs` in `~/.codex/config.toml` with `MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW = "1"` (see config snippet above) and optionally copy `adapters/codex-skill/SKILL.md` to `~/.codex/skills/md-word-preview/SKILL.md`, or run `node core/server.mjs --port 3789` and open `http://127.0.0.1:3789` in Codex's right-side Browser pane.
 3. **Antigravity (Native Side-Pane Plugin with Bundled MCP & Rules)**:
-   Unzip `md-word-preview-agy-plugin.zip` into `~/.gemini/config/plugins/` or run `node adapters/agy-plugin/sync-to-agy.mjs --apply`. The bundle natively ships `sidecars/word-preview/mcp`, `mcp_config.json` (`NODE_USE_ENV_PROXY=0`), and `rules/AGENTS.md`, enabling the sidebar UI, 14 MCP tools, and inline-proposal workflow out of the box.
+   Unzip `md-word-preview-agy-plugin.zip` into `~/.gemini/config/plugins/` or run `node adapters/agy-plugin/sync-to-agy.mjs --apply`. The bundle natively ships `sidecars/word-preview/mcp`, `mcp_config.json` (`NODE_USE_ENV_PROXY=0`), and `rules/AGENTS.md`, enabling the sidebar UI, 16 MCP tools, and inline-proposal workflow out of the box.
 4. **Alma (Marketplace Tool Plugin or MCP + Skill + Built-in Browser Side Pane)**: Copy `adapters/alma-plugin/` into Alma's global plugins folder (`~/.config/alma/plugins/paper-pane` across Windows, macOS, and Linux) for 10 zero-dep native tools (with auto-discovery via `runtime.json` and on-demand local server start), or register `mcp/server.mjs` (`MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW = "1"`) + `adapters/alma-skill/SKILL.md` and open PaperPane inside Alma's `Artifacts → Browser` side pane.
 5. **Standalone Frameless Companion**: `node adapters/cli-app/index.mjs path/to/chapter.md`
 

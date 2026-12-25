@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -317,6 +318,7 @@ def verify_tags_mcp_and_editing(cdp: CDP, data_dir: Path, work_dir: Path, base_u
             "list_block_tags", "update_block_tag", "create_snapshot", "list_history",
             "read_docx_blocks", "patch_docx_block", "apply_format_spec_to_docx",
             "list_revision_queue", "submit_revision_proposal", "list_proposals", "reply_proposal_feedback",
+            "dismiss_proposal", "clear_stale_proposals",
         }, tnames
 
         list_r = mcp.call("tools/call", {"name": "list_figure_tags", "arguments": {"file_path": str(scratch_md)}})
@@ -813,6 +815,54 @@ def verify_close_dark_drop_and_review(cdp: CDP, work_dir: Path, base_url: str):
     cdp.eval("document.querySelector('#paperSheet .prop-review-card .prop-btn-dismiss').click()")
     wait_for(cdp, "document.getElementById('reviewBadge').classList.contains('hidden')")
     assert "由审阅队列原子采纳" in scratch_md.read_text(encoding="utf-8")
+
+    # Stage L: Stale anchor detection & 1-click clear stale proposals + orphan review tags
+    stale_req = urllib.request.Request(
+        f"{base_url}/api/proposals/submit",
+        data=json.dumps({
+            "mdPath": str(scratch_md), "targetKind": "block",
+            "baseText": "这段早已被重编替换的失效锚点原文。",
+            "proposedText": "候选修改（对应原文已不存在）。",
+            "rationale": "E2E 失效锚点一键清理验证",
+            "workerLabel": "Subagent-Stale", "ticketId": "S1",
+        }).encode("utf-8"),
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    with urllib.request.urlopen(stale_req, timeout=15) as resp:
+        stale_sub = json.loads(resp.read().decode("utf-8"))
+    assert stale_sub["ok"], stale_sub
+
+    wait_for(
+        cdp,
+        "Boolean(document.getElementById('btnRailClearStale'))"
+        " && !document.getElementById('btnRailClearStale').classList.contains('hidden')"
+        " && document.querySelectorAll('#reviewRail .rr-row-stale').length === 1"
+        " && document.querySelector('#reviewRail .rr-row-stale .rr-badge-stale').textContent.trim() === '失效'"
+        " && document.querySelector('#reviewRail .rr-stale-text').textContent.includes('1 处失效锚点')",
+    )
+    cdp.eval("if (!document.getElementById('reviewRail').classList.contains('is-open')) document.querySelector('#reviewRail .rr-ticks').click()")
+    wait_for(cdp, "document.getElementById('reviewRail').classList.contains('is-open')")
+    cdp.eval("document.querySelector('#reviewRail .rr-row-stale').click()")
+    wait_for(
+        cdp,
+        "document.getElementById('reviewRail').classList.contains('is-open')"
+        " && document.getElementById('toast').textContent.includes('清理失效锚点')",
+    )
+    cdp.eval("document.getElementById('btnRailClearStale').click()")
+    wait_for(
+        cdp,
+        "document.getElementById('btnRailClearStale').classList.contains('hidden')"
+        " && document.querySelectorAll('#reviewRail .rr-row-stale').length === 0"
+        " && document.getElementById('reviewBadge').classList.contains('hidden')",
+    )
+    q_file = urllib.parse.quote(str(scratch_md), safe="")
+    with urllib.request.urlopen(f"{base_url}/api/proposals?file={q_file}&status=pending_review", timeout=10) as resp:
+        rem_props = json.loads(resp.read().decode("utf-8"))
+    with urllib.request.urlopen(f"{base_url}/api/block-tags?file={q_file}&status=review", timeout=10) as resp:
+        rem_tags = json.loads(resp.read().decode("utf-8"))
+    assert len(rem_props.get("items", [])) == 0, f"Stale pending proposals not cleared: {rem_props}"
+    assert len(rem_tags.get("items", [])) == 0, f"Orphan review block tags not cleared: {rem_tags}"
+    cdp.eval("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))")
     print("CLOSE_DARK_DROP_REVIEW_E2E_PASSED")
 
 

@@ -696,6 +696,7 @@
       paperEditor.syncFromSource(restoreEol($('mdEditor').value), { nextPath: state.filePath, preset: getActivePreset() });
       updateMeta();
     }
+    if (reviewQueue && reviewQueue.refreshStaleState) reviewQueue.refreshStaleState();
     if (mode === 'paper' && outlineRail) {
       if (state.filePath) outlineRail.refresh();
       else outlineRail.clear();
@@ -1188,6 +1189,7 @@
           nextPath: targetPath, preset: getActivePreset(),
           reopenBodyIndex: req.reopenNext ? (req.bodyIndex + 1) : -1,
         });
+        if (reviewQueue && reviewQueue.refreshStaleState) reviewQueue.refreshStaleState();
         loadFigureTagsForFile(targetPath, mySeq).catch(() => {});
         loadBlockTagsForFile(targetPath, mySeq).catch(() => {});
         if (outlineRail) outlineRail.refresh();
@@ -1311,6 +1313,7 @@
       if (historyPanel && res.historyCount !== undefined) historyPanel.updateBadge(res.historyCount);
       if (paperEditor && res.docx) {
         paperEditor.syncFromDocx(res.docx, { nextPath: state.filePath, preset: getActivePreset(), highlightChanges: true });
+        if (reviewQueue && reviewQueue.refreshStaleState) reviewQueue.refreshStaleState();
         if (outlineRail) outlineRail.refresh();
       }
       updateMeta();
@@ -1574,6 +1577,7 @@
           $('mdEditor').value = f.content || '';
           if (paperEditor && f.docx) {
             paperEditor.syncFromDocx(f.docx, { nextPath: state.filePath, preset: getActivePreset(), highlightChanges: true });
+            if (reviewQueue && reviewQueue.refreshStaleState) reviewQueue.refreshStaleState();
           }
           loadFigureTagsForFile(state.filePath, mySeq).catch(() => {});
           loadBlockTagsForFile(state.filePath, mySeq).catch(() => {});
@@ -1605,9 +1609,11 @@
           if (paperEditor) {
             if (f.docKind === 'docx' && f.docx) {
               paperEditor.syncFromDocx(f.docx, { nextPath: state.filePath, preset: getActivePreset(), highlightChanges: true });
+              if (reviewQueue && reviewQueue.refreshStaleState) reviewQueue.refreshStaleState();
             } else {
               paperEditor.syncFromSource(f.content, { nextPath: state.filePath, preset: getActivePreset(), highlightChanges: true });
               paperEditor.refreshImages();
+              if (reviewQueue && reviewQueue.refreshStaleState) reviewQueue.refreshStaleState();
               if (editSnap && paperEditor.reopenBlockWithDraft) {
                 paperEditor.reopenBlockWithDraft({
                   idx: editSnap.idx,
@@ -1712,6 +1718,7 @@
               else clearTimeout(autoSaveTimer);
             }
             if (outlineRail) outlineRail.refresh();
+            if (reviewQueue && reviewQueue.refreshStaleState) reviewQueue.refreshStaleState();
             updateMeta();
             if (inFlightFallbackWarn) toast('AI 调整了文档结构：您的最新输入已保底保存/复制到剪贴板', true);
             else toast(m.hadLocalChanges ? '已同步 AI 更新并自动保留您正在编辑的内容' : '已自动同步 AI / 外部最新修改');
@@ -3060,6 +3067,66 @@
     });
   }
 
+  async function clearStaleProposalsForCurrentFile({ clearAllPending = false, clearOrphanTags = true } = {}) {
+    if (!state.filePath) return null;
+    const seq = fileSessionSeq;
+    const targetPath = state.filePath;
+    return runSerializedProposalOp(async () => {
+      if (seq !== fileSessionSeq || !isSameFilePath(targetPath, state.filePath)) return null;
+      try {
+        const res = await api('/api/proposals/clear-stale', {
+          method: 'POST',
+          body: {
+            path: targetPath,
+            clearAllPending: Boolean(clearAllPending),
+            clearOrphanTags: Boolean(clearOrphanTags),
+          },
+        });
+        if (seq !== fileSessionSeq || !isSameFilePath(targetPath, state.filePath)) return res;
+        if (res && res.tagsStamp) state.tagsStamp = res.tagsStamp;
+        await Promise.all([
+          loadProposalsForFile(targetPath, seq).catch(() => {}),
+          loadBlockTagsForFile(targetPath, seq).catch(() => {}),
+          loadFigureTagsForFile(targetPath, seq).catch(() => {}),
+        ]);
+        if (seq !== fileSessionSeq || !isSameFilePath(targetPath, state.filePath)) return res;
+        if (reviewQueue && typeof reviewQueue.refreshStaleState === 'function') {
+          reviewQueue.refreshStaleState();
+        }
+        const countVal = (v) => (Array.isArray(v) ? v.length : (typeof v === 'number' && Number.isFinite(v) ? v : null));
+        const clearedCount = countVal(res && res.clearedCount)
+          ?? countVal(res && res.clearedProposals)
+          ?? countVal(res && res.clearedIds)
+          ?? 0;
+        let tagCount = countVal(res && res.clearedTagCount)
+          ?? countVal(res && res.clearedOrphanTagCount)
+          ?? countVal(res && res.clearedTagsCount)
+          ?? countVal(res && res.orphanTagCount)
+          ?? countVal(res && res.clearedOrphanTags)
+          ?? countVal(res && res.clearedTags);
+        if (tagCount === null && res && res.clearedOrphanTags && typeof res.clearedOrphanTags === 'object' && !Array.isArray(res.clearedOrphanTags)) {
+          const o = res.clearedOrphanTags;
+          tagCount = countVal(o.total)
+            ?? ((countVal(o.blocks) ?? countVal(o.blockTags) ?? 0) + (countVal(o.figures) ?? countVal(o.figureTags) ?? 0));
+        }
+        if (tagCount === null) {
+          const blkN = countVal(res && res.clearedBlockTagCount) ?? countVal(res && res.clearedBlockTags) ?? 0;
+          const figN = countVal(res && res.clearedFigureTagCount) ?? countVal(res && res.clearedFigureTags) ?? 0;
+          tagCount = blkN + figN;
+        }
+        if (clearedCount === 0 && tagCount === 0) {
+          toast('当前文档没有失效锚点');
+        } else {
+          toast(`已清理 ${clearedCount} 条失效提案与 ${tagCount} 个孤儿标签`);
+        }
+        return res;
+      } catch (err) {
+        toast(`清理失效锚点失败: ${err.message}`, true);
+        return null;
+      }
+    });
+  }
+
   async function copySingleToMainChat(prop) {
     if (!prop) return;
     const lines = [
@@ -3317,6 +3384,7 @@
           $('mdEditor').value = nextText;
           state.dirty = true;
           updateMeta();
+          if (reviewQueue && reviewQueue.refreshStaleState) reviewQueue.refreshStaleState();
           if (meta && meta.immediateSave) {
             saveShadowDraft(nextText);
             saveFile({ silent: true, keepEditing: false }).catch(() => {});
@@ -3359,6 +3427,7 @@
         paperWrapEl: $('paperWrap'),
         stepperEl: $('reviewStepper'),
         sheetEl: $('paperSheet'),
+        isPaperMode: () => state.mode === 'paper',
         fetchBlobUrl: fetchPaperAssetUrl,
         getDispatchMode,
         setDispatchMode,
@@ -3368,9 +3437,18 @@
         onJump: (p) => {
           if (state.mode !== 'paper') setMode('paper');
           if (paperEditor && paperEditor.scrollToProposal) {
-            if (!paperEditor.scrollToProposal(p)) toast('未在当前视图找到该锚点，可能原文已被编辑', true);
+            if (!paperEditor.scrollToProposal(p)) {
+              if (reviewQueue && typeof reviewQueue.refreshStaleState === 'function') {
+                reviewQueue.refreshStaleState();
+              }
+              if (reviewQueue && typeof reviewQueue.togglePopover === 'function') {
+                reviewQueue.togglePopover(true);
+              }
+              toast('未在当前视图找到该锚点（原文可能已重编），可点右侧审阅栏「🧹 清理失效锚点」一键清理', true);
+            }
           }
         },
+        onClearStale: () => clearStaleProposalsForCurrentFile(),
         onJumpTag: (tag) => {
           if (state.mode !== 'paper') setMode('paper');
           if (paperEditor && paperEditor.scrollToTag) paperEditor.scrollToTag(tag);
@@ -3426,6 +3504,7 @@
             }
           }
           if (outlineRail) outlineRail.refresh();
+          if (reviewQueue && reviewQueue.refreshStaleState) reviewQueue.refreshStaleState();
           updateMeta();
           if (state.mode === 'preview') renderPreview(false);
         },

@@ -1514,6 +1514,230 @@ async function testProgressBookmarkAndDocxOmmlCopyPaste(root) {
   console.log('PASS [16] Progress bookmark API (tagsStamp) + .docx OMML-to-LaTeX & extraOmmls subtree-injection / limit guards');
 }
 
+async function testProposalSupersedeDismissAndClearStale(root) {
+  const py = detectPython();
+  const dataDir = join(root, 'stale_data');
+  const workDir = join(root, 'stale_work');
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(workDir, { recursive: true });
+  const mdPath = join(workDir, 'stale_ch.md');
+  const figKeep = join(workDir, 'fig_keep.png');
+  const figDrop = join(workDir, 'fig_drop.png');
+  const candImg = join(workDir, 'cand_img.png');
+  writeFileSync(figKeep, PNG_1X1);
+  writeFileSync(figDrop, PNG_1X1);
+  writeFileSync(candImg, Buffer.concat([PNG_1X1, Buffer.from('STAGED_IMG')]));
+  writeFileSync(mdPath, '# 清理测试\n\n段落一待撤销无备注。\n\n段落二带手写备注。\n\n段落A将被外部重写。\n\n段落B保持原文不变。\n\n![保留图](fig_keep.png)\n\n![待删图](fig_drop.png)\n', 'utf8');
+
+  const srv = await startServer({ port: 0, dataDir, token: 'stale_tok_17', registerRuntime: true });
+  const hdr = { 'X-Sidecar-Token': srv.token, 'Content-Type': 'application/json' };
+  const callMcp = async (name, argsObj) => {
+    const out = await runMcpRaw(dataDir, [
+      JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: argsObj } }) + '\n',
+    ]);
+    assert.equal(out.code, 0, out.stderr);
+    const rpc = JSON.parse(out.stdout.trim().split(/\r?\n/)[0]);
+    assert.equal(rpc.result.isError, false, JSON.stringify(rpc));
+    return JSON.parse(rpc.result.content[0].text);
+  };
+  try {
+    // 1. Verify 16 MCP tools + dismiss_proposal & clear_stale_proposals + .docx ⟦公式k⟧ guard
+    const listOut = await runMcpRaw(dataDir, [JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) + '\n']);
+    const tools = JSON.parse(listOut.stdout.trim()).result.tools;
+    assert.equal(tools.length, 16, `Expected 16 MCP tools, got ${tools.length}`);
+    assert.ok(tools.some((t) => t.name === 'dismiss_proposal') && tools.some((t) => t.name === 'clear_stale_proposals'));
+    const subTool = tools.find((t) => t.name === 'submit_revision_proposal');
+    assert.ok(subTool.description.includes('⟦公式k⟧') && subTool.description.includes('主对话'), subTool.description);
+
+    // 2. MCP dismiss_proposal: live sync + clear empty-note review tag + restore noted review tag to todo + unlink staged image
+    const p1 = await callMcp('submit_revision_proposal', {
+      file_path: mdPath, target_kind: 'block', base_text: '段落一待撤销无备注。',
+      proposed_text: '段落一新版。', rationale: '测试撤销', worker_label: '主对话',
+    });
+    const t2Pre = await (await fetch(`${srv.url}/api/block-tags`, {
+      method: 'POST', headers: hdr,
+      body: JSON.stringify({ mdPath, rawText: '段落二带手写备注。', status: 'todo', note: '保留我的手写批注' }),
+    })).json();
+    const p2 = await callMcp('submit_revision_proposal', {
+      file_path: mdPath, target_kind: 'block', anchor: t2Pre.tag.anchor,
+      base_text: '段落二带手写备注。', proposed_text: '段落二新版。', rationale: '测试回退todo', worker_label: '主对话',
+    });
+    const pFigDis = await callMcp('submit_revision_proposal', {
+      file_path: mdPath, target_kind: 'figure', rel_src: 'fig_keep.png',
+      proposed_image_path: candImg, rationale: '测试插图撤销', worker_label: '主对话',
+    });
+    const stagedFile1 = join(srv.bridge.paths.stagedAssetsDir, pFigDis.proposal.stagedImageName);
+    assert.ok(existsSync(stagedFile1), 'Staged figure must exist before dismiss');
+
+    const d1 = await callMcp('dismiss_proposal', { proposal_id: p1.proposal.id });
+    const d2 = await callMcp('dismiss_proposal', { proposal_id: p2.proposal.id });
+    const dFig = await callMcp('dismiss_proposal', { proposal_id: pFigDis.proposal.id });
+    assert.equal(d1.syncedLive && d1.proposal.status === 'dismissed', true, JSON.stringify(d1));
+    assert.equal(d2.syncedLive && d2.proposal.status === 'dismissed', true, JSON.stringify(d2));
+    assert.equal(dFig.syncedLive && dFig.proposal.stagedImageName === '', true, JSON.stringify(dFig));
+    assert.ok(!existsSync(stagedFile1), 'Dismissed figure staged image must be deleted from disk');
+
+    const blksAfterDis = await (await fetch(`${srv.url}/api/block-tags?file=${encodeURIComponent(mdPath)}`, { headers: hdr })).json();
+    assert.equal(blksAfterDis.byAnchor[p1.proposal.anchor], undefined, 'Empty-note review tag must clear to none on dismiss');
+    assert.equal(blksAfterDis.byAnchor[t2Pre.tag.anchor]?.status, 'todo', 'Noted review tag must revert to todo on dismiss');
+    assert.equal(blksAfterDis.byAnchor[t2Pre.tag.anchor]?.note, '保留我的手写批注');
+
+    // 3. External .md rewrite -> clear_stale_proposals precision cleanup + clear_all_pending & clear_orphan_tags
+    const pA = await callMcp('submit_revision_proposal', {
+      file_path: mdPath, target_kind: 'block', base_text: '段落A将被外部重写。',
+      proposed_text: '段落A提案改法。', rationale: '将失效', worker_label: '主对话',
+    });
+    const pB = await callMcp('submit_revision_proposal', {
+      file_path: mdPath, target_kind: 'block', base_text: '段落B保持原文不变。',
+      proposed_text: '段落B提案改法。', rationale: '应保留', worker_label: '主对话',
+    });
+    const pDropFig = await callMcp('submit_revision_proposal', {
+      file_path: mdPath, target_kind: 'figure', rel_src: 'fig_drop.png',
+      proposed_image_path: candImg, rationale: '待删图提案', worker_label: '主对话',
+    });
+    const stagedDrop = join(srv.bridge.paths.stagedAssetsDir, pDropFig.proposal.stagedImageName);
+    const orphanTodo = await (await fetch(`${srv.url}/api/block-tags`, {
+      method: 'POST', headers: hdr,
+      body: JSON.stringify({ mdPath, rawText: '已消失的孤儿todo段落。', status: 'todo', note: '孤儿待办' }),
+    })).json();
+
+    writeFileSync(mdPath, '# 清理测试\n\n段落一待撤销无备注。\n\n段落二带手写备注。\n\n段落A已由外部彻底改写完成。\n\n段落B保持原文不变。\n\n![保留图](fig_keep.png)\n', 'utf8');
+    const c1 = await callMcp('clear_stale_proposals', { file_path: mdPath });
+    assert.equal(c1.ok && c1.syncedLive, true, JSON.stringify(c1));
+    assert.equal(c1.clearedCount, 2, `Expected 2 stale proposals cleared (pA + fig_drop), got ${JSON.stringify(c1)}`);
+    assert.equal(c1.remainingPending, 1, 'Valid proposal pB must remain pending');
+    assert.ok(!existsSync(stagedDrop), 'Stale figure staged image must be removed');
+    const blksAfterC1 = await (await fetch(`${srv.url}/api/block-tags?file=${encodeURIComponent(mdPath)}`, { headers: hdr })).json();
+    assert.equal(blksAfterC1.byAnchor[pA.proposal.anchor], undefined, 'Stale review tag for pA must be cleared');
+    assert.equal(blksAfterC1.byAnchor[pB.proposal.anchor]?.status, 'review', 'Live proposal pB review tag must stay');
+    assert.equal(blksAfterC1.byAnchor[orphanTodo.tag.anchor]?.status, 'todo', 'Orphan todo tag must remain when clear_orphan_tags=false');
+
+    const c2 = await callMcp('clear_stale_proposals', { file_path: mdPath, clear_all_pending: true, clear_orphan_tags: true });
+    assert.equal(c2.ok && c2.clearedCount === 1 && c2.remainingPending === 0, true, JSON.stringify(c2));
+    const blksAfterC2 = await (await fetch(`${srv.url}/api/block-tags?file=${encodeURIComponent(mdPath)}`, { headers: hdr })).json();
+    assert.equal(blksAfterC2.byAnchor[pB.proposal.anchor], undefined, 'clear_all_pending must clear pB empty-note review tag');
+    assert.equal(blksAfterC2.byAnchor[orphanTodo.tag.anchor], undefined, 'clear_orphan_tags=true must clear orphan todo tag');
+    // 4. .docx superseded old-anchor orphan review cleanup + external .docx edit clear_stale_proposals + proposal-cli
+    if (py.ok) {
+      const docxPath = join(workDir, 'stale_doc.docx');
+      const writeDocx = (p0Text, p1Text) => {
+        const mkPy = [
+          'import sys, zipfile',
+          'W="http://schemas.openxmlformats.org/wordprocessingml/2006/main"; M="http://schemas.openxmlformats.org/officeDocument/2006/math"',
+          'ct="""<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"""',
+          'rels="""<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"""',
+          'p0, p1 = sys.argv[2], sys.argv[3]',
+          'doc=f"""<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{W}" xmlns:m="{M}"><w:body><w:p><w:r><w:t>{p0}</w:t></w:r><m:oMath><m:r><m:t>x=1</m:t></m:r></m:oMath></w:p><w:p><w:r><w:t>{p1}</w:t></w:r></w:p></w:body></w:document>"""',
+          'with zipfile.ZipFile(sys.argv[1], "w") as z: z.writestr("[Content_Types].xml", ct); z.writestr("_rels/.rels", rels); z.writestr("word/document.xml", doc)',
+        ].join('\n');
+        const r = spawnSync(py.command, [...py.prefixArgs, '-c', mkPy, docxPath, p0Text, p1Text], { encoding: 'utf8', windowsHide: true });
+        assert.equal(r.status, 0, r.stderr);
+      };
+      writeDocx('甲段原稿含公式 ', '乙段原稿保持不变。');
+      const dRead = await callMcp('read_docx_blocks', { file_path: docxPath });
+      const b0 = dRead.blocks[0];
+      const b1 = dRead.blocks[1];
+
+      // Submit proposal on body_index=0 with legacy anchor, then supersede on same body_index with real anchor -> old empty-note review tag auto-cleared!
+      const pOld = await callMcp('submit_revision_proposal', {
+        file_path: docxPath, target_kind: 'block', anchor: 'old_anchor_dead01', body_index: b0.bodyIndex,
+        base_text: b0.raw, proposed_text: '旧改法 ⟦公式1⟧', rationale: '初版', worker_label: '主对话',
+      });
+      const pNew = await callMcp('submit_revision_proposal', {
+        file_path: docxPath, target_kind: 'block', body_index: b0.bodyIndex,
+        base_text: b0.raw, proposed_text: '新改法 ⟦公式1⟧', rationale: '新版替代', worker_label: '主对话',
+      });
+      assert.equal(pNew.superseded.length, 1, JSON.stringify(pNew));
+      assert.equal(pNew.superseded[0].id, pOld.proposal.id);
+      const docxBlksAfterSup = await (await fetch(`${srv.url}/api/block-tags?file=${encodeURIComponent(docxPath)}`, { headers: hdr })).json();
+      assert.equal(docxBlksAfterSup.byAnchor['old_anchor_dead01'], undefined, 'Superseded old-anchor empty-note review tag must be auto-cleared');
+      assert.equal(docxBlksAfterSup.byAnchor[pNew.proposal.anchor]?.status, 'review');
+
+      const pDocB1 = await callMcp('submit_revision_proposal', {
+        file_path: docxPath, target_kind: 'block', body_index: b1.bodyIndex,
+        base_text: b1.raw, proposed_text: '乙段润色版。', rationale: '润色乙段', worker_label: '主对话',
+      });
+
+      // Externally rewrite bodyIndex=0 while keeping bodyIndex=1 intact -> clear_stale_proposals clears ONLY b0!
+      writeDocx('甲段已被外部重新编译改写 ', '乙段原稿保持不变。');
+      const dc1 = await callMcp('clear_stale_proposals', { file_path: docxPath });
+      assert.equal(dc1.ok && dc1.syncedLive && dc1.clearedCount === 1 && dc1.remainingPending === 1, true, JSON.stringify(dc1));
+      const docxBlksAfterDc1 = await (await fetch(`${srv.url}/api/block-tags?file=${encodeURIComponent(docxPath)}`, { headers: hdr })).json();
+      assert.equal(docxBlksAfterDc1.byAnchor[pNew.proposal.anchor], undefined, 'Stale .docx b0 review tag must be cleared');
+      assert.equal(docxBlksAfterDc1.byAnchor[pDocB1.proposal.anchor]?.status, 'review', 'Valid .docx b1 review tag must stay');
+
+      // CLI dismiss & clear-stale roundtrip
+      const cliScript = join(REPO, 'core', 'lib', 'proposal-cli.mjs');
+      const runCliAsync = (args) => new Promise((resP) => {
+        const p = spawn(process.execPath, [cliScript, ...args], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+        let stdout = ''; let stderr = '';
+        p.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
+        p.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+        p.on('close', (status) => resP({ status, stdout, stderr }));
+      });
+      const cliDis = await runCliAsync(['dismiss', '--id', pDocB1.proposal.id, '--data-dir', dataDir]);
+      assert.equal(cliDis.status, 0, cliDis.stderr);
+      const cliDisJson = JSON.parse(cliDis.stdout);
+      assert.equal(cliDisJson.ok && cliDisJson.syncedLive && cliDisJson.proposal.status === 'dismissed', true, cliDis.stdout);
+
+      const cliClr = await runCliAsync(['clear-stale', '--file', docxPath, '--all', '--orphan-tags', '--data-dir', dataDir]);
+      assert.equal(cliClr.status, 0, cliClr.stderr);
+      const cliClrJson = JSON.parse(cliClr.stdout);
+      assert.equal(cliClrJson.ok && cliClrJson.syncedLive && cliClrJson.remainingPending === 0, true, cliClr.stdout);
+
+      // I2 regression: body_index-only .docx proposal (anchor=docx_b1) + clear_orphan_tags=true must NOT wipe its review tag
+      const pIdxOnly = await callMcp('submit_revision_proposal', {
+        file_path: docxPath, target_kind: 'block', body_index: b1.bodyIndex,
+        proposed_text: '仅按索引提交的乙段修改。', rationale: 'I2索引保护', worker_label: '主对话',
+      });
+      assert.equal(pIdxOnly.proposal.anchor, `docx_b${b1.bodyIndex}`);
+      const dcI2 = await callMcp('clear_stale_proposals', { file_path: docxPath, clear_orphan_tags: true });
+      assert.equal(dcI2.clearedCount === 0 && dcI2.remainingPending === 1, true, JSON.stringify(dcI2));
+      const docxBlksI2 = await (await fetch(`${srv.url}/api/block-tags?file=${encodeURIComponent(docxPath)}`, { headers: hdr })).json();
+      assert.equal(docxBlksI2.byAnchor[`docx_b${b1.bodyIndex}`]?.status, 'review', 'I2: live docx_b<N> review tag must survive clear_orphan_tags=true');
+    }
+
+    // 5. Audit regressions: I1 (.tex fragment without TEX_SIGNAL_RE keywords), I3 (figure supersede spelling), I4 (search-dir figure)
+    const texFrag = join(workDir, 'frag_only.tex');
+    const texFragPara = 'Pure fragment paragraph without section or begin keywords.';
+    writeFileSync(texFrag, `% leading latex comment\n${texFragPara}\n`, 'utf8');
+    const pTexFrag = await callMcp('submit_revision_proposal', {
+      file_path: texFrag, target_kind: 'block',
+      base_text: texFragPara, proposed_text: 'Refined fragment paragraph.', rationale: 'I1检查', worker_label: '主对话',
+    });
+    const dcI1 = await callMcp('clear_stale_proposals', { file_path: texFrag, clear_orphan_tags: true });
+    assert.equal(dcI1.clearedCount === 0 && dcI1.remainingPending === 1, true, `I1 failed: ${JSON.stringify(dcI1)}`);
+    const fragBlks = await (await fetch(`${srv.url}/api/block-tags?file=${encodeURIComponent(texFrag)}`, { headers: hdr })).json();
+    assert.equal(fragBlks.byAnchor[pTexFrag.proposal.anchor]?.status, 'review', 'I1: live .tex fragment review tag must survive');
+
+    const imgDir = join(workDir, 'images');
+    mkdirSync(imgDir, { recursive: true });
+    writeFileSync(join(imgDir, 'fig1.png'), PNG_1X1);
+    const candFigA = join(workDir, 'cand_a.png');
+    const candFigB = join(workDir, 'cand_b.png');
+    writeFileSync(candFigA, PNG_1X1);
+    writeFileSync(candFigB, PNG_1X1);
+    const texFig = join(workDir, 'fig_search.tex');
+    writeFileSync(texFig, '\\section{Results}\n\\includegraphics{fig1}\n', 'utf8');
+    await callMcp('submit_revision_proposal', {
+      file_path: texFig, target_kind: 'figure', rel_src: 'fig1', proposed_image_path: candFigA, rationale: '初版图', worker_label: '主对话',
+    });
+    const pFigNew = await callMcp('submit_revision_proposal', {
+      file_path: texFig, target_kind: 'figure', rel_src: 'images/fig1.png', proposed_image_path: candFigB, rationale: '新版图', worker_label: '主对话',
+    });
+    assert.equal(pFigNew.superseded.length, 1, 'I3: different relSrc spelling targeting same image must supersede old');
+    const figsAfterSup = await (await fetch(`${srv.url}/api/figure-tags?file=${encodeURIComponent(texFig)}`, { headers: hdr })).json();
+    assert.equal(figsAfterSup.items.some((x) => x.status === 'review'), true, 'I3: superseding with different relSrc must keep new review tag');
+    const dcI4 = await callMcp('clear_stale_proposals', { file_path: texFig, clear_orphan_tags: true });
+    assert.equal(dcI4.clearedCount === 0 && dcI4.remainingPending === 1, true, `I4 failed: ${JSON.stringify(dcI4)}`);
+    const figsAfterI4 = await (await fetch(`${srv.url}/api/figure-tags?file=${encodeURIComponent(texFig)}`, { headers: hdr })).json();
+    assert.equal(figsAfterI4.items.some((x) => x.status === 'review'), true, 'I4: search-dir figure review tag must survive clear_orphan_tags=true');
+  } finally {
+    await srv.close();
+  }
+  console.log('PASS [17] Proposal supersede orphan cleanup + MCP dismiss_proposal + clear_stale_proposals (.md & .docx) + CLI');
+}
+
 async function main() {
   const root = mkdtempSync(join(tmpdir(), 'mdwp-composite-'));
   try {
@@ -1533,6 +1757,7 @@ async function main() {
     await testPartialRevertHistoryGovernanceAndMainChatProposal(root);
     await testAgentModelDiscoveryCustomAndDispatch(root);
     await testProgressBookmarkAndDocxOmmlCopyPaste(root);
+    await testProposalSupersedeDismissAndClearStale(root);
     console.log('ALL_COMPOSITE_SUITE_PASSED!');
   } finally {
     rmSync(root, { recursive: true, force: true });

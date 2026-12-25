@@ -15,7 +15,9 @@ import { CORE_DIR, PUBLIC_DIR, atomicWriteFileSync, isEntrypoint, normalizeConne
 import { assertDocPath, assertTextPath, cleanAssetRelPath, isDocxPath, listFigureTags, resolveFigureAbs, upsertFigureTag } from './lib/figure-tags.mjs';
 import { createHistoryStore, saveHistorySettingsToState } from './lib/history.mjs';
 import {
-  appendProposalFeedback, getProposalById, listProposals, locateAndSpliceTextBlock,
+  appendProposalFeedback, cleanupStaleTagsForDocument, cleanupSupersededTags,
+  cleanupTagAfterProposalRemoved, clearStaleProposals, collectLiveDocxSignatures,
+  collectLiveTextBlockSignatures, getProposalById, listProposals, locateAndSpliceTextBlock,
   markProposalStatus, readStagedImage, rejectProposal, submitProposal,
 } from './lib/proposals.mjs';
 import { clearRuntimeInfo, writeRuntimeInfo } from './lib/runtime-registry.mjs';
@@ -1166,14 +1168,19 @@ export async function startServer(options = {}) {
       }
       const out = submitProposal(bridge.paths.proposalsPath, bridge.paths.stagedAssetsDir, { ...body, mdPath: abs });
       const prop = out.proposal;
+      let figTagsChanged = false;
+      let blkTagsChanged = false;
       if (prop.targetKind === 'figure' && prop.relSrc) {
-        try { upsertFigureTag(bridge.paths.figureTagsPath, { mdPath: abs, relSrc: prop.relSrc, status: 'review' }); } catch {}
-        broadcast('figure-tags-updated', { mdPath: abs, tagsStamp: currentTagsStamp(), ts: Date.now() });
+        try { upsertFigureTag(bridge.paths.figureTagsPath, { mdPath: abs, relSrc: prop.relSrc, status: 'review' }); figTagsChanged = true; } catch {}
       } else if (prop.anchor) {
-        try { upsertBlockTag(bridge.paths.blockTagsPath, { mdPath: abs, anchor: prop.anchor, rawText: prop.baseText || '', status: 'review' }); } catch {}
-        broadcast('block-tags-updated', { mdPath: abs, anchor: prop.anchor, tagsStamp: currentTagsStamp(), ts: Date.now() });
+        try { upsertBlockTag(bridge.paths.blockTagsPath, { mdPath: abs, anchor: prop.anchor, rawText: prop.baseText || '', status: 'review' }); blkTagsChanged = true; } catch {}
       }
+      const supClean = cleanupSupersededTags(bridge.paths, abs, prop, out.superseded);
+      if (supClean.figureChanged) figTagsChanged = true;
+      if (supClean.blockChanged) blkTagsChanged = true;
       const tagsStamp = currentTagsStamp();
+      if (figTagsChanged) broadcast('figure-tags-updated', { mdPath: abs, tagsStamp, ts: Date.now() });
+      if (blkTagsChanged) broadcast('block-tags-updated', { mdPath: abs, anchor: prop.anchor, tagsStamp, ts: Date.now() });
       broadcast('proposals-updated', { mdPath: abs, id: prop.id, status: prop.status, tagsStamp, ts: Date.now() });
       return sendJson(res, 200, { ok: true, tagsStamp, ...out });
     }
@@ -1225,33 +1232,68 @@ export async function startServer(options = {}) {
       const body = await readJson(req);
       const out = markProposalStatus(bridge.paths.proposalsPath, bridge.paths.stagedAssetsDir, body && body.id, 'dismissed');
       const prop = out.proposal;
-      if (prop.targetKind === 'figure' && prop.relSrc) {
-        try {
-          const figList = listFigureTags(bridge.paths.figureTagsPath, { filePath: prop.mdPath });
-          const relKey = cleanAssetRelPath(prop.relSrc).replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
-          let curTag = (figList.byRel && figList.byRel[relKey]) || null;
-          if (!curTag) {
-            try {
-              const targetAbs = resolveFigureAbs(prop.mdPath, prop.relSrc).absPath.replace(/\\/g, '/').toLowerCase();
-              curTag = (figList.items || []).find((it) => it && String(it.absPath || '').replace(/\\/g, '/').toLowerCase() === targetAbs) || null;
-            } catch {}
-          }
-          const nextStatus = (curTag && curTag.status === 'review' && !String(curTag.note || '').trim()) ? 'none' : 'todo';
-          upsertFigureTag(bridge.paths.figureTagsPath, { mdPath: prop.mdPath, relSrc: prop.relSrc, status: nextStatus });
-        } catch {}
-        broadcast('figure-tags-updated', { mdPath: prop.mdPath, tagsStamp: currentTagsStamp(), ts: Date.now() });
-      } else if (prop.anchor) {
-        try {
-          const blkList = listBlockTags(bridge.paths.blockTagsPath, { filePath: prop.mdPath });
-          const curTag = (blkList.byAnchor && blkList.byAnchor[prop.anchor]) || null;
-          const nextStatus = (curTag && curTag.status === 'review' && !String(curTag.note || '').trim()) ? 'none' : 'todo';
-          upsertBlockTag(bridge.paths.blockTagsPath, { mdPath: prop.mdPath, anchor: prop.anchor, status: nextStatus });
-        } catch {}
-        broadcast('block-tags-updated', { mdPath: prop.mdPath, anchor: prop.anchor, tagsStamp: currentTagsStamp(), ts: Date.now() });
-      }
+      const tagCleanup = cleanupTagAfterProposalRemoved(bridge.paths, prop);
       const tagsStamp = currentTagsStamp();
+      if (tagCleanup.changed && tagCleanup.kind === 'figure') {
+        broadcast('figure-tags-updated', { mdPath: prop.mdPath, tagsStamp, ts: Date.now() });
+      } else if (tagCleanup.changed && tagCleanup.kind === 'block') {
+        broadcast('block-tags-updated', { mdPath: prop.mdPath, anchor: prop.anchor, tagsStamp, ts: Date.now() });
+      }
       broadcast('proposals-updated', { mdPath: prop.mdPath, id: prop.id, status: prop.status, tagsStamp, ts: Date.now() });
-      return sendJson(res, 200, { ok: true, tagsStamp, ...out });
+      return sendJson(res, 200, { ok: true, tagsStamp, tagCleanup, ...out });
+    }
+
+    if (method === 'POST' && p === '/api/proposals/clear-stale') {
+      const body = await readJson(req);
+      const rawPath = String((body && (body.path || body.mdPath || body.filePath || body.file_path)) || '').trim();
+      if (!rawPath) return sendJson(res, 400, { ok: false, error: '缺少目标文档路径 path / mdPath' });
+      const abs = assertUserDocPath(rawPath);
+      if (!existsSync(abs) || !statSync(abs).isFile()) return sendJson(res, 404, { ok: false, error: `文档不存在或不是文件: ${abs}` });
+      const clearAllPending = Boolean(body && (body.clearAllPending || body.clear_all_pending));
+      const clearOrphanTags = Boolean(body && (body.clearOrphanTags || body.clear_orphan_tags));
+      return await withDocMutex(abs, async () => {
+        let liveAnchors = null;
+        let liveBaseNorms = null;
+        let liveBodyIndices = null;
+        let liveFigRels = null;
+        if (isDocxPath(abs)) {
+          const parsed = await bridge.runPython('docx_bridge.py', ['parse', abs]);
+          const sig = collectLiveDocxSignatures(parsed);
+          liveAnchors = sig.anchors;
+          liveBaseNorms = sig.baseNorms;
+          liveBodyIndices = sig.bodyIndices;
+          liveFigRels = sig.figRels;
+        } else {
+          const fullText = readFileSync(abs, 'utf8');
+          const sig = collectLiveTextBlockSignatures(fullText, { isTex: extname(abs).toLowerCase() === '.tex' });
+          liveAnchors = sig.anchors;
+          liveBaseNorms = sig.baseNorms;
+          liveFigRels = new Set(extractMarkdownImageRefs(fullText));
+        }
+        const propOut = clearStaleProposals(bridge.paths.proposalsPath, bridge.paths.stagedAssetsDir, {
+          filePath: abs, clearAllPending, liveAnchors, liveBaseNorms, liveBodyIndices, liveFigRels,
+        });
+        const tagOut = cleanupStaleTagsForDocument(bridge.paths, {
+          filePath: abs, liveAnchors, liveFigRels, clearOrphanTags,
+        });
+        const tagsStamp = currentTagsStamp();
+        broadcast('proposals-updated', { mdPath: abs, action: 'clear-stale', clearedCount: propOut.clearedCount, tagsStamp, ts: Date.now() });
+        broadcast('block-tags-updated', { mdPath: abs, tagsStamp, ts: Date.now() });
+        broadcast('figure-tags-updated', { mdPath: abs, tagsStamp, ts: Date.now() });
+        return sendJson(res, 200, {
+          ok: true,
+          path: abs,
+          clearAllPending,
+          clearOrphanTags,
+          ...propOut,
+          clearedBlockTags: tagOut.clearedBlockTags,
+          clearedFigureTags: tagOut.clearedFigureTags,
+          revertedBlockTags: tagOut.revertedBlockTags,
+          revertedFigureTags: tagOut.revertedFigureTags,
+          clearedTagsCount: tagOut.clearedBlockTags.length + tagOut.clearedFigureTags.length,
+          tagsStamp,
+        });
+      });
     }
 
     if (method === 'POST' && p === '/api/proposals/feedback') {

@@ -1,10 +1,15 @@
 #!/usr/bin/env node
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
-import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { dirname, extname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { listBlockTags, upsertBlockTag } from './block-tags.mjs';
+import { createBridge, extractMarkdownImageRefs } from './bridge.mjs';
 import { isEntrypoint, resolveDataDir, resolveDataPaths } from './env.mjs';
-import { assertDocPath, listFigureTags, resolveFigureAbs, upsertFigureTag } from './figure-tags.mjs';
-import { appendProposalFeedback, listProposals, submitProposal } from './proposals.mjs';
+import { assertDocPath, isDocxPath, listFigureTags, resolveFigureAbs, upsertFigureTag } from './figure-tags.mjs';
+import {
+  appendProposalFeedback, cleanupStaleTagsForDocument, cleanupSupersededTags,
+  cleanupTagAfterProposalRemoved, clearStaleProposals, collectLiveDocxSignatures,
+  collectLiveTextBlockSignatures, listProposals, markProposalStatus, submitProposal,
+} from './proposals.mjs';
 import { callInstanceApi, findActiveInstance } from './runtime-registry.mjs';
 
 function assertNoUnsafePath(rawPath) {
@@ -46,7 +51,7 @@ function assertOutsideDataDir(rawPath, dataDir) {
   return abs;
 }
 
-const BOOLEAN_FLAGS = new Set(['all', 'help']);
+const BOOLEAN_FLAGS = new Set(['all', 'orphan-tags', 'help']);
 
 const DIRECT_FLAG_MAP = [
   ['file', 'mdPath'],
@@ -73,15 +78,19 @@ const HELP_TEXT = [
   'PaperPane 非破坏性改稿提案 CLI (proposal-cli.mjs)',
   '',
   '用法:',
-  '  node proposal-cli.mjs <queue|submit|reply|help> [选项]',
+  '  node proposal-cli.mjs <queue|submit|reply|dismiss|clear-stale|help> [选项]',
   '',
   '子命令:',
-  '  queue  [--file <doc>] [--all] [--data-dir <dir>]',
-  '         读取待改标注与待审阅/已打回提案列表',
-  '  submit [直接参数 | --json <json> | --json-file <path> | stdin] [--data-dir <dir>]',
-  '         提交段内或插图暂存提案（不覆写原文件，直接挂在目标段落下方等用户 1 键采纳/打回）',
-  '  reply  --id <proposal_id> --message <text> [--data-dir <dir>]',
-  '         在指定提案卡片下追加 AI 回复或澄清问题',
+  '  queue       [--file <doc>] [--all] [--data-dir <dir>]',
+  '              读取待改标注与待审阅/已打回提案列表',
+  '  submit      [直接参数 | --json <json> | --json-file <path> | stdin] [--data-dir <dir>]',
+  '              提交段内或插图暂存提案（不覆写原文件，直接挂在目标段落下方等用户 1 键采纳/打回）',
+  '  reply       --id <proposal_id> --message <text> [--data-dir <dir>]',
+  '              在指定提案卡片下追加 AI 回复或澄清问题',
+  '  dismiss     --id <proposal_id> [--data-dir <dir>]',
+  '              放弃指定待审阅提案，删除暂存候选图并联动清理孤儿 review 标签',
+  '  clear-stale --file <doc> [--all] [--orphan-tags] [--data-dir <dir>]',
+  '              清理目标文档中已失效的待审阅提案与孤儿标签（--all 清全部 pending；--orphan-tags 连孤儿 todo/doing 一并清理）',
   '',
   'submit 常用选项（可与 --json / --json-file 混用，命令行选项优先）:',
   '  --file / --md-path <path>          目标文档（.md / .tex / .docx）',
@@ -254,7 +263,7 @@ export async function runProposalCli(argv = process.argv.slice(2)) {
     if (active) {
       try {
         const res = await callInstanceApi(active, '/api/proposals/submit', { method: 'POST', body: payload, timeoutMs: 15000 });
-        return { ok: true, syncedLive: true, proposal: res.proposal, pendingCount: res.pendingCount };
+        return { ok: true, syncedLive: true, proposal: res.proposal, pendingCount: res.pendingCount, superseded: res.superseded || [] };
       } catch (err) {
         if (err && (err.isHttpError || err.name === 'AbortError')) throw err;
       }
@@ -266,7 +275,8 @@ export async function runProposalCli(argv = process.argv.slice(2)) {
     } else if (prop.anchor) {
       try { upsertBlockTag(paths.blockTagsPath, { mdPath: mdAbs, anchor: prop.anchor, rawText: prop.baseText || '', status: 'review' }); } catch {}
     }
-    return { ok: true, syncedLive: false, proposal: prop, pendingCount: out.pendingCount };
+    cleanupSupersededTags(paths, mdAbs, prop, out.superseded);
+    return { ok: true, syncedLive: false, proposal: prop, pendingCount: out.pendingCount, superseded: out.superseded || [] };
   }
 
   if (cmd === 'reply') {
@@ -290,7 +300,87 @@ export async function runProposalCli(argv = process.argv.slice(2)) {
     return { ok: true, syncedLive: false, proposal: out.proposal };
   }
 
-  throw new Error('未知子命令。用法: node proposal-cli.mjs <queue|submit|reply|help> [选项]（运行 --help 查看完整示例）');
+  if (cmd === 'dismiss') {
+    const hasFlagId = Object.prototype.hasOwnProperty.call(flags, 'id');
+    const flagId = typeof flags.id === 'string' ? flags.id.trim() : '';
+    const id = hasFlagId ? flagId : String(pos[0] || '').trim();
+    if (!id) throw new Error('dismiss 缺少提案 ID（请使用 --id <proposal_id> 或位置参数）');
+    const active = await findActiveInstance(paths.runtimePath);
+    if (active) {
+      try {
+        const res = await callInstanceApi(active, '/api/proposals/dismiss', { method: 'POST', body: { id }, timeoutMs: 15000 });
+        return { ok: true, syncedLive: true, proposal: res.proposal, tagCleanup: res.tagCleanup || null };
+      } catch (err) {
+        if (err && (err.isHttpError || err.name === 'AbortError')) throw err;
+      }
+    }
+    const out = markProposalStatus(paths.proposalsPath, paths.stagedAssetsDir, id, 'dismissed');
+    const tagCleanup = cleanupTagAfterProposalRemoved(paths, out.proposal);
+    return { ok: true, syncedLive: false, proposal: out.proposal, tagCleanup };
+  }
+
+  if (cmd === 'clear-stale') {
+    const flagFile = typeof flags.file === 'string' ? flags.file : (typeof flags['md-path'] === 'string' ? flags['md-path'] : '');
+    const fp = (flagFile || pos[0] || '').trim();
+    if (!fp) throw new Error('clear-stale 缺少目标文档路径（请使用 --file <path> 或位置参数）');
+    const mdAbs = assertOutsideDataDir(assertDocPath(assertNoUnsafePath(fp)), paths.dataDir);
+    if (!existsSync(mdAbs) || !statSync(mdAbs).isFile()) throw new Error(`找不到目标文档或不是文件: ${mdAbs}`);
+    const clearAllPending = Boolean(flags.all);
+    const clearOrphanTags = Boolean(flags['orphan-tags']);
+    const active = await findActiveInstance(paths.runtimePath);
+    if (active) {
+      try {
+        const res = await callInstanceApi(active, '/api/proposals/clear-stale', {
+          method: 'POST',
+          body: { path: mdAbs, clearAllPending, clearOrphanTags },
+          timeoutMs: 30000,
+        });
+        return { ...res, ok: true, syncedLive: true };
+      } catch (err) {
+        if (err && (err.isHttpError || err.name === 'AbortError')) throw err;
+      }
+    }
+    let liveAnchors = null;
+    let liveBaseNorms = null;
+    let liveBodyIndices = null;
+    let liveFigRels = null;
+    if (isDocxPath(mdAbs)) {
+      const br = createBridge({ dataDir: paths.dataDir });
+      const parsed = await br.runPython('docx_bridge.py', ['parse', mdAbs]);
+      const sig = collectLiveDocxSignatures(parsed);
+      liveAnchors = sig.anchors;
+      liveBaseNorms = sig.baseNorms;
+      liveBodyIndices = sig.bodyIndices;
+      liveFigRels = sig.figRels;
+    } else {
+      const fullText = readFileSync(mdAbs, 'utf8');
+      const sig = collectLiveTextBlockSignatures(fullText, { isTex: extname(mdAbs).toLowerCase() === '.tex' });
+      liveAnchors = sig.anchors;
+      liveBaseNorms = sig.baseNorms;
+      liveFigRels = new Set(extractMarkdownImageRefs(fullText));
+    }
+    const propOut = clearStaleProposals(paths.proposalsPath, paths.stagedAssetsDir, {
+      filePath: mdAbs, clearAllPending, liveAnchors, liveBaseNorms, liveBodyIndices, liveFigRels,
+    });
+    const tagOut = cleanupStaleTagsForDocument(paths, {
+      filePath: mdAbs, liveAnchors, liveFigRels, clearOrphanTags,
+    });
+    return {
+      ok: true,
+      syncedLive: false,
+      path: mdAbs,
+      clearAllPending,
+      clearOrphanTags,
+      ...propOut,
+      clearedBlockTags: tagOut.clearedBlockTags,
+      clearedFigureTags: tagOut.clearedFigureTags,
+      revertedBlockTags: tagOut.revertedBlockTags,
+      revertedFigureTags: tagOut.revertedFigureTags,
+      clearedTagsCount: tagOut.clearedBlockTags.length + tagOut.clearedFigureTags.length,
+    };
+  }
+
+  throw new Error('未知子命令。用法: node proposal-cli.mjs <queue|submit|reply|dismiss|clear-stale|help> [选项]（运行 --help 查看完整示例）');
 }
 
 if (isEntrypoint(import.meta.url)) {

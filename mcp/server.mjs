@@ -1,15 +1,17 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { listBlockTags, upsertBlockTag } from '../core/lib/block-tags.mjs';
-import { createBridge } from '../core/lib/bridge.mjs';
+import { createBridge, extractMarkdownImageRefs } from '../core/lib/bridge.mjs';
 import { isEntrypoint, resolveDataDir, resolveDataPaths } from '../core/lib/env.mjs';
 import { assertDocPath, isDocxPath, listFigureTags, normPathKey, resolveFigureAbs, upsertFigureTag } from '../core/lib/figure-tags.mjs';
 import { createSnapshotAt, listHistoryAt } from '../core/lib/history.mjs';
 import {
-  appendProposalFeedback, listProposals, submitProposal,
+  appendProposalFeedback, cleanupStaleTagsForDocument, cleanupSupersededTags,
+  cleanupTagAfterProposalRemoved, clearStaleProposals, collectLiveDocxSignatures,
+  collectLiveTextBlockSignatures, listProposals, markProposalStatus, submitProposal,
 } from '../core/lib/proposals.mjs';
 import { callInstanceApi, findActiveInstance } from '../core/lib/runtime-registry.mjs';
 
@@ -175,14 +177,14 @@ export const TOOLS = [
   },
   {
     name: 'patch_docx_block',
-    description: 'Surgically edit, insert after, or delete a single block in a local Word (.docx) file without breaking styles, headers, footers, TOC, bookmarks, or equations. Always saves a pre_ai binary snapshot first. Note: when revising/polishing specific paragraphs while PaperPane is open and user review is desired, prefer submit_revision_proposal (with body_index + base_text + proposed_text + worker_label="主对话") instead of writing directly.',
+    description: 'Surgically edit, insert after, or delete a single block in a local Word (.docx) file without breaking styles, headers, footers, TOC, bookmarks, or equations. Always saves a pre_ai binary snapshot first. CRITICAL: For user-requested local paragraph edits/polishing ("改一下 / 修改一下 / 优化这句"), NEVER call patch_docx_block directly — use submit_revision_proposal (with body_index + base_text + proposed_text + worker_label="主对话") instead; call patch_docx_block ONLY when the user explicitly authorizes a direct overwrite.',
     inputSchema: {
       type: 'object',
       properties: {
         file_path: { type: 'string', description: 'Path to the .docx file.' },
         body_index: { type: 'integer', description: 'Exact bodyIndex from read_docx_blocks.' },
         op: { type: 'string', enum: ['update', 'insert_after', 'delete'], description: 'Operation (default: "update").' },
-        text: { type: 'string', description: 'New paragraph text or Markdown pipe-table text.' },
+        text: { type: 'string', description: 'New paragraph text or Markdown pipe-table text. For .docx paragraphs containing inline math placeholders (⟦公式k⟧), strictly preserve the original ⟦公式k⟧ numbers from read_docx_blocks — NEVER renumber from 1.' },
         role: { type: 'string', enum: ['paragraph', 'h1', 'h2', 'h3', 'caption', 'list'], description: 'Optional semantic role to enforce via the selected format spec.' },
         preset_id: { type: 'string', description: 'Optional format preset ID (defaults to active preset when enforce_spec or role is set).' },
         enforce_spec: { type: 'boolean', description: 'Apply the format preset strictly to the edited/inserted block.' },
@@ -217,7 +219,7 @@ export const TOOLS = [
   },
   {
     name: 'submit_revision_proposal',
-    description: 'PREFERRED non-destructive revision workflow for BOTH the Main Agent (主对话) and parallel subagents whenever editing, polishing, or adjusting specific paragraphs or figures while PaperPane is open — even when the user has NOT pre-tagged the paragraph. Stages a proposal into proposals.json WITHOUT overwriting the file (avoiding full-document refreshes that interrupt reading or editing) and immediately displays an in-place word-level red/green Diff + rationale card directly beneath the target paragraph for 1-click Accept / Dismiss / Reject. Main Agent should pass worker_label="主对话" with a clear rationale, plus base_text + proposed_text (anchor is auto-computed for untagged .md/.tex blocks; pass body_index for .docx; pass rel_src + proposed_image_path for figures). Only overwrite the source file directly when the user explicitly requests direct disk writes or full-document rewriting.',
+    description: 'MANDATORY non-destructive revision workflow for BOTH the Main Agent (主对话) and parallel subagents whenever the user asks for local edits ("改一下/优化这句/先改一下看看"), polishing, or adjusting specific paragraphs or figures while PaperPane is open — even when the user has NOT pre-tagged the paragraph. Main Agent MUST call submit_revision_proposal(worker_label="主对话") instead of overwriting the file or calling patch_docx_block directly. Stages a proposal into proposals.json WITHOUT overwriting the file (avoiding full-document refreshes that interrupt reading or editing) and immediately displays an in-place word-level red/green Diff + rationale card directly beneath the target paragraph for 1-click Accept / Dismiss / Reject. CRITICAL FOR .docx INLINE EQUATIONS: when submitting a proposal for a .docx paragraph containing inline math placeholders (⟦公式k⟧), you MUST preserve each placeholder\'s EXACT original index k from base_text (e.g. keep ⟦公式2⟧, ⟦公式5⟧ as-is even if deleting or reordering others) — NEVER renumber sequentially starting from 1, or equations will be mis-mapped! Only overwrite the source file directly when the user explicitly requests direct disk writes or full-document rewriting, and ALWAYS call clear_stale_proposals(file_path) after external recompilation/rewriting.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -228,7 +230,7 @@ export const TOOLS = [
         occurrence: { type: 'integer', description: 'Optional 0-based occurrence index when multiple identical blocks exist and anchor is omitted (used with base_text to compute anchor).' },
         rel_src: { type: 'string', description: 'Image relative path in document (for target_kind="figure").' },
         base_text: { type: 'string', description: 'Verbatim original block text before editing (used to auto-compute anchor when untagged, detect conflicts safely, and render the inline word-level Diff).' },
-        proposed_text: { type: 'string', description: 'Revised block text (for target_kind="block").' },
+        proposed_text: { type: 'string', description: 'Revised block text (for target_kind="block"). For .docx paragraphs containing inline equations, strictly preserve every original ⟦公式k⟧ index from base_text without renumbering from 1.' },
         proposed_image_path: { type: 'string', description: 'Path to newly generated candidate figure image on disk (for target_kind="figure", staged safely outside the original path until accepted).' },
         role: { type: 'string', enum: ['paragraph', 'h1', 'h2', 'h3', 'caption', 'list'], description: 'Optional .docx semantic role.' },
         rationale: { type: 'string', description: 'Clear, concise explanation of what changed and why; rendered directly above the Diff on the in-place review card.' },
@@ -259,6 +261,30 @@ export const TOOLS = [
         message: { type: 'string', description: 'Concise reply or question shown directly on that proposal card.' },
       },
       required: ['proposal_id', 'message'],
+    },
+  },
+  {
+    name: 'dismiss_proposal',
+    description: 'Dismiss a single pending_review proposal (removing any staged candidate image and automatically clearing its orphan review tag to none if empty-note, or restoring it to todo if a user note is present). Syncs live to the running PaperPane sidebar via SSE when active, with safe offline fallback.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        proposal_id: { type: 'string', description: 'Proposal ID (e.g. p_...) to dismiss.' },
+      },
+      required: ['proposal_id'],
+    },
+  },
+  {
+    name: 'clear_stale_proposals',
+    description: 'Clean up stale pending_review proposals and orphan review tags (or all orphan tags when clear_orphan_tags=true) for a .md, .tex, or .docx document. ALWAYS call this after externally rewriting, re-exporting, or recompiling a document so the running PaperPane sidebar refreshes its memory/UI cleanly without stale anchors.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        file_path: { type: 'string', description: 'Path to the .md, .tex, or .docx document to clean up.' },
+        clear_all_pending: { type: 'boolean', description: 'When true, dismiss ALL pending_review proposals for this document unconditionally (default: false, only dismisses proposals whose anchor/text/figure no longer matches the current document).' },
+        clear_orphan_tags: { type: 'boolean', description: 'When true, also clear any orphan block/figure tags (todo/doing/review) whose anchor or figure no longer exists in the document (default: false; orphan review tags without remaining pending proposals are always cleared).' },
+      },
+      required: ['file_path'],
     },
   },
 ];
@@ -662,7 +688,7 @@ async function handleSubmitRevisionProposal(args = {}) {
   if (active) {
     try {
       const res = await callInstanceApi(active, '/api/proposals/submit', { method: 'POST', body: payload, timeoutMs: 15000 });
-      return { ok: true, syncedLive: true, proposal: res.proposal, pendingCount: res.pendingCount };
+      return { ok: true, syncedLive: true, proposal: res.proposal, pendingCount: res.pendingCount, superseded: res.superseded || [] };
     } catch (err) {
       if (err && (err.isHttpError || err.name === 'AbortError')) throw err;
     }
@@ -674,7 +700,8 @@ async function handleSubmitRevisionProposal(args = {}) {
   } else if (prop.anchor) {
     try { upsertBlockTag(paths.blockTagsPath, { mdPath: abs, anchor: prop.anchor, rawText: prop.baseText || '', status: 'review' }); } catch {}
   }
-  return { ok: true, syncedLive: false, proposal: prop, pendingCount: out.pendingCount };
+  cleanupSupersededTags(paths, abs, prop, out.superseded);
+  return { ok: true, syncedLive: false, proposal: prop, pendingCount: out.pendingCount, superseded: out.superseded || [] };
 }
 
 async function handleListProposals(args = {}) {
@@ -701,6 +728,83 @@ async function handleReplyProposalFeedback(args = {}) {
   return { ok: true, syncedLive: false, proposal: out.proposal };
 }
 
+async function handleDismissProposal(args = {}) {
+  const paths = getDataPaths();
+  const id = String(args.proposal_id || '').trim();
+  if (!id) throw new Error('缺少 proposal_id 参数');
+  const active = await findActiveInstance(paths.runtimePath);
+  if (active) {
+    try {
+      const res = await callInstanceApi(active, '/api/proposals/dismiss', { method: 'POST', body: { id }, timeoutMs: 15000 });
+      return { ok: true, syncedLive: true, proposal: res.proposal, tagCleanup: res.tagCleanup || null };
+    } catch (err) {
+      if (err && (err.isHttpError || err.name === 'AbortError')) throw err;
+    }
+  }
+  const out = markProposalStatus(paths.proposalsPath, paths.stagedAssetsDir, id, 'dismissed');
+  const tagCleanup = cleanupTagAfterProposalRemoved(paths, out.proposal);
+  return { ok: true, syncedLive: false, proposal: out.proposal, tagCleanup };
+}
+
+async function handleClearStaleProposals(args = {}) {
+  const paths = getDataPaths();
+  const abs = assertSafeDocPath(args.file_path, paths.dataDir);
+  if (!existsSync(abs) || !statSync(abs).isFile()) throw new Error(`找不到目标文档或不是文件: ${abs}`);
+  const clearAllPending = Boolean(args.clear_all_pending);
+  const clearOrphanTags = Boolean(args.clear_orphan_tags);
+  const active = await findActiveInstance(paths.runtimePath);
+  if (active) {
+    try {
+      const res = await callInstanceApi(active, '/api/proposals/clear-stale', {
+        method: 'POST',
+        body: { path: abs, clearAllPending, clearOrphanTags },
+        timeoutMs: 30000,
+      });
+      return { ...res, ok: true, syncedLive: true };
+    } catch (err) {
+      if (err && (err.isHttpError || err.name === 'AbortError')) throw err;
+    }
+  }
+  let liveAnchors = null;
+  let liveBaseNorms = null;
+  let liveBodyIndices = null;
+  let liveFigRels = null;
+  if (isDocxPath(abs)) {
+    const br = createBridge({ dataDir: paths.dataDir });
+    const parsed = await br.runPython('docx_bridge.py', ['parse', abs]);
+    const sig = collectLiveDocxSignatures(parsed);
+    liveAnchors = sig.anchors;
+    liveBaseNorms = sig.baseNorms;
+    liveBodyIndices = sig.bodyIndices;
+    liveFigRels = sig.figRels;
+  } else {
+    const fullText = readFileSync(abs, 'utf8');
+    const sig = collectLiveTextBlockSignatures(fullText, { isTex: extname(abs).toLowerCase() === '.tex' });
+    liveAnchors = sig.anchors;
+    liveBaseNorms = sig.baseNorms;
+    liveFigRels = new Set(extractMarkdownImageRefs(fullText));
+  }
+  const propOut = clearStaleProposals(paths.proposalsPath, paths.stagedAssetsDir, {
+    filePath: abs, clearAllPending, liveAnchors, liveBaseNorms, liveBodyIndices, liveFigRels,
+  });
+  const tagOut = cleanupStaleTagsForDocument(paths, {
+    filePath: abs, liveAnchors, liveFigRels, clearOrphanTags,
+  });
+  return {
+    ok: true,
+    syncedLive: false,
+    path: abs,
+    clearAllPending,
+    clearOrphanTags,
+    ...propOut,
+    clearedBlockTags: tagOut.clearedBlockTags,
+    clearedFigureTags: tagOut.clearedFigureTags,
+    revertedBlockTags: tagOut.revertedBlockTags,
+    revertedFigureTags: tagOut.revertedFigureTags,
+    clearedTagsCount: tagOut.clearedBlockTags.length + tagOut.clearedFigureTags.length,
+  };
+}
+
 export async function executeTool(name, args = {}) {
   if (name === 'open_in_preview') return handleOpenInPreview(args);
   if (name === 'list_figure_tags') return handleListFigureTags(args);
@@ -716,6 +820,8 @@ export async function executeTool(name, args = {}) {
   if (name === 'submit_revision_proposal') return handleSubmitRevisionProposal(args);
   if (name === 'list_proposals') return handleListProposals(args);
   if (name === 'reply_proposal_feedback') return handleReplyProposalFeedback(args);
+  if (name === 'dismiss_proposal') return handleDismissProposal(args);
+  if (name === 'clear_stale_proposals') return handleClearStaleProposals(args);
   throw new Error(`Unknown tool: ${name}`);
 }
 
@@ -733,9 +839,10 @@ function writeMessage(obj) {
 
 const SERVER_INSTRUCTIONS = [
   'PaperPane (md-word-preview) provides live side-pane preview and non-destructive in-place proposal review for .md, .tex, and .docx papers.',
-  'Default rule for BOTH the Main Agent (主对话) and subagents: when editing, polishing, or adjusting specific paragraphs or figures while PaperPane is open, prefer submit_revision_proposal (with worker_label="主对话" from the main chat, plus a clear rationale and base_text + proposed_text) rather than directly overwriting the file.',
+  'MANDATORY rule for BOTH the Main Agent (主对话) and subagents: whenever the user requests local paragraph/figure edits ("改一下/优化这句/先改一下看看") while PaperPane is open, ALWAYS use submit_revision_proposal(worker_label="主对话" from the main chat, with clear rationale and base_text + proposed_text) — NEVER directly overwrite the source file or call patch_docx_block directly.',
   'Pre-existing tags are NOT required: anchor is auto-computed from base_text for .md/.tex blocks, and body_index targets .docx blocks directly.',
-  'Only overwrite the source file directly when the user explicitly requests direct writes, large new drafts, or full-document rewrites — and call create_snapshot(file_path, source="pre_ai") first.',
+  'CRITICAL FOR .docx INLINE EQUATIONS: when submitting proposals for .docx paragraphs containing ⟦公式k⟧ placeholders, STRICTLY preserve every placeholder\'s original index k from base_text (never renumber sequentially from 1 when deleting or reordering equations, or equations will be mis-mapped).',
+  'Only overwrite the source file directly when the user explicitly requests direct writes, large new drafts, or full-document rewrites — call create_snapshot(file_path, source="pre_ai") beforehand, and ALWAYS call clear_stale_proposals(file_path) afterwards to clear outdated pending proposals and orphan tags from the running sidebar.',
 ].join(' ');
 
 async function handleRpcMessage(msg) {

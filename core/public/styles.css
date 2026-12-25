@@ -1589,6 +1589,30 @@ body.vscode-high-contrast .hist-tag-manual { background: rgba(52, 211, 153, 0.14
 .rr-act-accept { background: var(--wp-success-solid); border-color: var(--wp-success-solid); color: #ffffff; }
 .rr-act-accept:hover { background: var(--wp-success-solid-hover); border-color: var(--wp-success-solid-hover); }
 
+.rr-stale-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  padding: 6px 10px; border-bottom: 1px solid var(--wp-amber-border);
+  background: var(--wp-amber-soft); color: var(--wp-amber);
+  font-size: 11px; line-height: 1.35; flex-shrink: 0;
+}
+.rr-stale-text {
+  font-weight: 600; color: var(--wp-amber); min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.rr-stale-btn {
+  flex-shrink: 0; height: 22px; padding: 0 8px; border-radius: 5px;
+  border: 1px solid var(--wp-amber-border); background: var(--wp-surface);
+  color: var(--wp-amber); font-size: 11px; font-weight: 600; line-height: 1;
+  cursor: pointer; white-space: nowrap;
+  display: inline-flex; align-items: center; justify-content: center; gap: 3px;
+  transition: background .12s, border-color .12s, color .12s;
+}
+.rr-stale-btn:hover:not(:disabled) {
+  background: var(--wp-amber-soft); border-color: var(--wp-amber); color: var(--wp-text);
+}
+.rr-stale-btn:focus-visible { outline: 2px solid var(--wp-amber); outline-offset: 1px; }
+.rr-stale-btn:disabled { opacity: 0.6; cursor: wait; }
+
 .rr-pop-list {
   flex: 1 1 auto; overflow-y: auto; padding: 6px;
   display: flex; flex-direction: column; gap: 3px; background: var(--wp-surface);
@@ -1605,9 +1629,18 @@ body.vscode-high-contrast .hist-tag-manual { background: rgba(52, 211, 153, 0.14
 .rr-row:hover { background: var(--wp-surface-subtle); }
 .rr-row.is-active { background: var(--wp-violet-soft); border-color: var(--wp-violet-border); }
 .rr-row-rejected.is-active { background: var(--wp-amber-soft); border-color: var(--wp-amber-border); }
+.rr-row-stale {
+  background: var(--wp-amber-soft); border-color: var(--wp-amber-border);
+}
+.rr-row-stale:hover,
+.rr-row-stale.is-active {
+  background: var(--wp-amber-soft); border-color: var(--wp-amber);
+}
+.rr-row-stale .rr-row-text { color: var(--wp-text); }
 .rr-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
 .rr-dot-pending { background: var(--wp-violet); }
 .rr-dot-rejected { background: var(--wp-amber); }
+.rr-dot-stale { background: var(--wp-amber); }
 .rr-dot-todo { background: var(--wp-danger); }
 .rr-dot-doing { background: var(--wp-accent); }
 .rr-badge {
@@ -1616,8 +1649,18 @@ body.vscode-high-contrast .hist-tag-manual { background: rgba(52, 211, 153, 0.14
 }
 .rr-badge-pending { background: var(--wp-violet-soft); color: var(--wp-violet); }
 .rr-badge-rejected { background: var(--wp-amber-soft); color: var(--wp-amber); }
+.rr-badge-stale {
+  background: var(--wp-surface); color: var(--wp-amber);
+  border: 1px solid var(--wp-amber-border);
+}
 .rr-badge-todo { background: var(--wp-danger-soft); color: var(--wp-danger); }
 .rr-badge-doing { background: var(--wp-accent-soft); color: var(--wp-accent); }
+.rr-tick.rr-tick-stale { background: var(--wp-amber); opacity: 0.88; }
+.rr-tick.rr-tick-stale:hover,
+.rr-tick.rr-tick-stale.is-active {
+  width: 22px; background: var(--wp-amber); opacity: 1;
+  box-shadow: 0 0 0 2px var(--wp-amber-soft);
+}
 .rr-row-text {
   flex: 1 1 auto; min-width: 0; font-size: 11.5px; line-height: 1.35;
   color: var(--wp-text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -1659,9 +1702,12 @@ body.vscode-high-contrast .hist-tag-manual { background: rgba(52, 211, 153, 0.14
   :root:not([data-theme="light"]) .rr-tick-pending { background: #818cf8; }
   :root:not([data-theme="light"]) .rr-tick-pending:hover,
   :root:not([data-theme="light"]) .rr-tick-pending.is-active { background: #a5b4fc; box-shadow: 0 0 0 2px rgba(129, 140, 248, 0.28); }
-  :root:not([data-theme="light"]) .rr-tick-rejected { background: #f0b45a; }
+  :root:not([data-theme="light"]) .rr-tick-rejected,
+  :root:not([data-theme="light"]) .rr-tick-stale { background: #f0b45a; }
   :root:not([data-theme="light"]) .rr-tick-rejected:hover,
-  :root:not([data-theme="light"]) .rr-tick-rejected.is-active { background: #fbd38d; box-shadow: 0 0 0 2px rgba(240, 180, 90, 0.28); }
+  :root:not([data-theme="light"]) .rr-tick-rejected.is-active,
+  :root:not([data-theme="light"]) .rr-tick-stale:hover,
+  :root:not([data-theme="light"]) .rr-tick-stale.is-active { background: #fbd38d; box-shadow: 0 0 0 2px rgba(240, 180, 90, 0.28); }
   :root:not([data-theme="light"]) .rr-tick-todo { background: rgba(248, 113, 113, 0.86); }
   :root:not([data-theme="light"]) .rr-tick-todo:hover,
   :root:not([data-theme="light"]) .rr-tick-todo.is-active { background: #fca5a5; box-shadow: 0 0 0 2px rgba(248, 113, 113, 0.28); }
@@ -1692,13 +1738,22 @@ body.vscode-high-contrast .rr-tick-pending:hover,
 body.vscode-high-contrast .rr-tick-pending.is-active { background: #a5b4fc; box-shadow: 0 0 0 2px rgba(129, 140, 248, 0.28); }
 :root[data-theme="dark"] .rr-tick-rejected,
 body.vscode-dark .rr-tick-rejected,
-body.vscode-high-contrast .rr-tick-rejected { background: #f0b45a; }
+body.vscode-high-contrast .rr-tick-rejected,
+:root[data-theme="dark"] .rr-tick-stale,
+body.vscode-dark .rr-tick-stale,
+body.vscode-high-contrast .rr-tick-stale { background: #f0b45a; }
 :root[data-theme="dark"] .rr-tick-rejected:hover,
 :root[data-theme="dark"] .rr-tick-rejected.is-active,
 body.vscode-dark .rr-tick-rejected:hover,
 body.vscode-dark .rr-tick-rejected.is-active,
 body.vscode-high-contrast .rr-tick-rejected:hover,
-body.vscode-high-contrast .rr-tick-rejected.is-active { background: #fbd38d; box-shadow: 0 0 0 2px rgba(240, 180, 90, 0.28); }
+body.vscode-high-contrast .rr-tick-rejected.is-active,
+:root[data-theme="dark"] .rr-tick-stale:hover,
+:root[data-theme="dark"] .rr-tick-stale.is-active,
+body.vscode-dark .rr-tick-stale:hover,
+body.vscode-dark .rr-tick-stale.is-active,
+body.vscode-high-contrast .rr-tick-stale:hover,
+body.vscode-high-contrast .rr-tick-stale.is-active { background: #fbd38d; box-shadow: 0 0 0 2px rgba(240, 180, 90, 0.28); }
 :root[data-theme="dark"] .rr-tick-todo,
 body.vscode-dark .rr-tick-todo,
 body.vscode-high-contrast .rr-tick-todo { background: rgba(248, 113, 113, 0.86); }

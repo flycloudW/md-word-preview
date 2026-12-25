@@ -487,9 +487,27 @@
     modelRow.appendChild(btnRefreshModels);
     if (popHead) popHead.appendChild(modelRow);
 
+    const popoverEl = railEl.querySelector('.rr-popover');
+    const listEl = railEl.querySelector('.rr-pop-list');
+    const staleBarEl = document.createElement('div');
+    staleBarEl.className = 'rr-stale-bar hidden';
+    staleBarEl.setAttribute('role', 'status');
+    const staleTextEl = document.createElement('span');
+    staleTextEl.className = 'rr-stale-text';
+    staleTextEl.textContent = '发现 0 处失效锚点';
+    const btnClearStale = document.createElement('button');
+    btnClearStale.type = 'button';
+    btnClearStale.id = 'btnRailClearStale';
+    btnClearStale.className = 'rr-stale-btn hidden';
+    btnClearStale.title = '一键清理当前文档所有失效提案与孤儿标签';
+    btnClearStale.textContent = '🧹 清理失效锚点';
+    staleBarEl.appendChild(staleTextEl);
+    staleBarEl.appendChild(btnClearStale);
+    if (popoverEl && listEl) popoverEl.insertBefore(staleBarEl, listEl);
+
     return {
       railEl,
-      popoverEl: railEl.querySelector('.rr-popover'),
+      popoverEl,
       summaryEl: railEl.querySelector('#railSummary'),
       closeBtn: railEl.querySelector('.rr-close-btn'),
       modeSel: railEl.querySelector('#railDispatchMode'),
@@ -497,7 +515,10 @@
       btnRefreshModels,
       btnDispatch: railEl.querySelector('#btnRailDispatch'),
       btnAcceptAll: railEl.querySelector('#btnRailAcceptAll'),
-      listEl: railEl.querySelector('.rr-pop-list'),
+      staleBarEl,
+      staleTextEl,
+      btnClearStale,
+      listEl,
       ticksEl: railEl.querySelector('.rr-ticks'),
     };
   }
@@ -543,6 +564,8 @@
     let acceptAllTimer = null;
     let cachedEntries = [];
     let cachedPending = [];
+    let cachedStaleCount = 0;
+    let clearStaleBusy = false;
     let agentModels = [];
     let selectedModelId = (typeof opts.getSelectedModel === 'function' && String(opts.getSelectedModel() || '').trim()) || 'inherit';
     let agentModelMeta = '';
@@ -620,6 +643,45 @@
       return null;
     }
 
+    function isPaperSheetActiveAndMounted() {
+      const sheet = getSheetEl();
+      if (!sheet) return false;
+      if (typeof opts.isPaperMode === 'function' && !opts.isPaperMode()) return false;
+      if (typeof sheet.closest === 'function') {
+        const pane = sheet.closest('#paperView, .pane-view');
+        if (pane && pane.classList && !pane.classList.contains('active')) return false;
+      }
+      if (typeof sheet.querySelector === 'function' && !sheet.querySelector('.paper-block, .paper-empty')) {
+        return false;
+      }
+      return true;
+    }
+
+    function isPendingPropStale(prop) {
+      if (!prop || prop.status !== 'pending_review') return false;
+      if (!isPaperSheetActiveAndMounted()) return false;
+      if (findCardElById(prop.id)) return false;
+      const sheet = getSheetEl();
+      if (sheet && typeof sheet.querySelectorAll === 'function') {
+        const editingBlocks = sheet.querySelectorAll('.paper-block.editing');
+        for (const el of editingBlocks) {
+          if (prop.targetKind === 'figure') {
+            const pRel = normRelKey(prop.relSrc || '');
+            const eRel = normRelKey((el.dataset && el.dataset.figRel) || '');
+            if (pRel && eRel && pRel === eRel) return false;
+          } else {
+            const eAnchor = (el.dataset && el.dataset.anchor) || '';
+            if (prop.anchor && eAnchor && eAnchor === prop.anchor) return false;
+            const eBodyIdx = Number(el.dataset && el.dataset.bodyIndex);
+            if (Number.isInteger(prop.bodyIndex) && prop.bodyIndex >= 0 && Number.isInteger(eBodyIdx) && eBodyIdx === prop.bodyIndex) {
+              return false;
+            }
+          }
+        }
+      }
+      return true;
+    }
+
     function getOrderedPending() {
       const pending = items.filter((x) => x && x.status === 'pending_review');
       if (!pending.length) return [];
@@ -649,7 +711,10 @@
       }
 
       const entries = [];
+      let staleCount = 0;
       ordered.forEach(({ prop }, i) => {
+        const isStale = isPendingPropStale(prop);
+        if (isStale) staleCount++;
         const fallbackTicket = isMainChatWorker(prop.workerLabel)
           ? '主对话'
           : `${prop.targetKind === 'figure' ? 'F' : 'B'}${i + 1}`;
@@ -658,6 +723,7 @@
           key: `prop:${prop.id}`,
           kind: 'proposal',
           tickKind: 'pending',
+          isStale,
           pendingIdx: i,
           ticketId: prop.ticketId || fallbackTicket,
           label: String(snippet).replace(/\s+/g, ' ').trim(),
@@ -713,7 +779,7 @@
           tagPayload: t,
         });
       }
-      return { ordered, rejectedCount: rejected.length, pendingTagCount: mergedTags.length, entries };
+      return { ordered, rejectedCount: rejected.length, pendingTagCount: mergedTags.length, staleCount, entries };
     }
 
     function resetAcceptAllBtn(pendingCount) {
@@ -798,6 +864,14 @@
         const rejTxt = built.rejectedCount ? ` · 打回 ${built.rejectedCount}` : '';
         dom.summaryEl.textContent = `待验收 ${pendingN} · 待改 ${built.pendingTagCount}${rejTxt}`;
       }
+      const staleCount = built.staleCount || 0;
+      cachedStaleCount = staleCount;
+      if (dom.staleBarEl && dom.staleTextEl && dom.btnClearStale) {
+        const hasStale = staleCount > 0;
+        dom.staleBarEl.classList.toggle('hidden', !hasStale);
+        dom.btnClearStale.classList.toggle('hidden', !hasStale);
+        if (hasStale) dom.staleTextEl.textContent = `发现 ${staleCount} 处失效锚点`;
+      }
       dom.ticksEl.innerHTML = '';
       dom.listEl.innerHTML = '';
       if (!cachedEntries.length) {
@@ -808,25 +882,26 @@
       } else {
         for (const entry of cachedEntries) {
           const isAct = Boolean(activeEntryKey && entry.key === activeEntryKey);
+          const isStale = Boolean(entry.isStale);
           const tick = document.createElement('button');
           tick.type = 'button';
-          tick.className = `rr-tick rr-tick-${entry.tickKind}${isAct ? ' is-active' : ''}`;
+          tick.className = `rr-tick rr-tick-${entry.tickKind}${isStale ? ' rr-tick-stale' : ''}${isAct ? ' is-active' : ''}`;
           tick.dataset.entryKey = entry.key;
-          tick.title = `${entry.ticketId} · ${entry.label.slice(0, 48)}`;
+          tick.title = `${isStale ? '失效' : entry.ticketId} · ${entry.label.slice(0, 48)}`;
           tick.setAttribute('aria-label', tick.title);
           tick.onclick = (e) => { e.stopPropagation(); activateEntry(entry, false); };
           dom.ticksEl.appendChild(tick);
 
           const row = document.createElement('button');
           row.type = 'button';
-          row.className = `rr-row rr-row-${entry.tickKind}${isAct ? ' is-active' : ''}`;
+          row.className = `rr-row rr-row-${entry.tickKind}${isStale ? ' rr-row-stale' : ''}${isAct ? ' is-active' : ''}`;
           row.dataset.entryKey = entry.key;
-          row.title = entry.label;
+          row.title = isStale ? `[失效锚点] ${entry.label}` : entry.label;
           const dot = document.createElement('span');
-          dot.className = `rr-dot rr-dot-${entry.tickKind}`;
+          dot.className = `rr-dot rr-dot-${isStale ? 'stale' : entry.tickKind}`;
           const bdg = document.createElement('span');
-          bdg.className = `rr-badge rr-badge-${entry.tickKind}`;
-          bdg.textContent = entry.ticketId;
+          bdg.className = `rr-badge ${isStale ? 'rr-badge-stale' : `rr-badge-${entry.tickKind}`}`;
+          bdg.textContent = isStale ? '失效' : entry.ticketId;
           const txt = document.createElement('span');
           txt.className = 'rr-row-text';
           txt.textContent = entry.label;
@@ -967,7 +1042,8 @@
         jumpToTagEntry(entry);
         updateActiveVisuals();
       }
-      if (fromPopoverRow && popoverPinned) {
+      const keepOpenForStale = Boolean(entry.kind === 'proposal' && entry.prop && isPendingPropStale(entry.prop));
+      if (fromPopoverRow && popoverPinned && !keepOpenForStale) {
         popoverPinned = false;
         syncPopoverOpenClass();
       }
@@ -1052,6 +1128,23 @@
     if (dom.btnDispatch) {
       dom.btnDispatch.onclick = () => { if (opts.onDispatchAll) opts.onDispatchAll(items); };
     }
+    if (dom.btnClearStale) {
+      dom.btnClearStale.onclick = async (e) => {
+        e.stopPropagation();
+        if (clearStaleBusy || typeof opts.onClearStale !== 'function') return;
+        clearStaleBusy = true;
+        dom.btnClearStale.disabled = true;
+        const prevText = dom.btnClearStale.textContent;
+        dom.btnClearStale.textContent = '清理中…';
+        try {
+          await opts.onClearStale();
+        } finally {
+          clearStaleBusy = false;
+          dom.btnClearStale.disabled = false;
+          dom.btnClearStale.textContent = prevText;
+        }
+      };
+    }
     if (dom.btnAcceptAll) {
       dom.btnAcceptAll.onclick = async () => {
         const pending = items.filter((x) => x && x.status === 'pending_review');
@@ -1118,13 +1211,22 @@
     dom.railEl.__rqDestroy = destroy;
     if (mountHost) mountHost.__rqDestroy = destroy;
 
+    function refreshStaleState() {
+      render();
+      return cachedStaleCount;
+    }
+
     function setProposals(nextItems) {
       items = Array.isArray(nextItems) ? nextItems : [];
       render();
       if (typeof requestAnimationFrame === 'function') {
         requestAnimationFrame(() => {
+          if (destroyed) return;
           const fresh = getOrderedPending();
-          if (fresh.length === cachedPending.length && fresh.some((x, i) => cachedPending[i] && x.prop.id !== cachedPending[i].prop.id)) {
+          const freshStaleCount = fresh.reduce((acc, x) => acc + (isPendingPropStale(x.prop) ? 1 : 0), 0);
+          const orderChanged = fresh.length !== cachedPending.length
+            || fresh.some((x, i) => !cachedPending[i] || x.prop.id !== cachedPending[i].prop.id);
+          if (orderChanged || freshStaleCount !== cachedStaleCount) {
             render();
           }
         });
@@ -1144,6 +1246,7 @@
       activePendingIdx = 0;
       activeProposalId = '';
       activeEntryKey = '';
+      cachedStaleCount = 0;
       closePopover();
       render();
     }
@@ -1180,12 +1283,14 @@
       isPopoverOpen,
       setProposals,
       setTags,
+      refreshStaleState,
       setAgentModels,
       setModelsRefreshing,
       getSelectedModel,
       clear,
       destroy,
       getPendingCount: () => cachedPending.length,
+      getStaleCount: () => cachedStaleCount,
       getActiveIndex: () => activePendingIdx,
       railEl: dom.railEl,
       stepperEl,
