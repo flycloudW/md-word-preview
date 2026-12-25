@@ -1262,6 +1262,107 @@ def verify_table_editor_and_fmt_bar(cdp, work_dir: Path, base_url: str):
     print("TABLE_EDITOR_AND_FMT_BAR_E2E_PASSED")
 
 
+def verify_scroll_sync(cdp, work_dir):
+    long_a = work_dir / "scroll_sync_a.md"
+    paras = ["# 长文档滚动同步测试\n"]
+    for i in range(1, 28):
+        paras.append(f"## 1.{i} 章节段落 {i}\n\n" + ("这是用于验证纸面视图与源码视图双向滚动同步的示例学术文本内容，确保切换视图后不丢失当前阅读位置。" * 4) + "\n")
+    long_a.write_text("\n".join(paras), encoding="utf-8")
+    long_b = work_dir / "scroll_sync_b.md"
+    paras_b = ["# 另一篇多屏长文档\n"]
+    for i in range(1, 22):
+        paras_b.append(f"## 2.{i} 对照章节 {i}\n\n" + ("切换新文档时应自动将滚动条归零，即使新文档本身也超过多屏高度。" * 4) + "\n")
+    long_b.write_text("\n".join(paras_b), encoding="utf-8")
+
+    cdp.eval(f"""(() => {{
+      const bar = document.getElementById('pathInputBar');
+      if (bar.classList.contains('hidden')) document.getElementById('btnTogglePathEdit').click();
+      document.getElementById('filePathInput').value = {json.dumps(str(long_a))};
+      document.getElementById('btnOpenPath').click();
+    }})()""")
+    wait_for(cdp, "document.getElementById('fileNameLabel').textContent === 'scroll_sync_a.md' && document.getElementById('paperCanvas').scrollHeight > document.getElementById('paperCanvas').clientHeight + 400")
+
+    target_top = cdp.eval("""(() => {
+      const sc = document.getElementById('paperCanvas');
+      const t = Math.round((sc.scrollHeight - sc.clientHeight) * 0.45);
+      sc.scrollTop = t;
+      return sc.scrollTop;
+    })()""")
+    assert target_top and target_top > 200, f"Unexpected paper scrollTop: {target_top}"
+
+    # 1. paper -> edit (proportional sync) -> paper (exact restore when user did not scroll edit)
+    cdp.eval("document.getElementById('btnModeEdit').click()")
+    wait_for(cdp, "document.getElementById('editorView').classList.contains('active') && document.getElementById('mdEditor').scrollHeight > document.getElementById('mdEditor').clientHeight && document.getElementById('mdEditor').scrollTop > 50")
+    cdp.eval("document.getElementById('btnModePaper').click()")
+    wait_for(cdp, f"document.getElementById('paperView').classList.contains('active') && Math.abs(document.getElementById('paperCanvas').scrollTop - {int(target_top)}) <= 25")
+
+    # 2. edit scrolled near bottom -> paper follows proportionally -> back to edit without scrolling preserves exact editTop
+    cdp.eval("document.getElementById('btnModeEdit').click()")
+    wait_for(cdp, "document.getElementById('editorView').classList.contains('active') && document.getElementById('mdEditor').scrollHeight > document.getElementById('mdEditor').clientHeight")
+    edit_bot = cdp.eval("""(() => {
+      const ed = document.getElementById('mdEditor');
+      ed.scrollTop = Math.round((ed.scrollHeight - ed.clientHeight) * 0.85);
+      return ed.scrollTop;
+    })()""")
+    assert edit_bot and edit_bot > 300, f"Unexpected mdEditor scrollTop: {edit_bot}"
+    cdp.eval("document.getElementById('btnModePaper').click()")
+    wait_for(cdp, f"document.getElementById('paperView').classList.contains('active') && document.getElementById('paperCanvas').scrollTop > {int(target_top) + 150}")
+    cdp.eval("document.getElementById('btnModeEdit').click()")
+    wait_for(cdp, f"document.getElementById('editorView').classList.contains('active') && Math.abs(document.getElementById('mdEditor').scrollTop - {int(edit_bot)}) <= 25")
+
+    # 3. Real multi-page paper (75%) -> preview auto-jump -> scroll preview to top -> paper follows back to top
+    cdp.eval("document.getElementById('btnModePaper').click()")
+    wait_for(cdp, "document.getElementById('paperView').classList.contains('active')")
+    cdp.eval("""(() => {
+      const sc = document.getElementById('paperCanvas');
+      sc.scrollTop = Math.round((sc.scrollHeight - sc.clientHeight) * 0.75);
+    })()""")
+    cdp.eval("document.getElementById('btnModePreview').click()")
+    wait_for(
+        cdp,
+        "document.getElementById('previewView').classList.contains('active')"
+        " && !document.getElementById('btnModePreview').disabled"
+        " && document.querySelectorAll('#pagesContainer .page-card').length >= 2"
+        " && Array.from(document.querySelectorAll('#pagesContainer .page-img')).every(i => i.complete && i.naturalHeight > 0)"
+        " && document.getElementById('pagesContainer').scrollTop > 150",
+        timeout_s=45.0,
+    )
+    pv_toast = cdp.eval("document.getElementById('toast').textContent")
+    assert "已定位至第" in pv_toast, f"Expected multi-page jump hint in toast, got: {pv_toast!r}"
+    cdp.eval("document.getElementById('pagesContainer').scrollTop = 0")
+    cdp.eval("document.getElementById('btnModePaper').click()")
+    wait_for(cdp, "document.getElementById('paperView').classList.contains('active') && document.getElementById('paperCanvas').scrollTop <= 50")
+
+    # 4. Opening another scrollable file resets paper scrollTop to 0 (non-trivial: scrollHeight > clientHeight + 400)
+    cdp.eval("""(() => {
+      const sc = document.getElementById('paperCanvas');
+      sc.scrollTop = Math.round((sc.scrollHeight - sc.clientHeight) * 0.6);
+    })()""")
+    cdp.eval(f"""(() => {{
+      const bar = document.getElementById('pathInputBar');
+      if (bar.classList.contains('hidden')) document.getElementById('btnTogglePathEdit').click();
+      document.getElementById('filePathInput').value = {json.dumps(str(long_b))};
+      document.getElementById('btnOpenPath').click();
+    }})()""")
+    wait_for(cdp, "document.getElementById('fileNameLabel').textContent === 'scroll_sync_b.md' && document.getElementById('paperCanvas').scrollHeight > document.getElementById('paperCanvas').clientHeight + 400 && document.getElementById('paperCanvas').scrollTop === 0")
+
+    # 5. Close file & reopen resets scrollTop cleanly
+    cdp.eval("""(() => {
+      const sc = document.getElementById('paperCanvas');
+      sc.scrollTop = 400;
+      document.getElementById('btnCloseFile').click();
+    })()""")
+    wait_for(cdp, "document.getElementById('welcomeView').classList.contains('active')")
+    cdp.eval(f"""(() => {{
+      const bar = document.getElementById('pathInputBar');
+      if (bar.classList.contains('hidden')) document.getElementById('btnTogglePathEdit').click();
+      document.getElementById('filePathInput').value = {json.dumps(str(long_b))};
+      document.getElementById('btnOpenPath').click();
+    }})()""")
+    wait_for(cdp, "document.getElementById('fileNameLabel').textContent === 'scroll_sync_b.md' && document.getElementById('paperCanvas').scrollTop === 0")
+    print("SCROLL_SYNC_E2E_PASSED")
+
+
 def main():
     assert SAMPLE_MD.exists(), f"Missing sample fixture: {SAMPLE_MD}"
     assert EDGE_BIN.exists(), f"Missing browser binary: {EDGE_BIN}"
@@ -1290,6 +1391,7 @@ def main():
         verify_rendered_proposal_and_tag_math(cdp, work_dir, base_url)
         verify_format_checker(cdp, work_dir, base_url)
         verify_table_editor_and_fmt_bar(cdp, work_dir, base_url)
+        verify_scroll_sync(cdp, work_dir)
         verify_real_word_render(base_url, work_dir)
 
         assert len(cdp.errors) == 0, f"Console/JS errors: {cdp.errors}"

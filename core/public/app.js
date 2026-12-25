@@ -681,10 +681,69 @@
     }
   }
 
+  let readingScrollState = { filePath: '', ratio: 0, paperTop: 0, editTop: 0, previewTop: 0, lastSource: 'paper' };
+  let previewRenderSeq = 0;
+  let activePreviewScrollCleanup = null;
+
+  function resetReadingScrollState(nextPath = '', resetDom = false) {
+    ++previewRenderSeq;
+    if (activePreviewScrollCleanup) { activePreviewScrollCleanup(); activePreviewScrollCleanup = null; }
+    readingScrollState = { filePath: nextPath || '', ratio: 0, paperTop: 0, editTop: 0, previewTop: 0, lastSource: 'paper' };
+    if (resetDom) {
+      if ($('paperCanvas')) $('paperCanvas').scrollTop = 0;
+      if ($('mdEditor')) $('mdEditor').scrollTop = 0;
+      if ($('pagesContainer')) $('pagesContainer').scrollTop = 0;
+    }
+  }
+
+  function captureContainerScroll(modeKey) {
+    if (!state.filePath) return;
+    if (modeKey === 'paper') {
+      const sc = $('paperCanvas');
+      if (!sc) return;
+      const maxSc = sc.scrollHeight - sc.clientHeight;
+      const sameFile = isSameFilePath(readingScrollState.filePath, state.filePath);
+      readingScrollState.filePath = state.filePath;
+      if (maxSc > 0 && (!sameFile || readingScrollState.lastSource === 'paper' || Math.abs(sc.scrollTop - readingScrollState.paperTop) > 24)) {
+        readingScrollState.ratio = Math.max(0, Math.min(1, sc.scrollTop / maxSc));
+        readingScrollState.lastSource = 'paper';
+      }
+      readingScrollState.paperTop = sc.scrollTop;
+    } else if (modeKey === 'edit') {
+      const ed = $('mdEditor');
+      if (!ed || !isSameFilePath(readingScrollState.filePath, state.filePath)) return;
+      const maxEd = ed.scrollHeight - ed.clientHeight;
+      if (Math.abs(ed.scrollTop - readingScrollState.editTop) > 24 && maxEd > 0) {
+        readingScrollState.ratio = Math.max(0, Math.min(1, ed.scrollTop / maxEd));
+        readingScrollState.lastSource = 'edit';
+      }
+      readingScrollState.editTop = ed.scrollTop;
+    } else if (modeKey === 'preview') {
+      const pv = $('pagesContainer');
+      if (!pv || state.rendering || !pv.querySelector('.page-card') || !isSameFilePath(readingScrollState.filePath, state.filePath)) return;
+      const maxPv = pv.scrollHeight - pv.clientHeight;
+      if (Math.abs(pv.scrollTop - readingScrollState.previewTop) > 24 && maxPv > 0) {
+        readingScrollState.ratio = Math.max(0, Math.min(1, pv.scrollTop / maxPv));
+        readingScrollState.lastSource = 'preview';
+      }
+      readingScrollState.previewTop = pv.scrollTop;
+    }
+  }
+
   function setMode(mode) {
-    if (state.mode === 'paper' && mode !== 'paper') {
-      if (paperEditor) paperEditor.commitActive(false);
-      if (outlineRail) outlineRail.closeAll();
+    const prevMode = state.mode;
+    if (prevMode !== mode) {
+      captureContainerScroll(prevMode);
+      if (prevMode === 'paper') {
+        if (paperEditor) paperEditor.commitActive(false);
+        if (outlineRail) outlineRail.closeAll();
+      } else if (prevMode === 'preview') {
+        ++previewRenderSeq;
+        if (activePreviewScrollCleanup) {
+          activePreviewScrollCleanup();
+          activePreviewScrollCleanup = null;
+        }
+      }
     }
     state.mode = mode;
     $('welcomeView').classList.toggle('active', mode === 'welcome');
@@ -697,6 +756,37 @@
     if (mode === 'paper' && paperEditor && state.filePath && state.docKind !== 'docx') {
       paperEditor.syncFromSource(restoreEol($('mdEditor').value), { nextPath: state.filePath, preset: getActivePreset() });
       updateMeta();
+    }
+    if (prevMode !== mode && state.filePath && isSameFilePath(readingScrollState.filePath, state.filePath)) {
+      const snap = { ...readingScrollState };
+      const restoreScroll = () => {
+        if (state.mode !== mode || !isSameFilePath(snap.filePath, state.filePath)) return true;
+        if (mode === 'paper') {
+          const sc = $('paperCanvas');
+          if (!sc) return true;
+          const maxSc = Math.max(0, sc.scrollHeight - sc.clientHeight);
+          if (maxSc <= 0 && (snap.paperTop > 0 || snap.ratio > 0)) return false;
+          sc.scrollTop = snap.lastSource === 'paper'
+            ? Math.min(snap.paperTop, maxSc)
+            : Math.round(snap.ratio * maxSc);
+          readingScrollState.paperTop = sc.scrollTop;
+          return true;
+        } else if (mode === 'edit') {
+          const ed = $('mdEditor');
+          if (!ed) return true;
+          const maxEd = Math.max(0, ed.scrollHeight - ed.clientHeight);
+          if (maxEd <= 0 && (snap.editTop > 0 || snap.ratio > 0)) return false;
+          ed.scrollTop = snap.lastSource === 'edit'
+            ? Math.min(snap.editTop, maxEd)
+            : Math.round(snap.ratio * maxEd);
+          readingScrollState.editTop = ed.scrollTop;
+          return true;
+        }
+        return true;
+      };
+      if (!restoreScroll() && typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(restoreScroll);
+      }
     }
     if (reviewQueue && reviewQueue.refreshStaleState) reviewQueue.refreshStaleState();
     if (mode === 'paper' && outlineRail) {
@@ -832,6 +922,7 @@
       } catch {}
     }
 
+    const switchingFile = !state.filePath || !isSameFilePath(state.filePath, data.path);
     state.filePath = data.path;
     state.docKind = isDocx ? 'docx' : (data.docKind || (/\.tex$/i.test(data.path) ? 'tex' : 'md'));
     state.figureTags = {};
@@ -855,6 +946,8 @@
     $('fileNameLabel').title = data.path;
     $('mdEditor').value = content;
     $('pathInputBar').classList.add('hidden');
+    if (switchingFile) resetReadingScrollState(data.path, true);
+    else if (!readingScrollState.filePath) readingScrollState.filePath = data.path;
     if (formatChecker) formatChecker.close();
     closeMoreMenu();
     closeAgentModelPopover();
@@ -931,6 +1024,7 @@
     $('pagesContainer').innerHTML = '';
     $('floatingBar').classList.add('hidden');
     $('pathInputBar').classList.add('hidden');
+    resetReadingScrollState('', true);
     if (paperEditor && paperEditor.clear) paperEditor.clear();
     if (paperEditor && paperEditor.setBookmark) paperEditor.setBookmark(null);
     if (historyPanel) { historyPanel.close(); historyPanel.updateBadge(0); }
@@ -1347,13 +1441,20 @@
     }
   }
 
-  function applyZoom() {
+  function applyZoom(fromUserZoom = false) {
+    if (fromUserZoom && activePreviewScrollCleanup) {
+      activePreviewScrollCleanup();
+      activePreviewScrollCleanup = null;
+    }
     $('zoomLabel').textContent = state.zoomMode === 'fit' ? '适宽' : `${state.zoomPct}%`;
     document.querySelectorAll('.page-img').forEach((img) => {
       img.style.width = state.zoomMode === 'fit'
         ? 'min(100%, 760px)'
         : `${Math.round(760 * (state.zoomPct / 100))}px`;
     });
+    if (fromUserZoom && state.mode === 'preview' && $('pagesContainer')) {
+      readingScrollState.previewTop = $('pagesContainer').scrollTop;
+    }
   }
 
   function getBackendLabel() {
@@ -1383,7 +1484,9 @@
     if (!state.filePath) { toast('请先选择一个 .md / .tex / .docx 文件', true); return; }
     if (state.rendering) return;
     const mySeq = fileSessionSeq;
+    const myRenderSeq = ++previewRenderSeq;
     const targetPath = state.filePath;
+    if (state.mode === 'preview') captureContainerScroll('preview');
     state.rendering = true;
     setMode('preview');
     $('btnModePreview').disabled = true;
@@ -1405,11 +1508,12 @@
           force,
         },
       });
-      if (mySeq !== fileSessionSeq || !isSameFilePath(targetPath, state.filePath)) return;
+      if (mySeq !== fileSessionSeq || myRenderSeq !== previewRenderSeq || state.mode !== 'preview' || !isSameFilePath(targetPath, state.filePath)) return;
       clearBlobUrls();
       const box = $('pagesContainer');
       box.innerHTML = '';
 
+      const cards = [];
       for (const pg of res.pages) {
         const card = document.createElement('div');
         card.className = 'page-card';
@@ -1422,20 +1526,65 @@
         card.appendChild(img);
         card.appendChild(badge);
         box.appendChild(card);
+        cards.push({ card, img });
 
         const imgUrl = `/api/page?cacheKey=${encodeURIComponent(res.cacheKey)}&file=${encodeURIComponent(pg.file)}`;
         fetchBlobUrl(imgUrl).then((u) => {
-          if (mySeq !== fileSessionSeq) { URL.revokeObjectURL(u); return; }
+          if (mySeq !== fileSessionSeq || myRenderSeq !== previewRenderSeq) { URL.revokeObjectURL(u); return; }
           img.src = u;
         }).catch(() => { img.alt = '图片加载失败'; });
       }
-      applyZoom();
+      applyZoom(false);
+      if (activePreviewScrollCleanup) { activePreviewScrollCleanup(); activePreviewScrollCleanup = null; }
+      let jumpPageHint = '';
+      const targetIdx = (res.page_count >= 2 && isSameFilePath(readingScrollState.filePath, targetPath) && readingScrollState.ratio > 0.02)
+        ? Math.max(0, Math.min(cards.length - 1, Math.round(readingScrollState.ratio * (cards.length - 1))))
+        : 0;
+      if (targetIdx > 0 && state.mode === 'preview') {
+        jumpPageHint = `，已定位至第 ${targetIdx + 1} 页`;
+        let userInteracted = false;
+        const evOpts = { passive: true };
+        const syncPvScroll = () => {
+          if (userInteracted || myRenderSeq !== previewRenderSeq || mySeq !== fileSessionSeq || state.mode !== 'preview') return;
+          const targetCard = cards[targetIdx] && cards[targetIdx].card;
+          if (targetCard) {
+            const delta = targetCard.getBoundingClientRect().top - box.getBoundingClientRect().top;
+            box.scrollTop = Math.max(0, Math.round(box.scrollTop + delta - 16));
+            readingScrollState.previewTop = box.scrollTop;
+          }
+        };
+        const cleanupPvListeners = () => {
+          box.removeEventListener('wheel', cancelAutoJump, evOpts);
+          box.removeEventListener('pointerdown', cancelAutoJump, evOpts);
+          box.removeEventListener('touchstart', cancelAutoJump, evOpts);
+          for (let i = 0; i < cards.length; i++) {
+            if (cards[i] && cards[i].img) cards[i].img.removeEventListener('load', syncPvScroll);
+          }
+        };
+        function cancelAutoJump() {
+          userInteracted = true;
+          if (activePreviewScrollCleanup === cleanupPvListeners) activePreviewScrollCleanup = null;
+          cleanupPvListeners();
+        }
+        box.addEventListener('wheel', cancelAutoJump, evOpts);
+        box.addEventListener('pointerdown', cancelAutoJump, evOpts);
+        box.addEventListener('touchstart', cancelAutoJump, evOpts);
+        activePreviewScrollCleanup = cleanupPvListeners;
+        syncPvScroll();
+        if (typeof requestAnimationFrame === 'function') requestAnimationFrame(syncPvScroll);
+        for (let i = 0; i < cards.length; i++) {
+          if (cards[i] && cards[i].img) cards[i].img.addEventListener('load', syncPvScroll, { once: true });
+        }
+      } else {
+        box.scrollTop = 0;
+        readingScrollState.previewTop = 0;
+      }
       const tag = res.cached ? '缓存' : `${(res.timings_ms.total / 1000).toFixed(1)}s`;
       $('pageSummary').textContent = `共 ${res.page_count} 页 · ${tag}`;
       $('floatingBar').classList.remove('hidden');
-      toast(`Word 渲染完成（共 ${res.page_count} 页，${tag}）`);
+      toast(`Word 渲染完成（共 ${res.page_count} 页，${tag}${jumpPageHint}）`);
     } catch (err) {
-      if (mySeq !== fileSessionSeq) return;
+      if (mySeq !== fileSessionSeq || myRenderSeq !== previewRenderSeq) return;
       const box = $('pagesContainer');
       box.innerHTML = '';
       const card = document.createElement('div');
@@ -2134,9 +2283,9 @@
       api('/api/state', { method: 'POST', body: { autoRefresh: state.autoRefresh } }).catch(() => {});
     };
 
-    $('btnZoomFit').onclick = () => { state.zoomMode = 'fit'; applyZoom(); };
-    $('btnZoomOut').onclick = () => { state.zoomMode = 'pct'; state.zoomPct = Math.max(50, state.zoomPct - 15); applyZoom(); };
-    $('btnZoomIn').onclick = () => { state.zoomMode = 'pct'; state.zoomPct = Math.min(200, state.zoomPct + 15); applyZoom(); };
+    $('btnZoomFit').onclick = () => { state.zoomMode = 'fit'; applyZoom(true); };
+    $('btnZoomOut').onclick = () => { state.zoomMode = 'pct'; state.zoomPct = Math.max(50, state.zoomPct - 15); applyZoom(true); };
+    $('btnZoomIn').onclick = () => { state.zoomMode = 'pct'; state.zoomPct = Math.min(200, state.zoomPct + 15); applyZoom(true); };
 
     document.querySelectorAll('[data-close]').forEach((b) => {
       b.onclick = () => $(b.dataset.close).classList.add('hidden');
@@ -2481,6 +2630,7 @@
             const txt = await file.text();
             ++fileSessionSeq;
             state.filePath = '';
+            resetReadingScrollState('', true);
             state.docKind = /\.tex$/i.test(file.name) ? 'tex' : 'md';
             state.figureTags = {};
             state.blockTags = {};
