@@ -1138,14 +1138,18 @@ async function testDocxSoftUnlockAndOnboardingAssets(root) {
   const srv = await startServer({ port: 0, dataDir, token: 'b_tok_789', registerRuntime: false });
   const hdr = { 'X-Sidecar-Token': srv.token, 'Content-Type': 'application/json' };
   try {
-    // 1. Onboarding standalone assets served cleanly & topbar has ? tutorial + no wide reviewDrawer
-    const [rJs, rCss, rHtml] = await Promise.all([
+    // 1. Onboarding & Outline standalone assets served cleanly & topbar has ? tutorial + no wide reviewDrawer
+    const [rJs, rCss, rOlJs, rOlCss, rHtml] = await Promise.all([
       fetch(`${srv.url}/onboarding.js`),
       fetch(`${srv.url}/onboarding.css`),
+      fetch(`${srv.url}/outline-rail.js`),
+      fetch(`${srv.url}/outline-rail.css`),
       fetch(`${srv.url}/`),
     ]);
     assert.equal(rJs.status, 200);
     assert.equal(rCss.status, 200);
+    assert.equal(rOlJs.status, 200);
+    assert.equal(rOlCss.status, 200);
     const html = await rHtml.text();
     assert.ok(html.includes('id="btnTutorial"') && html.includes('id="reviewStepper"') && html.includes('id="paperWrap"'), 'Missing Stage B UI hooks');
     assert.ok(!html.includes('id="reviewDrawer"'), 'Legacy blocking wide reviewDrawer must be removed');

@@ -219,6 +219,21 @@ def audit_sample_math(cdp: CDP):
     cdp.eval("document.getElementById('btnOnbSkip').click()")
     wait_for(cdp, "document.getElementById('onboardingModal').classList.contains('hidden')")
 
+    # Verify Stage C dual outline navigation: left Notion hierarchical ticks + top breadcrumb dropdown + search
+    wait_for(cdp, "Boolean(document.getElementById('outlineRail')) && !document.getElementById('outlineRail').classList.contains('hidden') && document.querySelectorAll('#outlineRail .ol-tick').length >= 3")
+    wait_for(cdp, "Boolean(document.getElementById('outlineCrumbBar')) && !document.getElementById('outlineCrumbBar').classList.contains('hidden') && document.getElementById('outlineCrumbText').textContent.trim().length > 0")
+    cdp.eval("document.querySelector('#outlineRail .ol-ticks').click()")
+    wait_for(cdp, "document.getElementById('outlineRail').classList.contains('is-open')")
+    time.sleep(0.3)
+    cdp.shot(SHOT_DIR / "11_outline_nav.png")
+    cdp.eval("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))")
+    wait_for(cdp, "!document.getElementById('outlineRail').classList.contains('is-open')")
+    cdp.eval("document.getElementById('outlineCrumbBtn').click()")
+    wait_for(cdp, "!document.getElementById('outlineCrumbMenu').classList.contains('hidden') && document.querySelectorAll('#outlineCrumbList .ol-row').length >= 3")
+    cdp.eval("(() => { const rows = document.querySelectorAll('#outlineCrumbList .ol-row'); rows[rows.length - 1].click(); })()")
+    wait_for(cdp, "document.getElementById('outlineCrumbMenu').classList.contains('hidden')")
+    print("OUTLINE_NAV_E2E_PASSED")
+
     cdp.eval("""(() => {
       const b = document.querySelector('.paper-block.paper-type-math');
       if (b) b.scrollIntoView({ behavior: 'instant', block: 'start' });

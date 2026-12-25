@@ -257,6 +257,7 @@
   let paperEditor = null;
   let historyPanel = null;
   let reviewQueue = null;
+  let outlineRail = null;
   let hostWorkspaceRoots = [];
   let fileFilterExt = 'all';
   let cachedFileList = [];
@@ -298,7 +299,10 @@
   }
 
   function setMode(mode) {
-    if (state.mode === 'paper' && mode !== 'paper' && paperEditor) paperEditor.commitActive(false);
+    if (state.mode === 'paper' && mode !== 'paper') {
+      if (paperEditor) paperEditor.commitActive(false);
+      if (outlineRail) outlineRail.closeAll();
+    }
     state.mode = mode;
     $('welcomeView').classList.toggle('active', mode === 'welcome');
     $('paperView').classList.toggle('active', mode === 'paper');
@@ -310,6 +314,10 @@
     if (mode === 'paper' && paperEditor && state.filePath && state.docKind !== 'docx') {
       paperEditor.syncFromSource(restoreEol($('mdEditor').value), { nextPath: state.filePath, preset: getActivePreset() });
       updateMeta();
+    }
+    if (mode === 'paper' && outlineRail) {
+      if (state.filePath) outlineRail.refresh();
+      else outlineRail.clear();
     }
   }
 
@@ -534,6 +542,7 @@
     if (paperEditor && paperEditor.clear) paperEditor.clear();
     if (historyPanel) { historyPanel.close(); historyPanel.updateBadge(0); }
     if (reviewQueue) reviewQueue.clear();
+    if (outlineRail) outlineRail.clear();
     syncDocxUiBar();
     updateMeta();
     await api('/api/state', { method: 'POST', body: { lastFile: '' } }).catch(() => {});
@@ -643,6 +652,7 @@
           $('mdEditor').value = displayText;
           if (paperEditor) {
             paperEditor.syncFromSource(displayText, { nextPath: state.filePath, preset: getActivePreset(), highlightChanges: true });
+            if (outlineRail) outlineRail.refresh();
           }
         }
         if (!typedDuringSave && getLiveFullText() === finalContent) {
@@ -714,6 +724,7 @@
         });
         loadFigureTagsForFile(targetPath, mySeq).catch(() => {});
         loadBlockTagsForFile(targetPath, mySeq).catch(() => {});
+        if (outlineRail) outlineRail.refresh();
       }
       updateMeta();
       const opLabel = req.op === 'delete' ? '已删除该块' : (req.op === 'insert_after' ? '已按当前格式插入新段' : '已无损写回原 .docx');
@@ -750,6 +761,7 @@
       if (historyPanel && res.historyCount !== undefined) historyPanel.updateBadge(res.historyCount);
       if (paperEditor && res.docx) {
         paperEditor.syncFromDocx(res.docx, { nextPath: state.filePath, preset: getActivePreset(), highlightChanges: true });
+        if (outlineRail) outlineRail.refresh();
       }
       updateMeta();
       toast(`已按「${res.presetName}」排版 ${res.formattedParagraphs || 0} 段 / ${res.formattedTables || 0} 表（原版已自动备份至历史）`);
@@ -1366,6 +1378,7 @@
         $('formatModal').classList.add('hidden');
         if (historyPanel) historyPanel.close();
         if (reviewQueue) reviewQueue.close();
+        if (outlineRail) outlineRail.closeAll();
         if (paperEditor && paperEditor.closeTagEditors) paperEditor.closeTagEditors();
       }
     });
@@ -1858,6 +1871,7 @@
         if (docRes.docx) paperEditor.syncFromDocx(docRes.docx, { nextPath: state.filePath, preset: getActivePreset(), highlightChanges: true });
         else paperEditor.syncFromSource(docRes.content, { nextPath: state.filePath, preset: getActivePreset(), highlightChanges: true });
       }
+      if (outlineRail) outlineRail.refresh();
       updateMeta();
     }
     if ((refreshedImage || (docRes && docRes.refreshedImage)) && paperEditor) {
@@ -2495,6 +2509,13 @@
         onCopyDispatch: (items) => copyDispatchPrompt(items),
       });
     }
+    if (window.PaperPaneOutline && typeof window.PaperPaneOutline.create === 'function') {
+      outlineRail = window.PaperPaneOutline.create({
+        paperWrapEl: $('paperWrap'),
+        canvasEl: $('paperCanvas'),
+        sheetEl: $('paperSheet'),
+      });
+    }
     if (window.HistoryPanel) {
       historyPanel = window.HistoryPanel.createHistoryPanel({
         api,
@@ -2520,6 +2541,7 @@
               paperEditor.syncFromSource(res.content, { nextPath: state.filePath, preset: getActivePreset(), highlightChanges: true });
             }
           }
+          if (outlineRail) outlineRail.refresh();
           updateMeta();
           if (state.mode === 'preview') renderPreview(false);
         },
