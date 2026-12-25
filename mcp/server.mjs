@@ -751,7 +751,7 @@ async function handleRpcMessage(msg) {
       result: {
         protocolVersion: proto,
         capabilities: { tools: {} },
-        serverInfo: { name: 'md-word-preview-mcp', version: '2.3.0' },
+        serverInfo: { name: 'md-word-preview-mcp', version: '2.4.0' },
         instructions: SERVER_INSTRUCTIONS,
       },
     });

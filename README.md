@@ -3,7 +3,7 @@
 > 原名 `md-word-preview` · 底层包名、插件 ID、MCP 配置与 `~/.md-word-preview` 共享目录 100% 向后兼容  
 > *Formerly `md-word-preview` — 100% backward-compatible package IDs, MCP setup, and `~/.md-word-preview` data dir*
 
-**语言 / Language**: [简体中文](#简体中文) · [English](#english)
+**语言 / Language**: [简体中文](#简体中文) · [English](#english) · **最新版本 / Latest**: `v2.4.0`
 
 [![Release](https://img.shields.io/github/v/release/flycloudW/paper-pane?color=2563eb)](https://github.com/flycloudW/paper-pane/releases)
 [![CI](https://github.com/flycloudW/paper-pane/actions/workflows/ci.yml/badge.svg)](https://github.com/flycloudW/paper-pane/actions/workflows/ci.yml)
@@ -11,34 +11,40 @@
 [![Node.js >= 18.17](https://img.shields.io/badge/Node.js-%3E%3D18.17-339933.svg)](https://nodejs.org/)
 [![Cross-Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-blue.svg)](#跨平台依赖说明)
 
-> **跨平台、多 ADE 通用的本地 Markdown / LaTeX（`.tex`）/ Word（`.docx`）按规范锁定格式实时论文侧栏编辑器**（1 个共享核心 + 3 个薄壳 + 零依赖标准 MCP）
+> **跨平台、多 ADE 通用的本地 Markdown / LaTeX（`.tex`）/ Word（`.docx`）论文实时编辑与 AI 审阅侧栏**（`v2.4.0` · 1 个共享核心 + 3 个薄壳 + 14 项零依赖标准 MCP）
 >
-> **Cross-platform, multi-ADE format-locked live paper editor & sidebar companion for Markdown, LaTeX (`.tex`), and Word (`.docx`)** (1 shared core + 3 thin adapters + zero-dep stdio MCP)
+> **Cross-platform, multi-ADE live paper editor & AI review sidebar for Markdown, LaTeX (`.tex`), and Word (`.docx`)** (`v2.4.0` · 1 shared core + 3 thin adapters + 14-tool zero-dep stdio MCP)
 
 ### 效果预览 / Preview
 
 <p align="center">
-  <img src="./docs/screenshots/01-ide-sidebar-paper.png" alt="VS Code side-by-side Markdown source and Word paper preview sidebar" width="100%" />
+  <img src="./docs/screenshots/01-antigravity-ai-review-sidebar.png" alt="Antigravity AI chat alongside PaperPane Modern Studio dark sidebar with inline diff proposal and progress bookmark" width="100%" />
   <br />
-  <sub><b>IDE 右侧栏并行写论文</b>：左侧资源管理器 + Markdown 源码，右侧仿 Word A4 纸面与离线 Temml (Cambria Math) 多行方程组<br /><b>Side-by-side IDE sidebar</b>: Markdown source on the left, live A4 Word paper &amp; offline MathML equations on the right</sub>
+  <sub><b>Antigravity AI 对话 + PaperPane Modern Studio 深色侧栏</b>：主对话与子代理统一在原文下方浮出合并单卡红绿 Diff 提案，配合 <code>📍 改到这里</code> 进度书签与顶部书签跳转胶囊<br /><b>Antigravity AI + PaperPane Modern Studio Dark Sidebar</b>: Unified single-card inline red-green diff proposals from main chat or subagents, paired with <code>📍 改到这里</code> progress bookmarks and top jump pill</sub>
 </p>
 
 <p align="center">
-  <img src="./docs/screenshots/02-ide-sidebar-live-edit.png" alt="Inline block editing with live Cambria Math preview inside IDE sidebar" width="100%" />
+  <img src="./docs/screenshots/02-vscode-sidebar-docx-format-lock.png" alt="VS Code sidebar editing native Word docx with format lock, semantic roles, and offline Cambria Math OMML preview" width="100%" />
   <br />
-  <sub><b>侧栏无损行级块编辑</b>：点击任意段落/公式原地修改，下方实时预览渲染结果并自动同步原 <code>.md</code><br /><b>Lossless block editing in sidebar</b>: Click any block or equation to edit in-place with live MathML preview</sub>
+  <sub><b>VS Code 侧栏 + 原生 Word（<code>.docx</code>）OOXML 手术刀直改</b>：一键 <code>锁定规范</code> 与语义角色选择，原生 OMML 离线 Cambria Math 实时预览并支持跨段无损复制粘贴公式<br /><b>VS Code Sidebar + Surgical OOXML Word (<code>.docx</code>) Editing</b>: One-click format lock, semantic role picker, live offline Cambria Math OMML preview, and lossless cross-paragraph equation copy/paste</sub>
 </p>
 
 <p align="center">
-  <img src="./docs/screenshots/03-ide-sidebar-revision-tags.png" alt="Out-of-band figure and paragraph revision tags synced with MCP alongside clean untouched Markdown" width="100%" />
+  <img src="./docs/screenshots/03-vscode-sidebar-md-math-tags.png" alt="VS Code split view editing clean Markdown alongside A4 paper preview with Cambria Math equations, three-line tables, and out-of-band tags" width="100%" />
   <br />
-  <sub><b>外挂插图 + 段落修改标签（绝不污染源码）</b>：左侧 <code>.md</code> 保持纯净，右侧原地给图片与任意段落标注待改备注、一键删除、右下角统一汇总并通过 MCP 同步给 AI<br /><b>Out-of-band figure &amp; paragraph tags (zero <code>.md</code> pollution)</b>: Clean Markdown on the left; figure/paragraph revision banners, one-click delete &amp; MCP sync on the right</sub>
+  <sub><b>VS Code 左右分屏写 Markdown</b>：左侧源码零污染，右侧仿 Word A4 纸面、Cambria Math 多行公式、三线表与外挂插图/段落待改标签<br /><b>VS Code Side-by-Side Markdown Writing</b>: Clean untouched source on the left; Word-style A4 paper, Cambria Math multi-line equations, three-line tables, and out-of-band figure/paragraph revision tags on the right</sub>
 </p>
 
 <p align="center">
-  <img src="./docs/screenshots/04-ide-sidebar-latex.png" alt="Native LaTeX (.tex) lossless editing and instant MathML preview inside IDE sidebar" width="100%" />
+  <img src="./docs/screenshots/04-history-partial-revert-and-models.png" alt="Scrollable history time machine with per-block partial revert, manual cleanup, and dynamic subagent model picker" width="100%" />
   <br />
-  <sub><b>原生 LaTeX（<code>.tex</code>）无损编辑与秒级预览</b>：零编译等待直出 <code>equation / align / cases</code> 自动编号公式、摘要、三线表与无扩展名 <code>\includegraphics</code>，支持 XeLaTeX/pdfLaTeX 真 PDF 或 Pandoc 一键导出 <code>.docx</code><br /><b>Native LaTeX (<code>.tex</code>) side-by-side editing</b>: Zero-compile-wait MathML rendering for <code>equation/align/cases</code>, abstract, booktabs tables &amp; extensionless figures, with XeLaTeX/pdfLaTeX PDF or Pandoc <code>.docx</code> export</sub>
+  <sub><b>纯滚动历史时光机 + 动态子代理模型选择器</b>：支持单块点击 <code>↩ 仅还原这一处</code>、手动删除与保留上限管理，实时拉取宿主可用模型并支持自定义模型 ID<br /><b>Scrollable History Time Machine + Dynamic Subagent Model Picker</b>: Per-hunk <code>↩ 仅还原这一处</code> partial revert, manual deletion, retention caps, live host model discovery, and custom model IDs</sub>
+</p>
+
+<p align="center">
+  <img src="./docs/screenshots/05-vscode-sidebar-latex.png" alt="Native LaTeX tex lossless sidebar editing and zero-compile-wait Cambria Math equation preview" width="100%" />
+  <br />
+  <sub><b>原生 LaTeX（<code>.tex</code>）无损编辑与秒级预览</b>：零编译等待直出 <code>equation / align / cases</code> 自动编号公式、摘要、三线表与无扩展名 <code>\includegraphics</code>，支持 XeLaTeX/pdfLaTeX 真 PDF 或 Pandoc 一键导出 <code>.docx</code><br /><b>Native LaTeX (<code>.tex</code>) Lossless Sidebar Editing</b>: Zero-compile-wait Cambria Math preview for <code>equation/align/cases</code>, abstract, booktabs tables &amp; extensionless figures, with XeLaTeX/pdfLaTeX PDF or Pandoc <code>.docx</code> export</sub>
 </p>
 
 ---
@@ -47,35 +53,35 @@
 
 支持 **VS Code、Cursor、Windsurf、Trae、OpenAI Codex、Antigravity 与独立伴侣窗**，一套本地服务 + 同一份共享数据，在所有 IDE / Agent 中无缝并行编辑论文。
 
-### 核心特性
-- **原生 Word（`.docx`）OOXML 手术刀级直改 + 按学校规范锁定写作**：直接打开并原地编辑 `.docx` 标题/正文/列表/表格（`core/engine/docx_bridge.py`），100% 原样保留页眉页脚、自动目录（`<w:sdt>`）、分节符、交叉引用书签与原生 Word OMML 公式（直出离线 `Cambria Math`）；写作时只需改内容与选语义角色（正文 / 一二三级标题 / 图表题注 / 列表），格式全程自动受选定规范约束，并支持「一键全篇套用学校格式」与**逐字节二进制时光机还原**。
-- **期刊 LaTeX 模板（`.tex / .cls / .zip`）与 Word 模板直接导入 + 无模板默认规范**：支持粘贴学校文字规范、直接导入官方 `.docx` 模板（自动提取页边距/字体/行距/标题样式）或期刊 LaTeX 模板压缩包/类文件（自动识别文档类、双栏、页边距并支持 `.md` 一键套模板导出 `.tex`）；若没有任何学校/期刊要求，内置中文硕论（1.5 倍 / 固定值 20 磅）、科研汇报与英文期刊默认规范开箱即用。
-- **原生支持 Markdown（`.md`）与 LaTeX（`.tex`）双格式**：`.tex` 走独立无损行级解析器（`tex-parser.js`），原生识别 `\section`、`equation/align/gather` 自动编号、`figure`（支持无扩展名 `\includegraphics` 自动寻图）、`tabular` 三线表、`abstract`、`itemize/enumerate` 与 `\cite/\eqref`，零编译等待直出离线 `Cambria Math` 公式，且与插图/段落外挂标签、MCP 完全互通。
-- **AI 协同防覆盖自动同步 + 改前自动备份时光机**：其他 Agent 修改 `.md` / `.tex` / `.docx` 或原位重画插图后 1.2s 内热刷新，并发编辑自动触发 `baseHash` 409 校验 + 整行锚定三方合并；每次检测到外部/AI 覆盖或 409 冲突前，后端**自动把您修改前的原版本钉选备份**至共享历史库（`~/.md-word-preview/history/`），AI 也可通过 MCP `create_snapshot` / `patch_docx_block` 主动拍改前快照；点击顶栏「历史」即可逐行 Diff 对比、复制全文或两步安全一键回退（恢复前也会自动备份当前版，绝不丢稿）。
-- **1-to-1 子代理并发修改提案与双视图审阅工作台（v2.3）**：标注多处段落与插图后，点击「🚀 复制派单」让主对话为每项标注开启独立子代理并发修改；所有子代理通过 MCP `submit_revision_proposal` 隔离暂存提案（不抢写原文件），侧栏纸面原地直出红绿文字 Diff 与新旧图并排对比，配合右侧可折叠「待验收审阅抽屉」支持逐条采纳、两步「一键全部采纳」、打回补意见或「拷给主对话」细聊（采纳前自动拍历史快照）。
-- **双虚线拖放分区 + 多格式筛选 + 宿主深色模式隔离**：将本地文件夹里的文件或 ADE 对话文件链接拖入侧栏时，自动弹出双虚线引导框（主蓝框「打开并编辑 `.md/.tex/.docx`」、辅紫框「导入格式要求/官方模板」）；文件选择器带 `MD/TEX/DOCX` 格式徽章与筛选，并支持一键关闭当前文档返回首页。
-- **外挂插图与段落修改标签（不污染原文件）**：既可给插图（含 Word 内嵌图）打标，也可悬停任意正文/公式/三线表点击 `🏷 标记待改`，原地标注 `待修改 / 修改中 / 待验收 / 已定稿`、一键删除或复制统一改稿清单，独立存于 `~/.md-word-preview/figure-tags.json` 与 `block-tags.json`（带跨进程文件锁），多 IDE 与 14 项 MCP 工具实时同步。
-- **跨平台真文档分页预览与导出**：`.docx` 直通本机 Microsoft Word COM / LibreOffice 出真分页 PNG（跳过 Pandoc）；`.md` 自动按选定格式生成并渲染 `.docx`；`.tex` 支持本机 `XeLaTeX / pdfLaTeX`（强制 `-no-shell-escape` 安全编译）真 PDF 预览或 `Pandoc` 一键导出 `.docx`。
+### 核心特性（`v2.4.0`）
+- **全新 Modern Studio 极简双主题 UI & 交互式引导**：采用清冷瓷白 / 深空黑曜中性基调配单主色靛蓝，两层顶栏无缝收口、带框即开启的 Word 风格开关、去重合并的单卡段内审阅提案，彻底隔离宿主深色模式 CSS 变量冲突；首次启动自带交互式新手引导，点击顶栏 `?` 可随时重开。
+- **预览区无损复制原公式 & Word 跨段原生公式粘贴**：在 `.md` / `.tex` / `.docx` 纸面预览中划选公式（或文字与公式混合选区）按 `Ctrl+C`，或点击独立公式右上角 `📋 复制公式`，即可直接复制原始 LaTeX 源码（`$...$` / `\(...\)` / `$$...$$` / `\begin{equation}`），粘贴回编辑区不丢格式；`.docx` 进一步支持将任意段落的原生 `<m:oMath>` 跨段无损粘贴到其他段落并实时预览。
+- **单文档「📍 改到这里」进度书签 & 双边缘极简导航**：摒弃冗余定稿标签（采纳 AI 提案后自动清理原待改标签，始终保持纸面干净）；支持给任意段落一键标记 `📍 改到这里` 并写一句给明天的备忘，下次打开在顶部极简面包屑栏一键 `📍 上次改到...` 跳回；左侧提供极简目录刻度条 + 面包屑搜索，右侧提供极简审阅刻度条 + `1/N ↑↓` 步进跳转，不额外弹出占屏侧栏面板。
+- **主对话 & 1-to-1 子代理统一段内提案审阅 + 动态模型拉取**：无论是主对话直接改稿还是 1-to-1 并发子代理改稿，均通过 `submit_revision_proposal` 在原文段落下方浮出统一单卡红绿 Diff / 新旧图对比（1 个主按钮 `✓ 采纳修改` + 3 个轻按钮 `不修改 / 打回重改 / 主对话细聊`）；顶栏与右边缘支持实时拉取当前宿主可用模型（Antigravity `agentapi` / VS Code `vscode.lm` / Codex 配置），并支持手动输入自定义模型 ID。
+- **原生 Word（`.docx`）手术刀直改 + 期刊 LaTeX / Word 模板导入**：直接原地改写 `.docx` 标题/正文/列表/三线表（`docx_bridge.py`），100% 保留页眉页脚、自动目录（`<w:sdt>`）、分节符、书签与原生 OMML 公式；提供 `锁定规范` + `全篇排版` + 语义角色选择器 + 软保护段双击确认解锁；支持导入官方 `.docx` 模板或期刊 LaTeX 模板（`.tex/.cls/.zip`），并配有双虚线拖放分区（编辑区 vs 格式模板区）、文件夹拖入与空白处 `Ctrl+V` 粘贴路径打开。
+- **原生 Markdown（`.md`）与 LaTeX（`.tex`）双格式 + 离线高精度公式**：`.tex` 走独立无损行级解析器（`tex-parser.js`），零编译等待直出 `equation/align/gather` 自动编号公式、`booktabs` 三线表、摘要与无扩展名 `\includegraphics`，内置离线 `Temml 0.14.1`（`Cambria Math`）+ `KaTeX 0.16.22` 自动兜底；支持 `XeLaTeX/pdfLaTeX`（强制 `-no-shell-escape`）真 PDF 预览、Microsoft Word / LibreOffice 真分页渲染与 `Pandoc` 一键导出 `.docx`。
+- **纯滚动历史时光机 + 按块局部回退 + 空间配额管理**：AI 或外部修改前自动拍快照备份至 `~/.md-word-preview/history/`，并发编辑自动触发 `baseHash` 409 校验与整行锚定三方合并，主对话与外部更新实时同步历史徽章；在「与当前文件对比」中支持对任意差异块点击 `↩ 仅还原这一处`（不波及同文档其他手改段落），并支持单条手动删除、一键清理旧版及自定义保留条数与空间上限。
+- **原生打包开箱即用**：Antigravity 插件已原生内置 `mcp_config.json`（自动配置 `NODE_USE_ENV_PROXY=0`）、`sidecars/word-preview/mcp` 与 `rules/AGENTS.md`（段内提案优先协作规范），一行同步或解压 Release zip 即可同时拥有侧栏 UI + 14 项 MCP 工具 + 协作规则；外挂插图/段落标签独立存储于 `~/.md-word-preview/`（跨进程文件锁），绝不污染论文源码。
 
 ### 架构总览
 ```text
 paper-pane/ (package: md-word-preview)
 ├── core/                      # 唯一共享本地服务与前端（零外部 npm 依赖）
 │   ├── server.mjs             # --port 0/3789 · --file · --data-dir · SSE /api/events
-│   ├── lib/                   # bridge · env · figure-tags · block-tags · proposals · history · runtime-registry
+│   ├── lib/                   # bridge · env · figure-tags · block-tags · bookmarks · proposals · history · agent-models · runtime-registry
 │   ├── engine/                # docx_bridge.py (OOXML 手术刀) · latex_template.py · render_word.py · format_builder.py
-│   └── public/                # 仿 Word 纸面编辑器 + 审阅队列抽屉 + 历史时光机 + 离线 vendor/temml & vendor/katex
-├── mcp/server.mjs             # 零依赖标准 stdio MCP (14 工具：预览联动 / 图段标签 / 1-to-1 并发提案 / 改前快照 / .docx 手术刀改写)
+│   └── public/                # Modern Studio 纸面编辑器 · 双边缘极简刻度条 · 统一段内审阅 · 按块回退时光机 · 交互式引导 · 离线 Temml/KaTeX
+├── mcp/server.mjs             # 零依赖标准 stdio MCP（14 项工具：预览联动 / 图段标签 / 统一段内提案 / 改前快照 / .docx 手术刀改写）
 ├── adapters/
 │   ├── vscode-ext/            # 1 个 .vsix 通吃 VS Code / Cursor / Windsurf / Trae
 │   ├── cli-app/               # 零 Electron 系统 Edge/Chrome --app 无边框伴侣窗
 │   ├── codex-skill/           # Codex 桌面端内置浏览器侧栏联动技能
-│   └── agy-plugin/            # Antigravity 原生右侧栏薄壳
+│   └── agy-plugin/            # Antigravity 原生右侧栏插件（内置 mcp_config.json + rules/AGENTS.md + 同步脚本）
 └── tests/                     # 跨三平台复合测试套件 + 无头浏览器 CDP 端到端回归
 ```
 
 ### 跨平台依赖说明
-- **纸面编辑模式（公式、分页、自动保存、插图/段落标签、MCP 联动）**：仅需 **Node.js ≥ 18.17**（零 Python / Office 依赖，三平台开箱即用；从源码打包 `.vsix` 需 Python `zipfile`）。
+- **纸面编辑模式（公式、分页、自动保存、进度书签、插图/段落标签、MCP 联动）**：仅需 **Node.js ≥ 18.17**（零 Python / Office 依赖，三平台开箱即用；从源码打包 `.vsix` 需 Python `zipfile`）。
 - **真文档分页预览 / `.docx` 导出（可选）**：Python 3.10+（`lxml`、`pymupdf`）+ `Pandoc`，以及 Windows 本机 Microsoft Word 或 macOS / Linux `LibreOffice`。
 
 ### 快速上手（按软件选对应薄壳）
@@ -85,20 +91,20 @@ paper-pane/ (package: md-word-preview)
    ```text
    请帮我把 https://github.com/flycloudW/paper-pane 克隆到本地合适目录，并根据我当前使用的 IDE / Agent 自动完成一站式配置：
    1. 检查 Node.js (>=18.17) 并运行 `npm run test:composite` 验证环境正常；
-   2. 若我用 VS Code / Cursor / Windsurf / Trae：运行 `npm run build:vsix` 并安装生成的 `dist/md-word-preview-*.vsix`；
+   2. 若我用 VS Code / Cursor / Windsurf / Trae：运行 `npm run build:vsix` 并安装生成的 `dist/md-word-preview-2.4.0.vsix`；
    3. 若我用 OpenAI Codex：在 `~/.codex/config.toml` 注册 `mcp/server.mjs`（加环境变量 `MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW=1`，使界面直接嵌在 Codex 内置浏览器侧栏）并复制 `adapters/codex-skill/SKILL.md` 到 `~/.codex/skills/md-word-preview/SKILL.md`；
-   4. 若我用 Antigravity：运行 `node adapters/agy-plugin/sync-to-agy.mjs --apply` 安装原生右侧栏插件；
-   5. 全部配好后给我验证结果，并告诉我怎么打开第一个 `.md` 文件。
+   4. 若我用 Antigravity：运行 `node adapters/agy-plugin/sync-to-agy.mjs --apply` 一行安装原生右侧栏插件（已自动打包内置 MCP 服务、mcp_config.json 与 rules/AGENTS.md，无需手动额外配 MCP）；
+   5. 全部配好后给我验证结果，并告诉我怎么打开第一个 `.md` / `.tex` / `.docx` 文件。
    ```
 
 1. **VS Code / Cursor / Windsurf / Trae（单文件 `.vsix`）**：
-   直接从 [GitHub Releases](https://github.com/flycloudW/paper-pane/releases) 下载 `md-word-preview-*.vsix` 安装，或本地一行构建：
+   直接从 [GitHub Releases](https://github.com/flycloudW/paper-pane/releases) 下载 `md-word-preview-2.4.0.vsix` 安装，或本地一行构建：
    ```bash
    npm run build:vsix
-   code --install-extension dist/md-word-preview-2.3.0.vsix
+   code --install-extension dist/md-word-preview-2.4.0.vsix
    # 或在 Cursor / Windsurf / Trae 扩展面板选择 "Install from VSIX..."
    ```
-   安装后在活动栏打开 **PaperPane 论文侧栏** 并拖入右侧 **Secondary Side Bar（辅助侧栏）** 常驻，支持自动跟随当前 `.md` / `.tex` 文件，也支持右键 `.docx` 直接打开。
+   安装后在活动栏打开 **PaperPane 论文侧栏** 并拖入右侧 **Secondary Side Bar（辅助侧栏）** 常驻，支持自动跟随当前 `.md` / `.tex` 文件，也支持右键 `.docx`、拖入文件夹或空白处 `Ctrl+V` 粘贴路径打开。
 
 2. **OpenAI Codex（桌面端内置浏览器侧栏 + MCP）**：
    - 在 `~/.codex/config.toml` 注册 MCP（`MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW = "1"` 避免弹外部窗，直接嵌进 Codex 内置 `@browser` 侧栏）：
@@ -115,8 +121,12 @@ paper-pane/ (package: md-word-preview)
    - 可选：将 `adapters/codex-skill/SKILL.md` 复制到 `~/.codex/skills/md-word-preview/SKILL.md`。
    - 或在 Codex 内置终端跑 `node core/server.mjs --port 3789`，再于 Codex 右侧内置浏览器打开 `http://127.0.0.1:3789`。
 
-3. **Antigravity（原生右侧栏插件）**：
-   - 解压 Release 中的 `md-word-preview-agy-plugin.zip` 到 `~/.gemini/config/plugins/`，或运行 `node adapters/agy-plugin/sync-to-agy.mjs --apply`。
+3. **Antigravity（原生右侧栏插件，内置 MCP + 协作规则开箱即用）**：
+   - 解压 Release 中的 `md-word-preview-agy-plugin.zip` 到 `~/.gemini/config/plugins/`，或在仓库中运行：
+   ```bash
+   node adapters/agy-plugin/sync-to-agy.mjs --apply
+   ```
+   - 插件包已原生内置 `sidecars/word-preview/mcp`、`mcp_config.json`（自动配置 `NODE_USE_ENV_PROXY=0`）与 `rules/AGENTS.md`（段内提案优先协作规范），同步或解压后即可直接拥有侧栏 UI + 14 项 MCP 工具 + 协作规则。
 
 4. **独立无边框伴侣窗（任意终端）**：
    ```bash
@@ -135,18 +145,20 @@ paper-pane/ (package: md-word-preview)
 
 ## English
 
-A local-first **Markdown (`.md`), LaTeX (`.tex`), and Word (`.docx`)** live paper editor & AI co-editing sidebar for **VS Code, Cursor, Windsurf, Trae, OpenAI Codex, Antigravity, and standalone terminals** — powered by one shared local server and one shared data directory (`~/.md-word-preview`).
+A local-first **Markdown (`.md`), LaTeX (`.tex`), and Word (`.docx`)** live paper editor & AI review sidebar for **VS Code, Cursor, Windsurf, Trae, OpenAI Codex, Antigravity, and standalone terminals** — powered by one shared local server and one shared data directory (`~/.md-word-preview`).
 
-### Key Features
-- **Surgical OOXML Word (`.docx`) Editing & Format-Locked Writing**: Edit `.docx` headings, paragraphs, lists, and tables directly in-place (`core/engine/docx_bridge.py`) while 100% preserving headers, footers, TOC (`<w:sdt>`), section breaks, bookmarks, and native Word OMML equations (rendered in Cambria Math). Focus solely on content and semantic roles while locking formatting to your university/journal spec — with one-click full-document format application and byte-exact binary rollback.
-- **Direct Word & Journal LaTeX Template Import + Built-in Defaults**: Paste text rules, import official `.docx` templates (auto-extracting margins, fonts, spacing, and headings), or import journal LaTeX `.tex`/`.cls`/`.zip` templates (auto-detecting class, twocolumn, margins, and exporting Markdown into the template). When no template is required, built-in Chinese thesis and English academic journal defaults work out of the box.
-- **Native Markdown (`.md`) & LaTeX (`.tex`) Editing**: Lossless line-level LaTeX block editor (`tex-parser.js`) + offline `Temml 0.14.1` (`Cambria Math`) & `KaTeX 0.16.22` fallback with zero compile wait.
-- **1-to-1 Parallel Subagent Revision Proposals & Dual-View Review Workbench (v2.3)**: Annotate multiple paragraphs/figures and dispatch parallel subagents that stage non-destructive edits via `submit_revision_proposal` without overwriting each other. Review inline red-green text diffs and side-by-side old/new figure comparisons directly on the paper or in the collapsible Review Queue Drawer, with single/batch atomic accept (auto-snapshotting first), inline rejection feedback, and dual-zone dashed drag-and-drop (Edit vs. Import Format Template).
-- **Conflict-Safe AI Co-Editing, Pre-AI Auto-Backup & 14-Tool MCP**: Auto-reloads external edits within 1.2s, auto-pins pre-AI snapshots (text + binary `.docx`) into `~/.md-word-preview/history/`, supports out-of-band figure & paragraph revision tags, and exposes 14 stdio MCP tools (`read_docx_blocks`, `patch_docx_block`, `apply_format_spec_to_docx`, `list_revision_queue`, `submit_revision_proposal`, `list_proposals`, `reply_proposal_feedback`, etc.).
+### Key Features (`v2.4.0`)
+- **Modern Studio Dual-Theme UI & Interactive Onboarding**: Crisp porcelain-light and deep-obsidian-dark neutral palettes anchored by a single indigo accent, seamless two-tier header, Word-style bordered active toggles, deduplicated single-card inline review proposals, full isolation from host IDE dark-mode CSS variable conflicts, and an interactive first-run onboarding tour (re-openable anytime via `?` in the header).
+- **Lossless Preview Formula Copy & Cross-Paragraph `.docx` OMML Paste**: Select any equation (or mixed text + equation range) in `.md` / `.tex` / `.docx` paper preview and press `Ctrl+C`, or click `📋 复制公式` on display equations, to copy the exact raw LaTeX source (`$...$` / `\(...\)` / `$$...$$` / `\begin{equation}`). In `.docx`, copy native `<m:oMath>` equations from any paragraph and paste them losslessly across paragraphs with live Cambria Math preview.
+- **Single-Doc `📍 改到这里` Progress Bookmark & Dual Minimalist Edge Rails**: Retires redundant finalized tags (accepting an AI proposal automatically clears its pending tag to keep the paper uncluttered). Pin a single `📍 改到这里` progress bookmark with a note-to-tomorrow on any paragraph, then jump straight back via the top breadcrumb pill (`📍 上次改到...`) next session. Minimalist left outline rail (with breadcrumb search) and right review rail (with `1/N ↑↓` stepping) keep navigation effortless without popping out space-hogging drawers.
+- **Unified Inline Proposals (Main Chat & 1-to-1 Subagents) + Live Model Picker**: Whether edits come from main chat or parallel 1-to-1 subagents, `submit_revision_proposal` stages a unified single-card red-green diff or side-by-side image comparison directly under the target block (one primary `✓ 采纳修改` button + three subtle actions: dismiss, request revision, or discuss in main chat). Live-fetch available host models (`agentapi`, `vscode.lm`, Codex config) or enter a custom model ID right from the top bar and right edge.
+- **Surgical OOXML Word (`.docx`) Editing & Template Import**: Edit `.docx` headings, paragraphs, lists, and tables in-place (`core/engine/docx_bridge.py`) while 100% preserving headers, footers, TOC (`<w:sdt>`), section breaks, bookmarks, and native OMML equations. Includes format lock, one-click full-document formatting, semantic role picker, double-click unlock for soft-protected blocks, dual-zone dashed drag-and-drop (Edit vs. Format Template), folder drag-in, blank-area `Ctrl+V` path open, and direct `.docx` / journal LaTeX (`.tex`/`.cls`/`.zip`) template import.
+- **Scrollable History Time Machine with Per-Hunk Partial Revert & Retention Quota**: Auto-snapshots before external/AI edits, performs 409 conflict-safe line-anchored three-way merges, and live-syncs the history badge on external updates. Revert any individual diff hunk with one click (`↩ 仅还原这一处`) without touching other manual edits, delete single entries, prune old snapshots, and configure count/size retention caps.
+- **Out-of-the-Box Bundled Packaging & 14-Tool MCP**: The Antigravity plugin ships with embedded `sidecars/word-preview/mcp`, `mcp_config.json` (preconfigured with `NODE_USE_ENV_PROXY=0`), and `rules/AGENTS.md` (inline-proposal-first workflow) — one sync or zip extract gives you the sidebar UI, all 14 stdio MCP tools, and collaboration rules immediately.
 
 ### Requirements
-- **Paper Edit Mode (math, visual A4 pagination, auto-save, figure & paragraph tags, MCP)**: **Node.js ≥ 18.17** only (zero npm runtime deps, zero Python/Office needed; building `.vsix` from source uses Python `zipfile`).
-- **Real Document Preview / `.docx` Export (optional)**: Python 3.10+ (`lxml`, `pymupdf`) + `Pandoc`, plus Microsoft Word (Windows) or `LibreOffice` (macOS / Linux).
+- **Paper Edit Mode (offline Temml `Cambria Math` + KaTeX fallback, visual A4 pagination, auto-save, bookmarks, figure & paragraph tags, MCP)**: **Node.js ≥ 18.17** only (zero npm runtime deps, zero Python/Office needed; building `.vsix` from source uses Python `zipfile`).
+- **Real Document Preview / `.docx` Export (optional)**: Python 3.10+ (`lxml`, `pymupdf`) + `Pandoc`, plus Microsoft Word (Windows) or `LibreOffice` (macOS / Linux); `XeLaTeX`/`pdfLaTeX` for native `.tex` PDF rendering.
 
 ### Quick Start
 
@@ -155,26 +167,27 @@ A local-first **Markdown (`.md`), LaTeX (`.tex`), and Word (`.docx`)** live pape
    ```text
    Clone https://github.com/flycloudW/paper-pane to a clean local folder and configure it automatically for my current IDE / Agent:
    1. Verify Node.js (>=18.17) and run `npm run test:composite` to confirm the environment works;
-   2. If I'm using VS Code / Cursor / Windsurf / Trae: run `npm run build:vsix` and install the generated `dist/md-word-preview-*.vsix`;
+   2. If I'm using VS Code / Cursor / Windsurf / Trae: run `npm run build:vsix` and install the generated `dist/md-word-preview-2.4.0.vsix`;
    3. If I'm using OpenAI Codex: register `mcp/server.mjs` in `~/.codex/config.toml` (with `MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW=1` so it opens inside Codex's built-in browser sidebar) and copy `adapters/codex-skill/SKILL.md` to `~/.codex/skills/md-word-preview/SKILL.md`;
-   4. If I'm using Antigravity: run `node adapters/agy-plugin/sync-to-agy.mjs --apply` to install the native side-pane plugin;
-   5. Verify the setup and tell me how to open my first Markdown file.
+   4. If I'm using Antigravity: run `node adapters/agy-plugin/sync-to-agy.mjs --apply` to install the native side-pane plugin (includes bundled MCP server, mcp_config.json, and rules/AGENTS.md out of the box);
+   5. Verify the setup and tell me how to open my first `.md` / `.tex` / `.docx` file.
    ```
 
 1. **VS Code / Cursor / Windsurf / Trae (`.vsix`)**:
-   Download prebuilt `md-word-preview-*.vsix` from [GitHub Releases](https://github.com/flycloudW/paper-pane/releases), or build locally:
+   Download prebuilt `md-word-preview-2.4.0.vsix` from [GitHub Releases](https://github.com/flycloudW/paper-pane/releases), or build locally:
    ```bash
    npm run build:vsix
-   code --install-extension dist/md-word-preview-2.3.0.vsix
+   code --install-extension dist/md-word-preview-2.4.0.vsix
    ```
-   Open **PaperPane 论文侧栏** in the Activity Bar and drag it into the **Secondary Side Bar** (auto-follows active `.md` / `.tex` files, and right-click `.docx` to open in-place).
+   Open **PaperPane 论文侧栏** in the Activity Bar and drag it into the **Secondary Side Bar** (auto-follows active `.md` / `.tex` files; right-click `.docx`, drag folders in, or paste a file path with `Ctrl+V` on blank areas).
 2. **OpenAI Codex (In-App Browser Side Pane + MCP)**:
    Register `mcp/server.mjs` in `~/.codex/config.toml` with `MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW = "1"` (see config snippet above) and optionally copy `adapters/codex-skill/SKILL.md` to `~/.codex/skills/md-word-preview/SKILL.md`, or run `node core/server.mjs --port 3789` and open `http://127.0.0.1:3789` in Codex's right-side Browser pane.
-3. **Antigravity**: Unzip `md-word-preview-agy-plugin.zip` into `~/.gemini/config/plugins/` or run `node adapters/agy-plugin/sync-to-agy.mjs --apply`.
+3. **Antigravity (Native Side-Pane Plugin with Bundled MCP & Rules)**:
+   Unzip `md-word-preview-agy-plugin.zip` into `~/.gemini/config/plugins/` or run `node adapters/agy-plugin/sync-to-agy.mjs --apply`. The bundle natively ships `sidecars/word-preview/mcp`, `mcp_config.json` (`NODE_USE_ENV_PROXY=0`), and `rules/AGENTS.md`, enabling the sidebar UI, 14 MCP tools, and inline-proposal workflow out of the box.
 4. **Standalone Frameless Companion**: `node adapters/cli-app/index.mjs path/to/chapter.md`
 
 ### Testing & Environment
-- Env vars: `MD_WORD_PREVIEW_DATA_DIR`, `MD_WORD_PREVIEW_PYTHON`, `MD_WORD_PREVIEW_RENDER_BACKEND` (`auto`/`word`/`libreoffice`), `MD_WORD_PREVIEW_SOFFICE`.
+- Env vars: `MD_WORD_PREVIEW_DATA_DIR`, `MD_WORD_PREVIEW_PYTHON`, `MD_WORD_PREVIEW_RENDER_BACKEND` (`auto`/`word`/`libreoffice`), `MD_WORD_PREVIEW_SOFFICE`, `MD_WORD_PREVIEW_TEX_ENGINE` (`auto`/`xelatex`/`pdflatex`/`pandoc`).
 - Tests: `npm run test:check` · `npm run build:vsix` · `npm run test:composite` · `python tests/e2e_cdp.py`.
 
 ### License

@@ -41,9 +41,10 @@ jobs:
           from pathlib import Path
           stage = Path("dist/_agy_stage/md-word-preview")
           shutil.rmtree(stage.parent, ignore_errors=True)
-          ignore = shutil.ignore_patterns("__pycache__", "*.pyc", "*.lock", "*.tmp", "cache", "history", "staged_assets", "state.json", "figure-tags.json", "block-tags.json", "proposals.json", "runtime.json", "sync-to-agy.mjs")
+          ignore = shutil.ignore_patterns("__pycache__", "*.pyc", "*.lock", "*.tmp", "cache", "history", "staged_assets", "state.json", "figure-tags.json", "block-tags.json", "bookmarks.json", "proposals.json", "runtime.json", "sync-to-agy.mjs")
           shutil.copytree("adapters/agy-plugin", stage, ignore=ignore)
           shutil.copytree("core", stage / "sidecars/word-preview/core", ignore=ignore)
+          shutil.copytree("mcp", stage / "sidecars/word-preview/mcp", ignore=ignore)
           for f in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
               shutil.copy2(f, stage / f)
           out = Path("dist/md-word-preview-agy-plugin.zip")
@@ -61,22 +62,21 @@ jobs:
           body: |
             ## PaperPane ${{ github.ref_name }} *(formerly `md-word-preview`)*
 
-            **跨平台、多 ADE 通用 Markdown / LaTeX / Word 论文实时编辑与 AI 子代理审阅侧栏**（1 个共享核心 + 3 个薄壳 + 14 项标准 MCP）
+            **跨平台、多 ADE 通用 Markdown / LaTeX / Word 论文实时编辑与 AI 审阅侧栏**（1 个共享核心 + 3 个薄壳 + 14 项标准 MCP）
             **Cross-platform, multi-ADE live paper editor & AI review sidebar for Markdown (`.md`), LaTeX (`.tex`), and Word (`.docx`)** (1 shared core + 3 thin adapters + 14-tool stdio MCP)
 
             ### 预构建安装包 / Prebuilt Artifacts
             - **`md-word-preview-*.vsix`**：单文件支持 **VS Code / Cursor / Windsurf / Trae**（在扩展面板选择 `Install from VSIX...` 或运行 `code --install-extension`）
-            - **`md-word-preview-agy-plugin.zip`**：**Antigravity** 原生右侧栏插件（解压至 `~/.gemini/config/plugins/`）
+            - **`md-word-preview-agy-plugin.zip`**：**Antigravity** 原生右侧栏插件（解压至 `~/.gemini/config/plugins/`；已原生内置 `sidecars/word-preview/mcp`、`mcp_config.json` 与 `rules/AGENTS.md`，开箱即用侧栏 UI + 14 项 MCP 工具 + 段内提案协作规范）
             - **OpenAI Codex / 独立伴侣窗**：直接克隆仓库按 README 快速开始或复制「AI 一键自动配置提示词」即可接入内置浏览器侧栏与标准 MCP。
 
             ### 核心亮点 / Highlights
-            - **原生 Word（`.docx`）OOXML 手术刀级直改 + 按学校规范锁定写作**：直接打开并原地改写 `.docx` 标题/正文/列表/三线表，100% 保留页眉页脚、自动目录、分节符、交叉引用书签与原生 OMML 公式（直出离线 Cambria Math）；支持导入官方 `.docx` 模板自动提取样式、按语义角色锁定格式写作、一键全篇套用学校规范与**逐字节二进制时光机还原**
-            - **期刊 LaTeX 模板（`.tex / .cls / .zip`）直接导入 + 无模板默认学术规范**：支持直接导入 IEEE / Elsevier / Springer / 学校官方 LaTeX 模板压缩包或 `.cls/.tex`，自动识别文档类、双栏、页边距与字体，并支持把 Markdown 一键套模板导出 `.tex`；无任何要求时内置中英文默认学术规范开箱即用
-            - **原生支持 Markdown（`.md`）与 LaTeX（`.tex`）双格式**：`.tex` 零编译等待直出 `equation/align/cases` 自动编号公式、无扩展名 `\includegraphics`、`booktabs` 三线表与摘要，支持 `XeLaTeX/pdfLaTeX` 真 PDF 或 `Pandoc` 一键导出 `.docx`
-            - 离线 `Temml 0.14.1` (原生 MathML / `Cambria Math`) + `KaTeX 0.16.22` 自动兜底
-            - **AI 改前自动快照与版本时光机**：检测到外部/AI 覆盖或 409 并发冲突前自动钉选备份你的原版本至共享 `history/` 仓库，提供逐行 Diff 比对、手动里程碑快照与两步安全回退（恢复前也会自动备份当前版，绝不丢稿）
-            - **1-to-1 子代理并发修改提案与双视图审阅工作台**：给多处段落/插图打标后一键复制并发派单指令，多个子代理通过 `submit_revision_proposal` 隔离暂存修改不互撞；纸面原地直出红绿 Diff / 新旧图并排对比，配合右侧可折叠审阅队列抽屉支持单条采纳、两步「一键全部采纳」、打回补意见与「拷给主对话」细聊（采纳前自动拍历史快照）
-            - **双虚线拖放分区 + 深色模式高对比度 + 关闭文件回首页**：拖入文件夹文件或 ADE 对话链接时以双虚线分区清晰区分「打开并编辑文档（`.md`/`.tex`/`.docx`）」与「导入格式要求/模板」，文件选择器新增 `MD/TEX/DOCX` 格式徽章与筛选，并彻底隔离宿主深色模式 CSS 变量冲突
+            - **全新 Modern Studio 极简双主题 UI & 交互式新手引导**：清冷瓷白 / 深空黑曜中性基调配单主色靛蓝，两层顶栏无缝收口、带框即开启的 Word 风格开关、彻底隔离宿主深色模式 CSS 变量冲突；首次启动自带交互式引导，顶栏 `?` 可随时重开
+            - **预览区无损复制原公式 & Word 跨段原生公式粘贴**：在 `.md` / `.tex` / `.docx` 纸面预览中划选公式（或文字+公式混合选区）按 `Ctrl+C`，或点击独立公式右上角 `📋 复制公式`，直接复制原始 LaTeX 源码；`.docx` 支持任意段落原生 `<m:oMath>` 跨段无损粘贴并实时预览（离线 `Temml 0.14.1` Cambria Math + `KaTeX 0.16.22` 兜底）
+            - **单文档「📍 改到这里」进度书签 & 双边缘极简导航**：采纳 AI 提案后自动清理原待改标签保持纸面整洁；任意段落可一键标记 `📍 改到这里` 并写给明天的备忘，下次打开在顶部面包屑栏一键 `📍 上次改到...` 跳回；左侧极简目录刻度条 + 面包屑搜索，右侧极简审阅刻度条 + `1/N ↑↓` 步进跳转
+            - **主对话 & 1-to-1 子代理统一段内提案审阅 + 动态模型拉取**：无论是主对话还是 1-to-1 并发子代理改稿，均通过 `submit_revision_proposal` 在原文段落下方呈现去重合并单卡红绿 Diff / 新旧图对比（`✓ 采纳修改` + `不修改 / 打回重改 / 主对话细聊`）；顶栏与右边缘实时拉取当前宿主可用模型并支持自定义模型 ID
+            - **原生 Word（`.docx`）OOXML 手术刀直改 + 期刊 LaTeX / Word 模板导入**：`锁定规范` + `全篇排版` + 双虚线拖放分区（编辑区 vs 格式模板区）+ 文件夹拖入与空白处 `Ctrl+V` 粘贴路径打开 + 软保护段双击确认解锁；100% 保留页眉页脚、目录、分节符、书签与原生公式
+            - **纯滚动历史时光机 + 按块局部回退 + 空间配额管理**：AI 改前自动备份 + 并发编辑三方合并防丢稿 + 外部更新实时同步历史徽章；支持对任意差异块一键 `↩ 仅还原这一处`、单条删除、清理旧版与保留条数/空间上限设置
             - **14 项标准 MCP 工具实时联动**：`open_in_preview` / 图段标签 / `create_snapshot` & `list_history` / `read_docx_blocks` & `patch_docx_block` & `apply_format_spec_to_docx` / `list_revision_queue` & `submit_revision_proposal` & `list_proposals` & `reply_proposal_feedback`
             - 开源许可：`MIT + NO CLAUDE License (MITNC-1.0)`
           files: |
