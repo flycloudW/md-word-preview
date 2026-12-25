@@ -894,8 +894,8 @@ async function testSubagentProposalQueueAndDropResolution(root) {
       (await fetch(`${srv.url}/api/block-tags?file=${encodeURIComponent(mdPath)}`, { headers: hdr })).json(),
       (await fetch(`${srv.url}/api/figure-tags?file=${encodeURIComponent(mdPath)}`, { headers: hdr })).json(),
     ]);
-    assert.ok(bAfter.items.length === 2 && bAfter.items.every((x) => x.status === 'doing' && x.note === ''), `Accepted blocks must stay doing with cleared note: ${JSON.stringify(bAfter.items)}`);
-    assert.ok(fAfter.items.length === 1 && fAfter.items[0].status === 'doing' && fAfter.items[0].note === '', `Accepted figure must stay doing with cleared note: ${JSON.stringify(fAfter.items)}`);
+    assert.equal(bAfter.items.length, 0, `Accepted blocks must auto-clear tag cleanly: ${JSON.stringify(bAfter.items)}`);
+    assert.equal(fAfter.items.length, 0, `Accepted figure must auto-clear tag cleanly: ${JSON.stringify(fAfter.items)}`);
 
     // 4b. Security regressions: non-image figure target rejected, rejecting accepted proposal blocked, resolve into dataDir blocked
     const rNonImg = await fetch(`${srv.url}/api/proposals/submit`, {
@@ -1394,6 +1394,126 @@ async function testAgentModelDiscoveryCustomAndDispatch(root) {
   console.log('PASS [15] Dynamic agent model discovery + custom model persistence + /_sidecar model/title validation');
 }
 
+async function testProgressBookmarkAndDocxOmmlCopyPaste(root) {
+  const py = detectPython();
+  const dataDir = join(root, 'bm_data');
+  const workDir = join(root, 'bm_work');
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(workDir, { recursive: true });
+  const mdPath = join(workDir, 'bm_ch.md');
+  writeFileSync(mdPath, '# 进度书签章\n\n第一段测试。\n\n## 1.2 实验分析\n\n第二段停顿点。\n', 'utf8');
+
+  const srv = await startServer({ port: 0, dataDir, token: 'bm_tok_777', registerRuntime: false });
+  const hdr = { 'X-Sidecar-Token': srv.token, 'Content-Type': 'application/json' };
+  try {
+    // 1. Progress bookmark: null -> set -> move forward (single per doc) -> clear + tagsStamp sync
+    const stBeforeBm = await (await fetch(`${srv.url}/api/file/stat?path=${encodeURIComponent(mdPath)}`, { headers: hdr })).json();
+    const b0 = await (await fetch(`${srv.url}/api/bookmark?file=${encodeURIComponent(mdPath)}`, { headers: hdr })).json();
+    assert.equal(b0.ok && b0.bookmark === null, true, JSON.stringify(b0));
+    const b1 = await (await fetch(`${srv.url}/api/bookmark`, {
+      method: 'POST', headers: hdr,
+      body: JSON.stringify({ mdPath, anchor: 'a1', heading: '进度书签章', snippet: '第一段测试。', note: '明天继续' }),
+    })).json();
+    assert.equal(b1.ok && b1.bookmark.note === '明天继续', true, JSON.stringify(b1));
+    assert.ok(typeof b1.tagsStamp === 'string' && b1.tagsStamp.length > 0, `POST /api/bookmark missing tagsStamp: ${JSON.stringify(b1)}`);
+    const stAfterBm1 = await (await fetch(`${srv.url}/api/file/stat?path=${encodeURIComponent(mdPath)}`, { headers: hdr })).json();
+    assert.notEqual(stAfterBm1.tagsStamp, stBeforeBm.tagsStamp, 'GET /api/file/stat tagsStamp did not change after setting bookmark');
+    const b2 = await (await fetch(`${srv.url}/api/bookmark`, {
+      method: 'POST', headers: hdr,
+      body: JSON.stringify({ mdPath, anchor: 'a2', heading: '1.2 实验分析', snippet: '第二段停顿点。', note: '补图1-2' }),
+    })).json();
+    assert.equal(b2.ok && b2.bookmark.anchor === 'a2' && b2.bookmark.heading === '1.2 实验分析', true, JSON.stringify(b2));
+    assert.ok(typeof b2.tagsStamp === 'string' && b2.tagsStamp.length > 0, JSON.stringify(b2));
+    const bGet = await (await fetch(`${srv.url}/api/bookmark?file=${encodeURIComponent(mdPath)}`, { headers: hdr })).json();
+    assert.equal(bGet.bookmark.anchor, 'a2');
+    const bClr = await (await fetch(`${srv.url}/api/bookmark`, {
+      method: 'POST', headers: hdr, body: JSON.stringify({ mdPath, clear: true }),
+    })).json();
+    assert.equal(bClr.ok && bClr.bookmark === null, true);
+    assert.ok(typeof bClr.tagsStamp === 'string' && bClr.tagsStamp.length > 0, JSON.stringify(bClr));
+    const stAfterClr = await (await fetch(`${srv.url}/api/file/stat?path=${encodeURIComponent(mdPath)}`, { headers: hdr })).json();
+    assert.notEqual(stAfterClr.tagsStamp, stAfterBm1.tagsStamp, 'GET /api/file/stat tagsStamp did not change after clearing bookmark');
+
+    // 2. .docx OMML-to-LaTeX export + cross-paragraph extraOmmls lossless paste + XXE/invalid-tag rejection
+    if (py.ok) {
+      const ommlDocx = join(workDir, 'omml_copy.docx');
+      const mkPy = [
+        'import sys, zipfile',
+        'W="http://schemas.openxmlformats.org/wordprocessingml/2006/main"; M="http://schemas.openxmlformats.org/officeDocument/2006/math"',
+        'ct="""<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"""',
+        'rels="""<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"""',
+        'doc=f"""<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{W}" xmlns:m="{M}"><w:body><w:p><w:r><w:t>原段含公式 </w:t></w:r><m:oMath><m:f><m:num><m:r><m:t>ε</m:t></m:r></m:num><m:den><m:r><m:t>2</m:t></m:r></m:den></m:f></m:oMath><w:r><w:t>。</w:t></w:r></w:p><w:p><w:r><w:t>目标段落等待粘贴。</w:t></w:r></w:p></w:body></w:document>"""',
+        'with zipfile.ZipFile(sys.argv[1], "w") as z: z.writestr("[Content_Types].xml", ct); z.writestr("_rels/.rels", rels); z.writestr("word/document.xml", doc)',
+      ].join('\n');
+      assert.equal(spawnSync(py.command, [...py.prefixArgs, '-c', mkPy, ommlDocx], { encoding: 'utf8', windowsHide: true }).status, 0);
+
+      const d0 = await (await fetch(`${srv.url}/api/file?path=${encodeURIComponent(ommlDocx)}`, { headers: hdr })).json();
+      const im0 = d0.docx.blocks[0].inlineMaths[0];
+      assert.ok(im0 && im0.latex && im0.latex.includes('\\frac') && im0.ommlXml && im0.ommlXml.includes('oMath'), JSON.stringify(im0));
+
+      const pPaste = await (await fetch(`${srv.url}/api/docx/patch`, {
+        method: 'POST', headers: hdr,
+        body: JSON.stringify({
+          path: ommlDocx, baseHash: d0.contentHash, op: 'update', bodyIndex: 1,
+          text: '目标段落已粘贴 ⟦粘贴公式1⟧ 完成。', role: 'paragraph',
+          extraOmmls: { '⟦粘贴公式1⟧': im0.ommlXml },
+        }),
+      })).json();
+      assert.equal(pPaste.ok, true, JSON.stringify(pPaste));
+      assert.ok(pPaste.docx.blocks[1].inlineMaths.length === 1 && pPaste.docx.blocks[1].inlineMaths[0].latex.includes('\\frac'), JSON.stringify(pPaste.docx.blocks[1]));
+
+      // Reject XXE / non-oMath payload cleanly
+      const pEvil = await fetch(`${srv.url}/api/docx/patch`, {
+        method: 'POST', headers: hdr,
+        body: JSON.stringify({
+          path: ommlDocx, baseHash: pPaste.contentHash, op: 'update', bodyIndex: 1,
+          text: '试图注入 ⟦粘贴公式1⟧', role: 'paragraph',
+          extraOmmls: { '⟦粘贴公式1⟧': '<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><w:r xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>' },
+        }),
+      });
+      assert.equal(pEvil.status, 400, 'Non-oMath / XXE extraOmmls must return 400');
+
+      // Reject nested OOXML subtree injection vectors (fldSimple, fldChar/instrText, hyperlink, XML comment) -> all 400
+      const M_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/math';
+      const W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+      const R_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+      const subtreeInjections = [
+        ['fldSimple', `<m:oMath xmlns:m="${M_NS}" xmlns:w="${W_NS}"><w:fldSimple w:instr="INCLUDEPICTURE http://evil.test/x"/></m:oMath>`],
+        ['fldChar+instrText', `<m:oMath xmlns:m="${M_NS}" xmlns:w="${W_NS}"><w:r><w:fldChar w:fldCharType="begin"/><w:instrText>DDEAUTO cmd</w:instrText></w:r></m:oMath>`],
+        ['hyperlink', `<m:oMath xmlns:m="${M_NS}" xmlns:w="${W_NS}" xmlns:r="${R_NS}"><w:hyperlink r:id="rId1"><w:r><w:t>x</w:t></w:r></w:hyperlink></m:oMath>`],
+        ['xml-comment', `<m:oMath xmlns:m="${M_NS}"><!-- comment --><m:r><m:t>x</m:t></m:r></m:oMath>`],
+      ];
+      for (const [label, payloadXml] of subtreeInjections) {
+        const rInj = await fetch(`${srv.url}/api/docx/patch`, {
+          method: 'POST', headers: hdr,
+          body: JSON.stringify({
+            path: ommlDocx, baseHash: pPaste.contentHash, op: 'update', bodyIndex: 1,
+            text: '试图子树注入 ⟦粘贴公式1⟧', role: 'paragraph',
+            extraOmmls: { '⟦粘贴公式1⟧': payloadXml },
+          }),
+        });
+        assert.equal(rInj.status, 400, `Subtree OOXML injection (${label}) must return 400, got ${rInj.status}`);
+      }
+
+      // Reject > 32 extraOmmls entries with 400 (no silent truncation)
+      const tooManyOmmls = {};
+      for (let i = 1; i <= 33; i++) tooManyOmmls[`⟦粘贴公式${i}⟧`] = im0.ommlXml;
+      const rTooMany = await fetch(`${srv.url}/api/docx/patch`, {
+        method: 'POST', headers: hdr,
+        body: JSON.stringify({
+          path: ommlDocx, baseHash: pPaste.contentHash, op: 'update', bodyIndex: 1,
+          text: '超限粘贴 ⟦粘贴公式1⟧', role: 'paragraph',
+          extraOmmls: tooManyOmmls,
+        }),
+      });
+      assert.equal(rTooMany.status, 400, `>32 extraOmmls must return 400, got ${rTooMany.status}`);
+    }
+  } finally {
+    await srv.close();
+  }
+  console.log('PASS [16] Progress bookmark API (tagsStamp) + .docx OMML-to-LaTeX & extraOmmls subtree-injection / limit guards');
+}
+
 async function main() {
   const root = mkdtempSync(join(tmpdir(), 'mdwp-composite-'));
   try {
@@ -1412,6 +1532,7 @@ async function main() {
     await testDocxSoftUnlockAndOnboardingAssets(root);
     await testPartialRevertHistoryGovernanceAndMainChatProposal(root);
     await testAgentModelDiscoveryCustomAndDispatch(root);
+    await testProgressBookmarkAndDocxOmmlCopyPaste(root);
     console.log('ALL_COMPOSITE_SUITE_PASSED!');
   } finally {
     rmSync(root, { recursive: true, force: true });

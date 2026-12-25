@@ -12,7 +12,7 @@ const MCP_SRC = join(REPO_ROOT, 'mcp');
 const TARGET_PLUGIN = join(homedir(), '.gemini', 'config', 'plugins', 'md-word-preview');
 const DATA_DIR = resolveDataDir();
 const APPLY = process.argv.includes('--apply');
-const SKIP = new Set(['__pycache__', 'cache', 'history', 'staged_assets', 'node_modules', '.git', 'state.json', 'figure-tags.json', 'block-tags.json', 'proposals.json', 'runtime.json']);
+const SKIP = new Set(['__pycache__', 'cache', 'history', 'staged_assets', 'node_modules', '.git', 'state.json', 'figure-tags.json', 'block-tags.json', 'bookmarks.json', 'proposals.json', 'runtime.json']);
 
 function makeFilter(baseDir) {
   return (src) => {

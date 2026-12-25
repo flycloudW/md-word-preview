@@ -17,7 +17,7 @@ const CODEX_MODEL_LINE_RE = /^\s*model\s*=\s*["']([^"'\r\n]+)["']/;
 const INHERIT_ITEM = Object.freeze({
   id: 'inherit',
   label: '跟随主对话',
-  shortLabel: '默认',
+  shortLabel: '模型',
   group: 'tier',
   desc: '不强制覆盖，沿用当前对话模型',
   removable: false,

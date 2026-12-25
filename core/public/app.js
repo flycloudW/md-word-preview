@@ -31,6 +31,7 @@
     figureTagItems: [],
     blockTags: {},
     proposals: [],
+    bookmark: null,
     dispatchBusy: false,
     autoRefresh: true,
     rendering: false,
@@ -336,14 +337,14 @@
 
   function shortenModelLabel(raw) {
     const s = String(raw || '').trim();
-    if (!s || s === 'inherit') return '默认';
+    if (!s || s === 'inherit') return '模型';
     return s.length > 16 ? `${s.slice(0, 15)}…` : s;
   }
 
   function getMergedAgentModels() {
     const fallbackInherit = {
-      id: 'inherit', label: '默认（跟随当前）', shortLabel: '默认',
-      group: 'default', desc: '沿用当前对话默认模型', removable: false,
+      id: 'inherit', label: '跟随主对话', shortLabel: '模型',
+      group: 'default', desc: '不强制覆盖，沿用当前对话模型', removable: false,
     };
     const backend = Array.isArray(state.agentModels) ? state.agentModels : [];
     const seen = new Set();
@@ -395,7 +396,7 @@
       return {
         id: hit.id,
         label: hit.label || hit.id,
-        shortLabel: hit.shortLabel || shortenModelLabel(hit.label || hit.id),
+        shortLabel: hit.id === 'inherit' ? '模型' : (hit.shortLabel || shortenModelLabel(hit.label || hit.id)),
       };
     }
     return { id, label: id, shortLabel: shortenModelLabel(id) };
@@ -477,7 +478,7 @@
     const refreshBtn = $('btnRefreshAgentModels');
     const listEl = $('agentModelList');
 
-    if (lbl) lbl.textContent = cur.shortLabel || '默认';
+    if (lbl) lbl.textContent = cur.id === 'inherit' ? '模型' : (cur.shortLabel || '模型');
     if (btn) {
       btn.classList.toggle('is-custom', cur.id !== 'inherit');
       btn.title = `子代理模型：${cur.label}（${cur.id}）· 点击切换或实时拉取`;
@@ -834,6 +835,7 @@
     state.figureTagItems = [];
     state.blockTags = {};
     state.proposals = [];
+    applyBookmarkState(null);
     state.eol = content.includes('\r\n') ? '\r\n' : '\n';
     state.mtimeMs = data.mtimeMs;
     state.contentHash = data.contentHash || '';
@@ -862,6 +864,7 @@
       loadFigureTagsForFile(data.path, mySeq).catch(() => {});
       loadBlockTagsForFile(data.path, mySeq).catch(() => {});
       loadProposalsForFile(data.path, mySeq).catch(() => {});
+      loadBookmarkForFile(data.path, mySeq).catch(() => {});
     }
     updateMeta();
     if (recovered) {
@@ -908,6 +911,7 @@
     state.figureTagItems = [];
     state.blockTags = {};
     state.proposals = [];
+    state.bookmark = null;
     state.mtimeMs = 0;
     state.contentHash = '';
     state.assetsStamp = '';
@@ -924,9 +928,13 @@
     $('floatingBar').classList.add('hidden');
     $('pathInputBar').classList.add('hidden');
     if (paperEditor && paperEditor.clear) paperEditor.clear();
+    if (paperEditor && paperEditor.setBookmark) paperEditor.setBookmark(null);
     if (historyPanel) { historyPanel.close(); historyPanel.updateBadge(0); }
     if (reviewQueue) reviewQueue.clear();
-    if (outlineRail) outlineRail.clear();
+    if (outlineRail) {
+      outlineRail.clear();
+      if (outlineRail.setBookmark) outlineRail.setBookmark(null, null);
+    }
     closeMoreMenu();
     closeAgentModelPopover();
     syncDocxUiBar();
@@ -1151,6 +1159,7 @@
             text: req.updateCurrent.text, role: req.updateCurrent.role,
             presetId: state.presetId, enforceSpec: state.docxLockSpec,
             forceUnlock: Boolean(req.updateCurrent.force || req.force),
+            ...(req.updateCurrent.extraOmmls ? { extraOmmls: req.updateCurrent.extraOmmls } : {}),
           },
         });
         curHash = preRes.contentHash || curHash;
@@ -1163,6 +1172,7 @@
           text: req.text, rows: req.rows, role: req.role || '',
           presetId: state.presetId, enforceSpec: state.docxLockSpec,
           forceUnlock: Boolean(req.force),
+          ...(req.extraOmmls ? { extraOmmls: req.extraOmmls } : {}),
         },
       });
       if (mySeq !== fileSessionSeq || !isSameFilePath(targetPath, state.filePath)) return;
@@ -1219,11 +1229,14 @@
             return await runDocxPatchNow(nextReq);
           }
           const isPreInsertConflict = req.op === 'insert_after' && req.updateCurrent && !updatedCurrent;
+          const conflictSource = isPreInsertConflict ? req.updateCurrent : req;
           const draftToRestore = isPreInsertConflict
             ? (typeof req.updateCurrent.text === 'string' ? req.updateCurrent.text : null)
             : (req.op === 'update' && typeof req.text === 'string' ? req.text : null);
           const roleToRestore = isPreInsertConflict ? (req.updateCurrent.role || '') : (req.role || '');
           const forceToRestore = isPreInsertConflict ? Boolean(req.updateCurrent.force || req.force) : Boolean(req.force);
+          const extraOmmlsToRestore = conflictSource && conflictSource.extraOmmls ? conflictSource.extraOmmls : null;
+          const extraMathmlsToRestore = conflictSource && conflictSource.extraMathmls ? conflictSource.extraMathmls : null;
           let reopened = false;
           if (paperEditor && fresh.docx) {
             paperEditor.syncFromDocx(fresh.docx, { nextPath: targetPath, preset: getActivePreset(), highlightChanges: true });
@@ -1238,6 +1251,8 @@
                   draftText: draftToRestore,
                   role: roleToRestore,
                   forceUnlock: forceToRestore,
+                  ...(extraOmmlsToRestore ? { extraOmmls: extraOmmlsToRestore } : {}),
+                  ...(extraMathmlsToRestore ? { extraMathmls: extraMathmlsToRestore } : {}),
                   conflictBanner: 'AI 刚也修改了当前段落，你刚才编辑的内容已完整保留：再次点「完成」将保留你的版本（AI 版已进历史），或点「取消」改用 AI 版本。',
                 }));
               }
@@ -1523,6 +1538,7 @@
         loadFigureTagsForFile(state.filePath, mySeq).catch(() => {});
         loadBlockTagsForFile(state.filePath, mySeq).catch(() => {});
         loadProposalsForFile(state.filePath, mySeq).catch(() => {});
+        loadBookmarkForFile(state.filePath, mySeq).catch(() => {});
       }
 
       const mdChanged = Boolean(
@@ -2452,6 +2468,7 @@
             state.figureTags = {};
             state.blockTags = {};
             state.proposals = [];
+            applyBookmarkState(null);
             state.contentHash = '';
             state.historyStamp = '';
             state.mtimeMs = 0;
@@ -2558,6 +2575,70 @@
     if (reviewQueue) reviewQueue.setProposals(items);
   }
 
+  function jumpToBookmarkInPaper() {
+    if (!state.filePath || !state.bookmark) return;
+    const switched = state.mode !== 'paper';
+    if (switched) setMode('paper');
+    const doScroll = () => {
+      if (!state.filePath || !state.bookmark || !paperEditor || !paperEditor.scrollToBookmark) return;
+      if (!paperEditor.scrollToBookmark()) {
+        toast('未在当前视图找到上次书签位置，可能该段已被删除或改写', true);
+      }
+    };
+    if (switched && typeof requestAnimationFrame === 'function') requestAnimationFrame(doScroll);
+    else doScroll();
+  }
+
+  function applyBookmarkState(bm) {
+    state.bookmark = (bm && typeof bm === 'object') ? bm : null;
+    if (paperEditor && paperEditor.setBookmark) paperEditor.setBookmark(state.bookmark);
+    if (outlineRail && outlineRail.setBookmark) outlineRail.setBookmark(state.bookmark, jumpToBookmarkInPaper);
+  }
+
+  async function loadBookmarkForFile(mdPath, expectedSeq = fileSessionSeq) {
+    if (!mdPath) return;
+    const res = await api(`/api/bookmark?file=${encodeURIComponent(mdPath)}`);
+    if (expectedSeq !== fileSessionSeq || !isSameFilePath(mdPath, state.filePath)) return;
+    if (res && res.tagsStamp) state.tagsStamp = res.tagsStamp;
+    applyBookmarkState(res && res.bookmark ? res.bookmark : null);
+  }
+
+  async function saveBookmarkForFile(payload) {
+    if (!payload || !payload.mdPath) return null;
+    const seq = fileSessionSeq;
+    try {
+      const res = await api('/api/bookmark', { method: 'POST', body: payload });
+      const bm = (res && res.bookmark && typeof res.bookmark === 'object') ? res.bookmark : null;
+      if (seq === fileSessionSeq && isSameFilePath(payload.mdPath, state.filePath)) {
+        if (res && res.tagsStamp) state.tagsStamp = res.tagsStamp;
+        applyBookmarkState(bm);
+      }
+      toast(payload.note ? '已保存写作进度书签与备忘' : '已标记写作进度书签（下次打开可一键跳回）');
+      return bm;
+    } catch (err) {
+      toast(`保存进度书签失败: ${err.message}`, true);
+      return null;
+    }
+  }
+
+  async function clearBookmarkForFile(mdPath) {
+    const target = String(mdPath || state.filePath || '').trim();
+    if (!target) return false;
+    const seq = fileSessionSeq;
+    try {
+      const res = await api('/api/bookmark', { method: 'POST', body: { mdPath: target, clear: true } });
+      if (seq === fileSessionSeq && isSameFilePath(target, state.filePath)) {
+        if (res && res.tagsStamp) state.tagsStamp = res.tagsStamp;
+        applyBookmarkState(null);
+      }
+      toast('已取消写作进度书签');
+      return true;
+    } catch (err) {
+      toast(`取消进度书签失败: ${err.message}`, true);
+      return false;
+    }
+  }
+
   let proposalBusy = 0;
   let proposalChain = Promise.resolve();
 
@@ -2618,7 +2699,7 @@
           loadBlockTagsForFile(targetPath, mySeq).catch(() => {}),
           loadProposalsForFile(targetPath, mySeq).catch(() => {}),
         ]);
-        toast(`已采纳提案 ${prop.ticketId || prop.id}（原版已进历史，标注保留为「修改中」供继续微调）`);
+        toast(`已采纳提案 ${prop.ticketId || prop.id}（原版已自动备份至历史）`);
       } catch (err) {
         toast(`采纳失败: ${err.message}`, true);
       }
@@ -2650,7 +2731,7 @@
         ]);
         const okN = (res.applied || []).length;
         const errN = (res.conflicts || []).length;
-        toast(errN ? `已采纳 ${okN} 条，${errN} 条因原文已改跳过（请通过右侧刻度条或上下箭头逐条确认）` : `已全部原子采纳 ${okN} 条提案（标注保留为「修改中」供继续微调）`, errN > 0);
+        toast(errN ? `已采纳 ${okN} 条，${errN} 条因原文已改跳过（请通过右侧刻度条或上下箭头逐条确认）` : `已全部原子采纳 ${okN} 条提案（原版已自动备份至历史）`, errN > 0);
       } catch (err) {
         toast(`批量采纳失败: ${err.message}`, true);
       }
@@ -3068,6 +3149,15 @@
         } catch {}
         if (state.filePath) loadProposalsForFile(state.filePath).catch(() => {});
       });
+      es.addEventListener('bookmark-updated', (ev) => {
+        try {
+          const pl = JSON.parse(ev.data || '{}');
+          if (pl.tagsStamp) state.tagsStamp = pl.tagsStamp;
+          const target = pl.mdPath || pl.path || '';
+          if (!state.filePath || (target && !isSameFilePath(target, state.filePath))) return;
+        } catch {}
+        if (state.filePath) loadBookmarkForFile(state.filePath).catch(() => {});
+      });
       es.addEventListener('history-updated', (ev) => {
         try {
           const payload = JSON.parse(ev.data || '{}');
@@ -3194,6 +3284,7 @@
         loadFigureTagsForFile(state.filePath).catch(() => {});
         loadBlockTagsForFile(state.filePath).catch(() => {});
         loadProposalsForFile(state.filePath).catch(() => {});
+        loadBookmarkForFile(state.filePath).catch(() => {});
       } else if (msg.type === 'mdwp:host-models') {
         state.hostModelsMeta = {
           source: String(msg.source || 'vscode.lm').trim() || 'vscode.lm',
@@ -3241,6 +3332,8 @@
         onSaveRequest: () => saveFile().catch((e) => toast(e.message, true)),
         onSaveFigureTag: (payload) => saveFigureTagItem(payload),
         onSaveBlockTag: (payload) => saveBlockTagItem(payload),
+        onSaveBookmark: (payload) => saveBookmarkForFile(payload),
+        onClearBookmark: (payload) => clearBookmarkForFile(payload && payload.mdPath ? payload.mdPath : state.filePath),
         onDocxPatch: (req) => handleDocxPatch(req),
         onReadOnlyNotice: (msg) => toast(msg || '该 Word 原生对象受保护（只读）'),
         onAcceptProposal: (p) => acceptProposal(p),
@@ -3254,6 +3347,10 @@
         onCopyPrompt: async (promptTxt, count) => {
           const ok = await copyTextSafe(promptTxt);
           toast(ok ? `已复制 ${count} 处待改标注清单，可直接粘贴到 AI 对话` : '复制失败，请检查剪贴板权限', !ok);
+        },
+        onCopyFormula: async (src) => {
+          const ok = await copyTextSafe(src);
+          toast(ok ? '已复制原公式源码，可直接粘贴到编辑区' : '复制失败', !ok);
         },
       });
     }

@@ -146,6 +146,15 @@
     }
     card.appendChild(head);
 
+    const origTagNote = String(opts.origTagNote || '').trim();
+    const normNote = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+    if (origTagNote && normNote(origTagNote) !== normNote(prop.rationale)) {
+      const origEl = document.createElement('div');
+      origEl.className = 'prop-orig-note';
+      origEl.textContent = `原标注：${origTagNote}`;
+      card.appendChild(origEl);
+    }
+
     if (prop.rationale) {
       const rat = document.createElement('div');
       rat.className = 'prop-rationale';
@@ -218,20 +227,20 @@
       const btnDis = document.createElement('button');
       btnDis.type = 'button';
       btnDis.className = 'prop-btn prop-btn-dismiss';
-      btnDis.textContent = '✕ 不修改';
+      btnDis.textContent = '不修改';
       btnDis.title = '放弃这条提案，保持原文不变';
       btnDis.onclick = async () => {
         btnDis.disabled = true;
         btnDis.textContent = '处理中…';
         try { if (opts.onDismiss) await opts.onDismiss(prop); }
-        finally { btnDis.disabled = false; btnDis.textContent = '✕ 不修改'; }
+        finally { btnDis.disabled = false; btnDis.textContent = '不修改'; }
       };
       acts.appendChild(btnDis);
 
       const btnRej = document.createElement('button');
       btnRej.type = 'button';
       btnRej.className = 'prop-btn prop-btn-reject';
-      btnRej.textContent = '↩ 打回重改';
+      btnRej.textContent = '打回重改';
       btnRej.onclick = () => {
         if (rejectBox) { rejectBox.classList.toggle('hidden'); return; }
         rejectBox = document.createElement('div');
@@ -279,7 +288,7 @@
     const btnDiscuss = document.createElement('button');
     btnDiscuss.type = 'button';
     btnDiscuss.className = 'prop-btn';
-    btnDiscuss.textContent = '💬 拷给主对话';
+    btnDiscuss.textContent = '主对话细聊';
     btnDiscuss.onclick = () => { if (opts.onDiscuss) opts.onDiscuss(prop); };
     acts.appendChild(btnDiscuss);
 
@@ -439,10 +448,10 @@
           </div>
           <div class="rr-pop-controls">
             <select id="railDispatchMode" class="rr-mode-select" title="选择派发给 AI / 子代理的方式">
-              <option value="main">⚡ 主对话</option>
-              <option value="new_conv">🧵 子对话</option>
-              <option value="comment">📎 输入框</option>
-              <option value="copy">📋 仅复制</option>
+              <option value="main">⚡ 发给主对话</option>
+              <option value="new_conv">🧵 新开子代理</option>
+              <option value="comment">📎 填入输入框</option>
+              <option value="copy">📋 仅复制指令</option>
             </select>
             <button type="button" id="btnRailDispatch" class="rr-act-btn rr-act-dispatch" title="派发待改标注给 AI / 子代理并发修改">⚡ 派发</button>
             <button type="button" id="btnRailAcceptAll" class="rr-act-btn rr-act-accept hidden" title="两步确认后全部原子采纳">✓ 全部采纳</button>

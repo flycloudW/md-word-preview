@@ -205,6 +205,252 @@ def omml_to_mathml(el, display_block: bool = True) -> str:
     return f'<math xmlns="http://www.w3.org/1998/Math/MathML"{disp}>{inner}</math>'
 
 
+MAX_EXTRA_OMML_BYTES = 65536
+MAX_EXTRA_OMML_ITEMS = 32
+EXTRA_OMML_KEY_RE = re.compile(r"^⟦粘贴公式([1-9]\d?)⟧\Z")
+_LATEX_CMD_END_RE = re.compile(r"\\[A-Za-z]+\Z")
+
+_OMML_UNICODE_TO_LATEX = {
+    "α": "\\alpha", "β": "\\beta", "γ": "\\gamma", "δ": "\\delta",
+    "ε": "\\varepsilon", "ϵ": "\\epsilon", "ζ": "\\zeta", "η": "\\eta",
+    "θ": "\\theta", "ϑ": "\\vartheta", "ι": "\\iota", "κ": "\\kappa",
+    "λ": "\\lambda", "μ": "\\mu", "ν": "\\nu", "ξ": "\\xi",
+    "π": "\\pi", "ϖ": "\\varpi", "ρ": "\\rho", "ϱ": "\\varrho",
+    "σ": "\\sigma", "ς": "\\varsigma", "τ": "\\tau", "υ": "\\upsilon",
+    "φ": "\\phi", "ϕ": "\\varphi", "χ": "\\chi", "ψ": "\\psi", "ω": "\\omega",
+    "Γ": "\\Gamma", "Δ": "\\Delta", "Θ": "\\Theta", "Λ": "\\Lambda",
+    "Ξ": "\\Xi", "Π": "\\Pi", "Σ": "\\Sigma", "Υ": "\\Upsilon",
+    "Φ": "\\Phi", "Ψ": "\\Psi", "Ω": "\\Omega",
+    "≤": "\\le", "≥": "\\ge", "≠": "\\ne", "≈": "\\approx",
+    "≡": "\\equiv", "∼": "\\sim", "≃": "\\simeq", "≅": "\\cong", "∝": "\\propto",
+    "×": "\\times", "÷": "\\div", "·": "\\cdot", "⋅": "\\cdot",
+    "±": "\\pm", "∓": "\\mp", "−": "-", "∞": "\\infty",
+    "∂": "\\partial", "∇": "\\nabla", "∈": "\\in", "∉": "\\notin",
+    "⊂": "\\subset", "⊆": "\\subseteq", "⊃": "\\supset", "⊇": "\\supseteq",
+    "∪": "\\cup", "∩": "\\cap", "∀": "\\forall", "∃": "\\exists",
+    "→": "\\to", "←": "\\leftarrow", "↔": "\\leftrightarrow",
+    "⇒": "\\Rightarrow", "⇐": "\\Leftarrow", "⇔": "\\Leftrightarrow",
+    "⊤": "\\top", "⊥": "\\perp", "⋯": "\\cdots", "…": "\\ldots",
+    "⋮": "\\vdots", "⋱": "\\ddots", "⟨": "\\langle", "⟩": "\\rangle",
+    "‖": "\\|", "°": "^\\circ", "′": "'", "″": "''",
+    "∑": "\\sum", "∏": "\\prod", "∫": "\\int", "∬": "\\iint",
+    "∭": "\\iiint", "∮": "\\oint",
+    "ℝ": "\\mathbb{R}", "ℕ": "\\mathbb{N}", "ℤ": "\\mathbb{Z}", "ℂ": "\\mathbb{C}",
+}
+_OMML_NARY_MAP = {
+    "∑": "\\sum", "∫": "\\int", "∬": "\\iint", "∭": "\\iiint",
+    "∮": "\\oint", "∯": "\\oiint", "∏": "\\prod", "∐": "\\coprod",
+    "⋃": "\\bigcup", "⋂": "\\bigcap", "⋁": "\\bigvee", "⋀": "\\bigwedge",
+    "⨁": "\\bigoplus", "⨂": "\\bigotimes",
+}
+_OMML_ACC_MAP = {
+    "^": "\\hat", "\u0302": "\\hat", "ˆ": "\\hat",
+    "‾": "\\bar", "¯": "\\bar", "_": "\\bar", "-": "\\bar", "\u0304": "\\bar", "\u0305": "\\bar",
+    "→": "\\vec", "\u20d7": "\\vec",
+    "~": "\\tilde", "˜": "\\tilde", "\u0303": "\\tilde", "∼": "\\tilde",
+    ".": "\\dot", "˙": "\\dot", "\u0307": "\\dot",
+    "¨": "\\ddot", "\u0308": "\\ddot",
+    "\u0301": "\\acute", "\u0300": "\\grave", "\u0306": "\\breve", "\u030c": "\\check",
+}
+_OMML_DELIM_MAP = {
+    "": ".", "(": "(", ")": ")", "[": "[", "]": "]",
+    "{": "\\{", "}": "\\}", "|": "|", "‖": "\\|", "∥": "\\|",
+    "⟨": "\\langle", "〈": "\\langle", "⟩": "\\rangle", "〉": "\\rangle",
+    "⌈": "\\lceil", "⌉": "\\rceil", "⌊": "\\lfloor", "⌋": "\\rfloor",
+}
+_OMML_KNOWN_FUNCS = {
+    "sin", "cos", "tan", "cot", "sec", "csc", "arcsin", "arccos", "arctan",
+    "sinh", "cosh", "tanh", "coth", "exp", "ln", "log", "lg",
+    "lim", "limsup", "liminf", "max", "min", "sup", "inf",
+    "arg", "deg", "det", "dim", "gcd", "hom", "ker", "Pr", "mod",
+}
+_OMML_SKIP_PROPS = {
+    "oMathParaPr", "rPr", "ctrlPr", "fPr", "sSupPr", "sSubPr", "sSubSupPr", "sPrePr",
+    "radPr", "dPr", "mPr", "naryPr", "accPr", "barPr", "limLowPr", "limUppPr",
+    "funcPr", "boxPr", "borderBoxPr", "eqArrPr", "groupChrPr", "phantPr", "mc", "mcs",
+}
+
+
+def _join_latex_parts(parts) -> str:
+    out = ""
+    for part in parts:
+        if not part:
+            continue
+        if out and _LATEX_CMD_END_RE.search(out) and part[0].isascii() and part[0].isalnum():
+            out += " " + part
+        else:
+            out += part
+    return out
+
+
+def _latex_from_text(txt: str) -> str:
+    if not txt:
+        return ""
+    parts = []
+    for ch in txt:
+        if ch == "\u00a0":
+            parts.append(" ")
+        elif ch in _OMML_UNICODE_TO_LATEX:
+            parts.append(_OMML_UNICODE_TO_LATEX[ch])
+        else:
+            parts.append(ch)
+    return _join_latex_parts(parts)
+
+
+def _omml_children_latex(el, depth: int = 0) -> str:
+    if el is None or depth > MAX_OMML_DEPTH:
+        return ""
+    parts = [_omml_node_to_latex(ch, depth + 1) for ch in el]
+    return _join_latex_parts([p for p in parts if p])
+
+
+def _omml_nary_to_latex(el, depth: int) -> str:
+    npr = el.find(f"{M}naryPr")
+    ch = _omml_val(npr, "chr", "∫")
+    op_cmd = _OMML_NARY_MAP.get(ch) or _latex_from_text(ch).strip() or "\\int"
+    sub_hide = _omml_val(npr, "subHide", "") in ("1", "on", "true")
+    sup_hide = _omml_val(npr, "supHide", "") in ("1", "on", "true")
+    sub = "" if sub_hide else _omml_children_latex(el.find(f"{M}sub"), depth + 1).strip()
+    sup = "" if sup_hide else _omml_children_latex(el.find(f"{M}sup"), depth + 1).strip()
+    body = _omml_children_latex(el.find(f"{M}e"), depth + 1).strip()
+    head = op_cmd
+    if sub:
+        head += f"_{{{sub}}}"
+    if sup:
+        head += f"^{{{sup}}}"
+    return f"{head} {body}".strip() if body else head
+
+
+def _omml_d_to_latex(el, depth: int) -> str:
+    dpr = el.find(f"{M}dPr")
+    beg_raw = _omml_val(dpr, "begChr", "(")
+    end_raw = _omml_val(dpr, "endChr", ")")
+    sep_raw = _omml_val(dpr, "sepChr", ",")
+    beg = _OMML_DELIM_MAP.get(beg_raw, _latex_from_text(beg_raw) or ".")
+    end = _OMML_DELIM_MAP.get(end_raw, _latex_from_text(end_raw) or ".")
+    sep = _latex_from_text(sep_raw)
+    es = [_omml_children_latex(c, depth + 1).strip() for c in el.findall(f"{M}e")]
+    mid = f"{sep} ".join(es) if sep == "," else sep.join(es)
+    return _join_latex_parts([f"\\left{beg}", mid, f"\\right{end}"])
+
+
+def _omml_func_to_latex(el, depth: int) -> str:
+    fn_el = el.find(f"{M}fName")
+    body = _omml_children_latex(el.find(f"{M}e"), depth + 1).strip()
+    f_tex = ""
+    if fn_el is not None:
+        has_struct = any(_local(c.tag) not in ("r", "ctrlPr") for c in fn_el)
+        if has_struct:
+            f_tex = _omml_children_latex(fn_el, depth + 1).strip()
+        else:
+            raw_fn = "".join(t.text or "" for t in fn_el.findall(f".//{M}t")).strip()
+            if raw_fn in _OMML_KNOWN_FUNCS or re.fullmatch(r"[A-Za-z]+", raw_fn):
+                f_tex = f"\\{raw_fn}"
+            else:
+                f_tex = _latex_from_text(raw_fn).strip()
+    return f"{f_tex} {body}".strip() if body else f_tex
+
+
+def _omml_node_to_latex(el, depth: int = 0) -> str:
+    if el is None or depth > MAX_OMML_DEPTH:
+        return ""
+    loc = _local(el.tag)
+    if loc in _OMML_SKIP_PROPS:
+        return ""
+    if loc == "oMathPara":
+        maths = [ch for ch in el if _local(ch.tag) == "oMath"]
+        if len(maths) > 1:
+            return " \\\\ ".join(_omml_node_to_latex(m, depth + 1).strip() for m in maths)
+        return _omml_children_latex(el, depth + 1)
+    if loc in ("oMath", "e", "box", "borderBox", "phant"):
+        return _omml_children_latex(el, depth + 1)
+    if loc == "t":
+        return _latex_from_text(el.text or "")
+    if loc == "r":
+        txt = "".join(t.text or "" for t in el.findall(f"{M}t"))
+        return _latex_from_text(txt)
+    if loc == "f":
+        num = _omml_children_latex(el.find(f"{M}num"), depth + 1).strip()
+        den = _omml_children_latex(el.find(f"{M}den"), depth + 1).strip()
+        return f"\\frac{{{num}}}{{{den}}}"
+    if loc == "sSup":
+        return f"{{{_omml_children_latex(el.find(f'{M}e'), depth + 1).strip()}}}^{{{_omml_children_latex(el.find(f'{M}sup'), depth + 1).strip()}}}"
+    if loc == "sSub":
+        return f"{{{_omml_children_latex(el.find(f'{M}e'), depth + 1).strip()}}}_{{{_omml_children_latex(el.find(f'{M}sub'), depth + 1).strip()}}}"
+    if loc == "sSubSup":
+        b = _omml_children_latex(el.find(f"{M}e"), depth + 1).strip()
+        sb = _omml_children_latex(el.find(f"{M}sub"), depth + 1).strip()
+        sp = _omml_children_latex(el.find(f"{M}sup"), depth + 1).strip()
+        return f"{{{b}}}_{{{sb}}}^{{{sp}}}"
+    if loc == "sPre":
+        b = _omml_children_latex(el.find(f"{M}e"), depth + 1).strip()
+        sb = _omml_children_latex(el.find(f"{M}sub"), depth + 1).strip()
+        sp = _omml_children_latex(el.find(f"{M}sup"), depth + 1).strip()
+        return f"{{}}_{{{sb}}}^{{{sp}}}{{{b}}}"
+    if loc == "rad":
+        deg_hide = _omml_val(el.find(f"{M}radPr"), "degHide", "") in ("1", "on", "true")
+        deg = "" if deg_hide else _omml_children_latex(el.find(f"{M}deg"), depth + 1).strip()
+        body = _omml_children_latex(el.find(f"{M}e"), depth + 1).strip()
+        return f"\\sqrt[{deg}]{{{body}}}" if deg else f"\\sqrt{{{body}}}"
+    if loc == "nary":
+        return _omml_nary_to_latex(el, depth)
+    if loc == "d":
+        return _omml_d_to_latex(el, depth)
+    if loc == "func":
+        return _omml_func_to_latex(el, depth)
+    if loc == "acc":
+        ch = _omml_val(el.find(f"{M}accPr"), "chr", "\u0302")
+        cmd = _OMML_ACC_MAP.get(ch, "\\hat")
+        return f"{cmd}{{{_omml_children_latex(el.find(f'{M}e'), depth + 1).strip()}}}"
+    if loc == "bar":
+        pos = _omml_val(el.find(f"{M}barPr"), "pos", "top")
+        cmd = "\\underline" if pos == "bot" else "\\overline"
+        return f"{cmd}{{{_omml_children_latex(el.find(f'{M}e'), depth + 1).strip()}}}"
+    if loc in ("limLow", "limUpp"):
+        base = _omml_children_latex(el.find(f"{M}e"), depth + 1).strip()
+        lim = _omml_children_latex(el.find(f"{M}lim"), depth + 1).strip()
+        if base in _OMML_KNOWN_FUNCS:
+            return f"\\{base}_{{{lim}}}" if loc == "limLow" else f"\\{base}^{{{lim}}}"
+        return f"\\underset{{{lim}}}{{{base}}}" if loc == "limLow" else f"\\overset{{{lim}}}{{{base}}}"
+    if loc == "m":
+        rows = [" & ".join(_omml_children_latex(c, depth + 1).strip() for c in mr.findall(f"{M}e")) for mr in el.findall(f"{M}mr")]
+        return "\\begin{matrix} " + " \\\\ ".join(rows) + " \\end{matrix}"
+    if loc == "eqArr":
+        rows = [_omml_children_latex(c, depth + 1).strip() for c in el.findall(f"{M}e")]
+        return "\\begin{aligned} " + " \\\\ ".join(rows) + " \\end{aligned}"
+    if loc == "groupChr":
+        gpr = el.find(f"{M}groupChrPr")
+        cmd = "\\overbrace" if (_omml_val(gpr, "chr", "⏟") in ("⏞", "︷") or _omml_val(gpr, "pos", "bot") == "top") else "\\underbrace"
+        return f"{cmd}{{{_omml_children_latex(el.find(f'{M}e'), depth + 1).strip()}}}"
+    return _omml_children_latex(el, depth + 1)
+
+
+def _omml_to_latex(omml_el) -> str:
+    if omml_el is None:
+        return ""
+    return re.sub(r"[ \t]+", " ", _omml_node_to_latex(omml_el, 0)).strip()
+
+
+def _serialize_omml_xml(omml_el) -> str:
+    if omml_el is None:
+        return ""
+    target = omml_el
+    if target.tag == f"{M}oMathPara":
+        first = target.find(f"{M}oMath")
+        if first is None:
+            first = target.find(f".//{M}oMath")
+        if first is None:
+            return ""
+        target = first
+    elif target.tag != f"{M}oMath":
+        return ""
+    try:
+        xml_str = etree.tostring(target, encoding="unicode")
+    except Exception:
+        return ""
+    return "" if len(xml_str.encode("utf-8")) > MAX_EXTRA_OMML_BYTES else xml_str
+
+
 def _load_rels(zin: zipfile.ZipFile) -> dict:
     rels = {}
     if "word/_rels/document.xml.rels" not in zin.namelist():
@@ -388,7 +634,13 @@ def _serialize_p_editable(p, is_heading: bool = False, *, include_soft: bool = F
         if loc == "oMath":
             idx = len(inline_maths) + 1
             tok = f"⟦公式{idx}⟧"
-            inline_maths.append({"idx": idx, "token": tok, "mathml": omml_to_mathml(ch, False)})
+            inline_maths.append({
+                "idx": idx,
+                "token": tok,
+                "mathml": omml_to_mathml(ch, False),
+                "latex": _omml_to_latex(ch),
+                "ommlXml": _serialize_omml_xml(ch),
+            })
             items.append(("math", tok))
         elif loc == "r":
             txt = _run_plain_text(ch, include_sym=include_soft)
@@ -643,6 +895,8 @@ def parse_docx(docx_path: str) -> dict:
                         "bodyIndex": idx, "startLine": idx, "endLine": idx,
                         "type": "math", "role": "math", "raw": raw_eq,
                         "mathml": omml_to_mathml(eq_om, True),
+                        "latex": _omml_to_latex(eq_om),
+                        "ommlXml": _serialize_omml_xml(eq_om),
                         "tag": tag_txt,
                         "editable": False,
                         "softLocked": False,
@@ -683,6 +937,8 @@ def parse_docx(docx_path: str) -> dict:
                     "bodyIndex": idx, "startLine": idx, "endLine": idx,
                     "type": "math", "role": "math", "raw": txt or "[公式]",
                     "mathml": omml_to_mathml(omath_para, True),
+                    "latex": _omml_to_latex(omath_para),
+                    "ommlXml": _serialize_omml_xml(omath_para),
                     "editable": False,
                     "softLocked": False,
                     "hardLocked": True,
@@ -1165,7 +1421,128 @@ def _rewrite_docx_xml_atomic(docx_path: str, new_doc_root):
                 pass
 
 
-INLINE_TAG_TOKEN_RE = re.compile(r"(⟦公式(\d+)⟧|<(/)?(b|i|sup|sub)>)")
+_EXTRA_OMML_PARSER = etree.XMLParser(
+    resolve_entities=False, no_network=True, huge_tree=False, load_dtd=False
+)
+MAX_EXTRA_OMML_NODES = 2000
+_SAFE_W_RPR_CHILDREN = frozenset(RPR_ORDER)
+_ALLOWED_OMML_ATTR_NS = {None, M_NS, W_NS, XML_NS}
+
+
+def _is_forbidden_xml_node(node) -> bool:
+    return (
+        not isinstance(node.tag, str)
+        or isinstance(node, (etree._ProcessingInstruction, etree._Entity, etree._Comment))
+        or node.tag is etree.ProcessingInstruction
+        or node.tag is etree.Entity
+        or node.tag is etree.Comment
+    )
+
+
+def _split_xml_tag(tag):
+    if not isinstance(tag, str):
+        return None, ""
+    if tag.startswith("{") and "}" in tag:
+        ns, loc = tag[1:].split("}", 1)
+        return ns, loc
+    return None, tag
+
+
+def _validate_omml_subtree(om_el, key: str):
+    stack = [(om_el, 0, None, "")]
+    node_count = 0
+    while stack:
+        node, depth, parent_ns, parent_loc = stack.pop()
+        node_count += 1
+        if node_count > MAX_EXTRA_OMML_NODES:
+            raise ValueError(f"粘贴公式 {key} 子树节点数超过安全上限 ({MAX_EXTRA_OMML_NODES})")
+        if depth > MAX_OMML_DEPTH:
+            raise ValueError(f"粘贴公式 {key} 嵌套深度超过安全上限 ({MAX_OMML_DEPTH})")
+        if _is_forbidden_xml_node(node):
+            raise ValueError(f"粘贴公式 {key} 含非法 XML 注释、处理指令或实体节点（已拦截）")
+        for attr_k in node.attrib:
+            attr_ns, _ = _split_xml_tag(attr_k)
+            if attr_ns not in _ALLOWED_OMML_ATTR_NS:
+                raise ValueError(f"粘贴公式 {key} 含禁止的属性命名空间: {attr_k}")
+        ns, loc = _split_xml_tag(node.tag)
+        if depth == 0:
+            if ns != M_NS or loc != "oMath":
+                raise ValueError(f"粘贴公式 {key} 根节点必须为 <m:oMath>")
+        elif ns == M_NS:
+            if loc in ("oMathPara", "oMathParaPr"):
+                raise ValueError(f"粘贴公式 {key} 后代禁止嵌套 <m:{loc}>")
+            if parent_ns == W_NS:
+                raise ValueError(f"粘贴公式 {key} 禁止在 <w:{parent_loc}> 内嵌入 <m:{loc}>")
+        elif ns == W_NS:
+            if parent_ns == W_NS and parent_loc == "rPr":
+                if loc not in _SAFE_W_RPR_CHILDREN or len(node) > 0:
+                    raise ValueError(f"粘贴公式 {key} <w:rPr> 内含禁止标签: <w:{loc}>")
+            elif parent_ns == W_NS and parent_loc == "r":
+                if loc not in ("rPr", "t"):
+                    raise ValueError(f"粘贴公式 {key} <w:r> 内仅允许 <w:rPr>/<w:t>，禁止 <w:{loc}>")
+                if loc == "t" and len(node) > 0:
+                    raise ValueError(f"粘贴公式 {key} <w:t> 禁止含子元素")
+            elif parent_ns == W_NS:
+                raise ValueError(f"粘贴公式 {key} 禁止在 <w:{parent_loc}> 内嵌套 <w:{loc}>")
+            else:
+                if loc not in ("rPr", "r", "t", "br", "tab"):
+                    raise ValueError(f"粘贴公式 {key} 含禁止的 WordprocessingML 标签: <w:{loc}>")
+                if loc in ("t", "br", "tab") and len(node) > 0:
+                    raise ValueError(f"粘贴公式 {key} <w:{loc}> 禁止含子元素")
+        else:
+            raise ValueError(f"粘贴公式 {key} 含禁止的 XML 命名空间标签: {node.tag}")
+        for ch in reversed(list(node)):
+            stack.append((ch, depth + 1, ns, loc))
+
+
+def _parse_extra_ommls(raw_extra) -> dict:
+    if raw_extra is None:
+        return {}
+    if not isinstance(raw_extra, dict):
+        raise ValueError("extraOmmls 必须为字典对象")
+    if len(raw_extra) > MAX_EXTRA_OMML_ITEMS:
+        raise ValueError(f"extraOmmls 项数超过安全上限 ({MAX_EXTRA_OMML_ITEMS})")
+    out = {}
+    for key, val in raw_extra.items():
+        if not isinstance(key, str) or not EXTRA_OMML_KEY_RE.match(key):
+            raise ValueError(f"非法的粘贴公式键名: {key!r}")
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(f"粘贴公式 {key} 的 XML 内容必须为非空字符串")
+        raw_bytes = val.encode("utf-8")
+        if len(raw_bytes) > MAX_EXTRA_OMML_BYTES:
+            raise ValueError(f"粘贴公式 {key} 的 XML 超过 64KB 安全上限")
+        upper_bytes = raw_bytes.upper()
+        if b"<!DOCTYPE" in upper_bytes or b"<!ENTITY" in upper_bytes:
+            raise ValueError(f"粘贴公式 {key} 含非法 DOCTYPE/ENTITY 声明（已拦截 XXE）")
+        try:
+            root = etree.fromstring(raw_bytes, parser=_EXTRA_OMML_PARSER)
+        except etree.XMLSyntaxError as exc:
+            raise ValueError(f"粘贴公式 {key} 的 XML 语法非法: {exc}") from exc
+        for nav in ("getprevious", "getnext"):
+            sib = getattr(root, nav)()
+            while sib is not None:
+                if _is_forbidden_xml_node(sib):
+                    raise ValueError(f"粘贴公式 {key} 含非法 XML 处理指令或外部实体（已拦截）")
+                sib = getattr(sib, nav)()
+        for node in root.iter():
+            if _is_forbidden_xml_node(node):
+                raise ValueError(f"粘贴公式 {key} 含非法 XML 处理指令或外部实体（已拦截）")
+        if root.tag == f"{M}oMath":
+            om_el = copy.deepcopy(root)
+        elif root.tag == f"{M}oMathPara":
+            first_om = root.find(f"{M}oMath")
+            if first_om is None:
+                raise ValueError(f"粘贴公式 {key} 的 <m:oMathPara> 中缺少 <m:oMath> 子节点")
+            om_el = copy.deepcopy(first_om)
+        else:
+            raise ValueError(f"粘贴公式 {key} 根节点必须为 <m:oMath>，禁止插入 {root.tag}")
+        _strip_bookmarks(om_el)
+        _validate_omml_subtree(om_el, key)
+        out[key] = om_el
+    return out
+
+
+INLINE_TAG_TOKEN_RE = re.compile(r"(⟦公式(\d+)⟧|⟦粘贴公式([1-9]\d?)⟧|<(/)?(b|i|sup|sub)>)")
 
 
 def _parse_inline_tokens(s: str):
@@ -1176,10 +1553,12 @@ def _parse_inline_tokens(s: str):
             tokens.append(("text", s[pos : m.start()]))
         if m.group(2) is not None:
             tokens.append(("math", int(m.group(2)), m.group(0)))
-        elif m.group(3):
-            tokens.append(("close", m.group(4), m.group(0)))
+        elif m.group(3) is not None:
+            tokens.append(("extra_math", m.group(0)))
+        elif m.group(4):
+            tokens.append(("close", m.group(5), m.group(0)))
         else:
-            tokens.append(("open", m.group(4), m.group(0)))
+            tokens.append(("open", m.group(5), m.group(0)))
         pos = m.end()
     if pos < len(s):
         tokens.append(("text", s[pos:]))
@@ -1224,6 +1603,8 @@ def _parse_inline_tokens(s: str):
             push_text(tok[1])
         elif kind == "math":
             events.append(("math", tok[1], tok[2], cur_state()))
+        elif kind == "extra_math":
+            events.append(("extra_math", tok[1], cur_state()))
         elif kind == "open":
             if idx in matched:
                 tag = tok[1]
@@ -1491,6 +1872,7 @@ def _replace_p_runs_preserving_props(
     *,
     flatten_soft: bool = False,
     style_meta: dict = None,
+    extra_ommls: dict = None,
 ):
     dom_rpr = _select_dominant_rpr(
         p, parse_inline=parse_inline, is_heading=is_heading, include_soft=flatten_soft, style_meta=style_meta
@@ -1529,6 +1911,14 @@ def _replace_p_runs_preserving_props(
                     p.append(node)
                 else:
                     _append_text_run(p, raw_tok, dom_rpr, bold=b, italic=itl, vert_align=va)
+            elif ev[0] == "extra_math":
+                raw_tok, (b, itl, va) = ev[1], ev[2]
+                if extra_ommls and raw_tok in extra_ommls:
+                    node = copy.deepcopy(extra_ommls[raw_tok])
+                    _strip_bookmarks(node)
+                    p.append(node)
+                else:
+                    _append_text_run(p, raw_tok, dom_rpr, bold=b, italic=itl, vert_align=va)
     for bm in keep_bookmarks_end:
         p.append(bm)
 
@@ -1546,7 +1936,7 @@ def _parse_pipe_table_text(pipe_text: str):
     return rows
 
 
-def _make_new_paragraph(body, ref_idx: int, text: str, role: str, spec: dict, style_ids: dict):
+def _make_new_paragraph(body, ref_idx: int, text: str, role: str, spec: dict, style_ids: dict, *, extra_ommls: dict = None):
     new_p = etree.Element(f"{W}p")
     children = list(body)
     ref_p = None
@@ -1564,7 +1954,9 @@ def _make_new_paragraph(body, ref_idx: int, text: str, role: str, spec: dict, st
         if dom_seed is not None:
             r_el = etree.SubElement(new_p, f"{W}r")
             r_el.append(dom_seed)
-    _replace_p_runs_preserving_props(new_p, text, parse_inline=True, is_heading=role in ("h1", "h2", "h3"))
+    _replace_p_runs_preserving_props(
+        new_p, text, parse_inline=True, is_heading=role in ("h1", "h2", "h3"), extra_ommls=extra_ommls
+    )
     if spec:
         _apply_role_spec_to_p(new_p, role or "paragraph", spec, style_ids)
     return new_p
@@ -1589,6 +1981,7 @@ def patch_docx(docx_path: str, payload: dict, *, force=None) -> dict:
         if force is None
         else bool(force)
     )
+    extra_ommls = _parse_extra_ommls(payload.get("extraOmmls"))
 
     with zipfile.ZipFile(abs_path, "r") as zin:
         style_meta = _load_style_meta(zin)
@@ -1605,7 +1998,7 @@ def patch_docx(docx_path: str, payload: dict, *, force=None) -> dict:
 
     if op == "insert_after":
         text = str(payload.get("text") or "在此输入新段落…")
-        new_p = _make_new_paragraph(body, body_idx, text, role or "paragraph", spec, style_ids)
+        new_p = _make_new_paragraph(body, body_idx, text, role or "paragraph", spec, style_ids, extra_ommls=extra_ommls)
         body.insert(body_idx + 1, new_p)
     elif op == "delete":
         if target.find(f"{W}pPr/{W}sectPr") is not None:
@@ -1638,6 +2031,7 @@ def patch_docx(docx_path: str, payload: dict, *, force=None) -> dict:
                 is_heading=is_hd,
                 flatten_soft=(lock_kind == "soft"),
                 style_meta=style_meta,
+                extra_ommls=extra_ommls,
             )
             if spec and (enforce_spec or role):
                 _apply_role_spec_to_p(target, role or "paragraph", spec, style_ids)
@@ -1992,6 +2386,9 @@ if __name__ == "__main__":
     except PermissionError as exc:
         print(json.dumps({"ok": False, "locked": True, "error": str(exc)}, ensure_ascii=False))
         sys.exit(2)
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "statusCode": 400, "error": str(exc)}, ensure_ascii=False))
+        sys.exit(1)
     except Exception as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
         sys.exit(1)

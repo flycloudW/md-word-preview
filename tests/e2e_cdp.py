@@ -580,7 +580,7 @@ def verify_docx_support(cdp: CDP, work_dir: Path, base_url: str):
       };
     })()""")
     print("DOCX_AUDIT:", json.dumps(docx_audit, ensure_ascii=False))
-    assert docx_audit["mathMml"] >= 1 and "Cambria Math" in docx_audit["mathFont"] and docx_audit["protectedChips"] >= 1 and docx_audit["tables"] == 1 and docx_audit["imgW"] > 0 and docx_audit["lockChecked"] and "自动套用上方规范" in docx_audit["lockLabel"], docx_audit
+    assert docx_audit["mathMml"] >= 1 and "Cambria Math" in docx_audit["mathFont"] and docx_audit["protectedChips"] >= 1 and docx_audit["tables"] == 1 and docx_audit["imgW"] > 0 and docx_audit["lockChecked"] and "锁定规范" in docx_audit["lockLabel"], docx_audit
 
     # Tag embedded Word figure -> verify zero .docx mutation!
     cdp.eval("document.querySelector('.fig-add-btn').click()")
@@ -748,6 +748,46 @@ def verify_close_dark_drop_and_review(cdp: CDP, work_dir: Path, base_url: str):
     pop_txt = cdp.eval("document.querySelector('#reviewRail .rr-popover').innerText")
     assert "TeX 插图配色微调" not in pop_txt, f"Cross-file tag leaked into Notion rail: {pop_txt}"
     cdp.shot(SHOT_DIR / "09_review_queue.png")
+
+    # Stage I+J+K: Merged single-card proposal (redundant tag banner hidden, orig note merged),
+    # Progress bookmark (ribbon + breadcrumb jump pill + clear), and Lossless formula copy!
+    merged_chk = cdp.eval("""(() => {
+      const blk = document.querySelector('.paper-block.blk-has-review');
+      const ban = blk ? blk.querySelector(':scope > .blk-tag-banner') : null;
+      const orig = blk ? blk.querySelector('.prop-orig-note') : null;
+      return {
+        bannerHidden: !ban || getComputedStyle(ban).display === 'none',
+        origNote: orig ? orig.textContent : '',
+      };
+    })()""")
+    assert merged_chk["bannerHidden"] and "润色此段学术表达" in merged_chk["origNote"], merged_chk
+
+    # Formula lossless copy check on rendered inline math ($y = \mathbf{w}^\top \mathbf{x} + b$)
+    copied_formula = cdp.eval("""(() => {
+      const m = document.querySelector('.paper-math-inline[data-math-src]');
+      if (!m) return '';
+      const range = document.createRange();
+      range.selectNodeContents(m);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+      let out = '';
+      const ev = new Event('copy', { bubbles: true, cancelable: true });
+      ev.clipboardData = { setData: (t, v) => { if (t === 'text/plain') out = v; } };
+      m.dispatchEvent(ev);
+      sel.removeAllRanges();
+      return out;
+    })()""")
+    assert copied_formula.startswith("$") and "\\mathbf{w}" in copied_formula and copied_formula.endswith("$"), f"Formula copy failed: {copied_formula!r}"
+
+    # Progress bookmark: mark block -> ribbon + breadcrumb jump pill -> verify highlight & no error toast -> cancel cleanly
+    cdp.eval("document.querySelectorAll('.paper-block')[1].querySelector('.blk-bm-btn').click()")
+    wait_for(cdp, "Boolean(document.querySelector('.bm-ribbon')) && Boolean(document.querySelector('.ol-bm-pill:not(.hidden)'))")
+    cdp.eval("document.querySelector('.ol-bm-pill').click()")
+    wait_for(cdp, "document.querySelectorAll('.paper-block')[1].classList.contains('prop-jump-highlight')")
+    assert cdp.eval("!(document.getElementById('toast') && document.getElementById('toast').textContent.includes('未在当前视图找到'))"), "Bookmark jump unexpectedly showed missing-block toast"
+    cdp.eval("document.querySelector('.bm-ribbon .bm-btn-clear').click()")
+    wait_for(cdp, "!document.querySelector('.bm-ribbon') && Boolean(document.querySelector('.ol-bm-pill.hidden'))")
 
     # Stage G: Subagent model picker (26px topbar height, live pull, custom add/remove, rail sync, Escape focus restore)
     btn_h = cdp.eval("Math.round(document.getElementById('btnAgentModel').getBoundingClientRect().height)")

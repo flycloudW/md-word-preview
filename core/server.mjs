@@ -9,6 +9,7 @@ import {
   mutateCustomAgentModel, selectAgentModel,
 } from './lib/agent-models.mjs';
 import { computeBlockAnchor, listBlockTags, normalizeBlockRaw, upsertBlockTag } from './lib/block-tags.mjs';
+import { clearBookmark, getBookmark, setBookmark } from './lib/bookmarks.mjs';
 import { createBridge, extractMarkdownImageRefs, resolveResourceCandidate } from './lib/bridge.mjs';
 import { CORE_DIR, PUBLIC_DIR, atomicWriteFileSync, isEntrypoint, normalizeConnectHost } from './lib/env.mjs';
 import { assertDocPath, assertTextPath, cleanAssetRelPath, isDocxPath, listFigureTags, resolveFigureAbs, upsertFigureTag } from './lib/figure-tags.mjs';
@@ -54,12 +55,12 @@ function computeUiAssetVersion() {
   return sha1Hex(s).slice(0, 12);
 }
 
-function computeTagsStamp(figFile, blkFile, propFile = '') {
+function computeTagsStamp(figFile, blkFile, propFile = '', bmkFile = '') {
   const one = (f) => {
     if (!f) return '0:0';
     try { const st = statSync(f); return `${Math.round(st.mtimeMs)}:${st.size}`; } catch { return '0:0'; }
   };
-  return `${one(figFile)}|${one(blkFile)}|${one(propFile)}`;
+  return `${one(figFile)}|${one(blkFile)}|${one(propFile)}|${one(bmkFile)}`;
 }
 
 function computeAssetsStamp(mdPath, mdText) {
@@ -339,7 +340,12 @@ export async function startServer(options = {}) {
   }, 25000);
   keepalive.unref();
 
-  const currentTagsStamp = () => computeTagsStamp(bridge.paths.figureTagsPath, bridge.paths.blockTagsPath, bridge.paths.proposalsPath);
+  const currentTagsStamp = () => computeTagsStamp(
+    bridge.paths.figureTagsPath,
+    bridge.paths.blockTagsPath,
+    bridge.paths.proposalsPath,
+    bridge.paths.bookmarksPath,
+  );
 
   async function applySingleProposal(proposalId) {
     const initialProp = getProposalById(bridge.paths.proposalsPath, proposalId);
@@ -383,7 +389,7 @@ export async function startServer(options = {}) {
         }
         atomicWriteFileSync(targetImg, staged.buffer, null);
         try {
-          upsertFigureTag(bridge.paths.figureTagsPath, { mdPath: abs, relSrc: prop.relSrc, status: 'doing', note: '' });
+          upsertFigureTag(bridge.paths.figureTagsPath, { mdPath: abs, relSrc: prop.relSrc, status: 'none', note: '' });
         } catch {}
         const updated = markProposalStatus(bridge.paths.proposalsPath, bridge.paths.stagedAssetsDir, prop.id, 'accepted', { acceptedAt: new Date().toISOString() });
         const ts = currentTagsStamp();
@@ -434,10 +440,9 @@ export async function startServer(options = {}) {
         const nextHash = sha1Hex(nextBuf);
         history.onUserSave(abs, parsed.plainText || '', patched.plainText || '', nextHash, { prevBuffer: prevBuf, nextBuffer: nextBuf, source: 'ai_edit' });
         if (prop.anchor) {
-          const newAnchor = computeBlockAnchor(prop.proposedText || '', 0);
           try {
             upsertBlockTag(bridge.paths.blockTagsPath, {
-              mdPath: abs, prevAnchor: prop.anchor, anchor: newAnchor, status: 'doing', note: '',
+              mdPath: abs, anchor: prop.anchor, status: 'none', note: '',
             });
           } catch {}
         }
@@ -467,8 +472,7 @@ export async function startServer(options = {}) {
       if (prop.anchor) {
         try {
           upsertBlockTag(bridge.paths.blockTagsPath, {
-            mdPath: abs, prevAnchor: prop.anchor, anchor: spliced.newAnchor, status: 'doing', note: '',
-            startLine: spliced.startLine, endLine: spliced.endLine, snippet: spliced.newSnippet,
+            mdPath: abs, anchor: prop.anchor, status: 'none', note: '',
           });
         } catch {}
       }
@@ -802,6 +806,30 @@ export async function startServer(options = {}) {
       const abs = assertUserDocPath(body.path);
       if (!isDocxPath(abs)) return sendJson(res, 400, { ok: false, error: '该接口仅用于 .docx 文档' });
       if (!existsSync(abs)) return sendJson(res, 404, { ok: false, error: `Word 文档不存在: ${abs}` });
+      let cleanExtraOmmls;
+      if (body.extraOmmls !== undefined && body.extraOmmls !== null) {
+        const isPlainObj = typeof body.extraOmmls === 'object'
+          && !Array.isArray(body.extraOmmls)
+          && (Object.getPrototypeOf(body.extraOmmls) === Object.prototype || Object.getPrototypeOf(body.extraOmmls) === null);
+        if (!isPlainObj) {
+          return sendJson(res, 400, { ok: false, error: 'extraOmmls 必须为普通对象' });
+        }
+        const entries = Object.entries(body.extraOmmls);
+        if (entries.length > 32) {
+          return sendJson(res, 400, { ok: false, error: 'extraOmmls 条目数超过上限（最多 32 项）' });
+        }
+        const extraKeyRe = /^⟦粘贴公式([1-9]\d?)⟧$/;
+        cleanExtraOmmls = {};
+        for (const [k, v] of entries) {
+          if (!extraKeyRe.test(k) || typeof v !== 'string') {
+            return sendJson(res, 400, { ok: false, error: `非法的 extraOmmls 键名或值类型: ${k}` });
+          }
+          if (Buffer.byteLength(v, 'utf8') > 65536) {
+            return sendJson(res, 400, { ok: false, error: `extraOmmls 条目 ${k} 超过 64KB 安全上限` });
+          }
+          cleanExtraOmmls[k] = v;
+        }
+      }
       return await withDocMutex(abs, () => withInFlight(abs, async () => {
         const prevBuf = readFileSync(abs);
         const prevHash = sha1Hex(prevBuf);
@@ -825,6 +853,7 @@ export async function startServer(options = {}) {
           spec: preset || body.spec || null,
           enforceSpec: Boolean(body.enforceSpec),
           forceUnlock: Boolean(body.forceUnlock),
+          ...(cleanExtraOmmls && Object.keys(cleanExtraOmmls).length ? { extraOmmls: cleanExtraOmmls } : {}),
         }));
         if (patched && patched.conflict) {
           return sendJson(res, 409, { ok: false, ...patched });
@@ -1096,6 +1125,29 @@ export async function startServer(options = {}) {
       const tagsStamp = currentTagsStamp();
       broadcast('block-tags-updated', { mdPath: body.mdPath || '', key: out.key, anchor: out.tag ? out.tag.anchor : (body.anchor || ''), tag: out.tag, tagsStamp, ts: Date.now() });
       return sendJson(res, 200, { ok: true, tagsStamp, ...out });
+    }
+
+    if (method === 'GET' && p === '/api/bookmark') {
+      const rawFile = String(url.searchParams.get('file') || '').trim();
+      if (!rawFile) return sendJson(res, 400, { ok: false, error: '缺少 file 参数' });
+      const abs = assertUserDocPath(rawFile);
+      return sendJson(res, 200, { ok: true, tagsStamp: currentTagsStamp(), ...getBookmark(bridge.paths.bookmarksPath, abs) });
+    }
+
+    if (method === 'POST' && p === '/api/bookmark') {
+      const body = await readJson(req);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return sendJson(res, 400, { ok: false, error: '请求体必须为 JSON 对象' });
+      }
+      const rawPath = String(body.mdPath || body.path || '').trim();
+      if (!rawPath) return sendJson(res, 400, { ok: false, error: '缺少 mdPath 参数' });
+      const abs = assertUserDocPath(rawPath);
+      const out = body.clear === true
+        ? clearBookmark(bridge.paths.bookmarksPath, abs)
+        : setBookmark(bridge.paths.bookmarksPath, { ...body, mdPath: abs });
+      const tagsStamp = currentTagsStamp();
+      broadcast('bookmark-updated', { mdPath: abs, bookmark: out.bookmark, tagsStamp, ts: Date.now() });
+      return sendJson(res, 200, { ...out, tagsStamp });
     }
 
     if (method === 'GET' && p === '/api/proposals') {

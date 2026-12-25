@@ -41,8 +41,8 @@
             <button id="btnModeEdit" class="seg-btn" type="button" role="tab" title="编辑 Markdown / LaTeX 源码">
               <span>源码</span>
             </button>
-            <button id="btnModePreview" class="seg-btn" type="button" role="tab" title="调用本机 Word / LibreOffice 渲染严格分页效果 (Ctrl+Shift+Enter)">
-              <span>真文档</span>
+            <button id="btnModePreview" class="seg-btn" type="button" role="tab" title="调用本机 Word / LibreOffice / XeLaTeX 渲染真实分页预览">
+              <span>真分页</span>
             </button>
           </div>
           <button id="btnTutorial" class="icon-btn" type="button" title="打开 PaperPane 新手教程" aria-label="打开 PaperPane 新手教程">
@@ -56,7 +56,7 @@
               <div id="moreMenuEmpty" class="more-menu-empty hidden" role="status">打开文档后可导出或提取格式</div>
               <button id="btnDocxExtractSpec" class="more-menu-item hidden" type="button" role="menuitem" title="从这份 Word 的页边距、字体、字号、行距与标题样式中提取为可复用预设">
                 <svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="7" y1="9" x2="17" y2="9"/><line x1="7" y1="13" x2="13" y2="13"/></svg>
-                <span>提取本文格式为预设</span>
+                <span>从本文提取格式规范</span>
               </button>
               <button id="btnExportDocx" class="more-menu-item hidden" type="button" role="menuitem" title="导出 .docx 到同目录">
                 <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
@@ -97,20 +97,20 @@
           </button>
           <div id="docxFormatBar" class="docx-inline-group hidden">
             <span class="topbar-sep" aria-hidden="true"></span>
-            <label class="wp-toggle-btn docx-lock-pill" title="开启后改字/插段自动套用上方规范；有框即开，无框即关">
+            <label class="wp-toggle-btn docx-lock-pill" title="开启后改字或插段自动按上方学校/期刊规范排版（有框即开启）">
               <input type="checkbox" id="chkDocxLockSpec" checked />
               <svg class="ic ic-sm" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
-              <span>自动套用上方规范</span>
+              <span>锁定规范</span>
             </label>
-            <button id="btnDocxApplySpec" class="topbar-ghost-btn" type="button" title="一键套用当前规范到整篇 Word">套用全文</button>
+            <button id="btnDocxApplySpec" class="topbar-ghost-btn" type="button" title="一键按上方规范排版整篇 Word 文档">全篇排版</button>
           </div>
         </div>
 
         <div class="quick-actions">
-          <label class="wp-toggle-btn" title="监听外部或 AI 修改并自动无损同步；有框即开，无框即关">
+          <label class="wp-toggle-btn" title="自动同步外部或 AI 对原文件的修改（有框即开启）">
             <input type="checkbox" id="chkAutoRefresh" />
             <svg class="ic ic-sm" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
-            <span>监听</span>
+            <span>自动同步</span>
           </label>
           <button id="btnSave" class="icon-btn" type="button" title="保存原文件 (Ctrl+S)" aria-label="保存原文件">
             <svg class="ic" viewBox="0 0 24 24"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
@@ -122,9 +122,9 @@
           </button>
           <span id="reviewStepper" class="review-stepper hidden" aria-label="上下待验收提案跳转"></span>
           <div class="agent-model-wrap">
-            <button id="btnAgentModel" class="topbar-ghost-btn agent-model-trigger" type="button" aria-haspopup="dialog" aria-expanded="false" title="选择子代理模型/档位（点击实时拉取可用模型）">
+            <button id="btnAgentModel" class="topbar-ghost-btn agent-model-trigger" type="button" aria-haspopup="dialog" aria-expanded="false" title="选择 AI 子代理模型（点击实时拉取可用模型）">
               <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/><path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16z"/></svg>
-              <span id="agentModelLabel" class="agent-model-label">默认</span>
+              <span id="agentModelLabel" class="agent-model-label">模型</span>
               <span class="agent-model-caret" aria-hidden="true">▾</span>
             </button>
             <div id="agentModelPopover" class="agent-model-popover hidden" role="dialog" aria-label="选择子代理模型">
@@ -178,7 +178,7 @@
               <div id="paperSheet" class="paper-sheet"></div>
             </article>
           </div>
-          <div id="paperPageBadge" class="paper-page-badge hidden" title="纯视觉估算页码，不写入源码；切「真文档预览」可核对最终精确页数">第 1 / 1 页</div>
+          <div id="paperPageBadge" class="paper-page-badge hidden" title="纯视觉估算页码，不写入源码；切「真分页」可核对最终精确页数">第 1 / 1 页</div>
         </div>
         <footer class="editor-foot">
           <span id="paperHintFoot" class="foot-path">双击任意段落/公式/表格原地编辑，单击可选中复制 · Ctrl+S 保存 · 改完实时同步原文件</span>

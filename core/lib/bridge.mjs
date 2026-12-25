@@ -211,6 +211,9 @@ export function createBridge({ dataDir = '', pythonOverride = '', renderBackend 
             const parsed = JSON.parse(stdout);
             if (parsed && parsed.error) {
               const e = new Error(parsed.error);
+              if (Number.isInteger(parsed.statusCode) && parsed.statusCode >= 400 && parsed.statusCode < 600) {
+                e.statusCode = parsed.statusCode;
+              }
               if (parsed.locked) e.statusCode = 423;
               if (parsed.conflict) { e.statusCode = 409; e.data = parsed; }
               return rejectPromise(e);

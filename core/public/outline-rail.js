@@ -5,6 +5,9 @@
     'fig-tag-banner',
     'fig-tag-editor',
     'blk-tag-btn',
+    'blk-bm-btn',
+    'bm-ribbon',
+    'bm-note-editor',
     'block-hover-tag',
     'prop-review-card',
     'block-editor',
@@ -219,6 +222,12 @@
     btn.appendChild(textEl);
     btn.appendChild(caret);
 
+    const bmPill = document.createElement('button');
+    bmPill.id = 'outlineBookmarkPill';
+    bmPill.type = 'button';
+    bmPill.className = 'ol-bm-pill hidden';
+    bmPill.setAttribute('aria-label', '跳转到上次修改位置');
+
     const badge = document.createElement('span');
     badge.id = 'outlineCountBadge';
     badge.className = 'ol-count-badge';
@@ -252,10 +261,11 @@
     menu.appendChild(searchWrap);
     menu.appendChild(listEl);
     bar.appendChild(btn);
+    bar.appendChild(bmPill);
     bar.appendChild(badge);
     bar.appendChild(menu);
 
-    return { bar, btn, textEl, badge, menu, searchInput, listEl };
+    return { bar, btn, textEl, bmPill, badge, menu, searchInput, listEl };
   }
 
   function buildRailDom(isFixed) {
@@ -331,6 +341,7 @@
         closeAll() {},
         jumpToIndex() { return false; },
         getHeadings() { return []; },
+        setBookmark() {},
         destroy() {},
       };
     }
@@ -365,6 +376,8 @@
     let popRowEls = [];
     let menuRowEls = [];
     let activeIdx = -1;
+    let bookmark = null;
+    let onBookmarkJump = null;
     let lastScrolledActiveIdx = -1;
     let menuFocusIdx = 0;
     let hoverOpen = false;
@@ -419,11 +432,56 @@
       }, PULSE_DURATION_MS);
     }
 
+    function formatBookmarkMetaTime(raw) {
+      if (!raw) return '';
+      const d = new Date(raw);
+      if (Number.isNaN(d.getTime())) return '';
+      const p2 = (n) => String(n).padStart(2, '0');
+      return `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}`;
+    }
+
+    function ensureBmPillFallbackStyle() {
+      if (typeof document === 'undefined' || !document.head || document.getElementById('paperpaneOlBmFallbackStyle')) return;
+      const st = document.createElement('style');
+      st.id = 'paperpaneOlBmFallbackStyle';
+      st.textContent = '.ol-bm-pill{flex:0 0 auto;max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:2px 8px;border-radius:999px;border:1px solid var(--wp-accent-border,rgba(79,70,229,.28));background:var(--wp-accent-soft,rgba(79,70,229,.09));color:var(--wp-accent,#4f46e5);font-size:11.5px;font-weight:500;line-height:1.4;cursor:pointer;}.ol-bm-pill:hover{filter:brightness(.96);}.ol-bm-pill.hidden{display:none;}';
+      document.head.insertBefore(st, document.head.firstChild);
+    }
+
+    function setBookmark(bm, onJump) {
+      if (destroyed) return;
+      bookmark = (bm && typeof bm === 'object') ? bm : null;
+      onBookmarkJump = typeof onJump === 'function' ? onJump : null;
+      if (!bookmark) {
+        crumb.bmPill.classList.add('hidden');
+        crumb.bmPill.textContent = '';
+        crumb.bmPill.title = '';
+      } else {
+        ensureBmPillFallbackStyle();
+        const headingTxt = String(bookmark.heading || '').trim();
+        const shortHeading = headingTxt ? truncateSeg(headingTxt, 14) : '此处';
+        crumb.bmPill.textContent = `📍 上次改到 ${shortHeading}`;
+        const timeStr = formatBookmarkMetaTime(bookmark.updatedAt || bookmark.savedAt || bookmark.createdAt);
+        const parts = [
+          timeStr ? `上次改到这里（${timeStr}）` : '上次改到这里',
+          headingTxt ? `章节：${headingTxt}` : '',
+          bookmark.note ? `备忘：${String(bookmark.note).trim()}` : '',
+          bookmark.snippet ? `摘录：${String(bookmark.snippet).trim()}` : '',
+        ].filter(Boolean);
+        crumb.bmPill.title = parts.join('\n');
+        crumb.bmPill.classList.remove('hidden');
+      }
+      syncRailState();
+    }
+
     function syncRailState() {
       const hasHeadings = headings.length > 0;
+      const hasBookmark = Boolean(bookmark);
       const openNow = hasHeadings && (hoverOpen || popoverPinned);
       rail.railEl.classList.toggle('hidden', !hasHeadings);
-      crumb.bar.classList.toggle('hidden', !hasHeadings);
+      crumb.bar.classList.toggle('hidden', !hasHeadings && !hasBookmark);
+      crumb.btn.classList.toggle('hidden', !hasHeadings);
+      crumb.badge.classList.toggle('hidden', !hasHeadings);
       rail.railEl.classList.toggle('is-open', openNow);
       rail.railEl.classList.toggle('is-pinned', popoverPinned);
       rail.pinBtn.classList.toggle('is-pinned', popoverPinned);
@@ -733,6 +791,11 @@
       crumb.textEl.textContent = '';
       crumb.badge.textContent = '0 节 · Ctrl+Shift+O';
       rail.titleEl.textContent = '章节大纲 (0)';
+      bookmark = null;
+      onBookmarkJump = null;
+      crumb.bmPill.classList.add('hidden');
+      crumb.bmPill.textContent = '';
+      crumb.bmPill.title = '';
       closeAll();
       syncRailState();
     }
@@ -796,6 +859,11 @@
       e.stopPropagation();
       if (menuOpen) closeMenu(false);
       else openSearch();
+    };
+    const onBmPillClick = (e) => {
+      e.stopPropagation();
+      if (menuOpen) closeMenu(false);
+      if (typeof onBookmarkJump === 'function') onBookmarkJump(bookmark);
     };
     const onSearchInput = () => {
       renderMenuList(crumb.searchInput.value);
@@ -887,6 +955,7 @@
     rail.closeBtn.addEventListener('click', onCloseClick);
     crumb.bar.addEventListener('click', onCrumbBarClick);
     crumb.btn.addEventListener('click', onCrumbBtnClick);
+    crumb.bmPill.addEventListener('click', onBmPillClick);
     crumb.searchInput.addEventListener('input', onSearchInput);
     crumb.menu.addEventListener('keydown', onSearchKeydown);
     if (canvasEl) {
@@ -936,6 +1005,7 @@
       rail.closeBtn.removeEventListener('click', onCloseClick);
       crumb.bar.removeEventListener('click', onCrumbBarClick);
       crumb.btn.removeEventListener('click', onCrumbBtnClick);
+      crumb.bmPill.removeEventListener('click', onBmPillClick);
       crumb.searchInput.removeEventListener('input', onSearchInput);
       crumb.menu.removeEventListener('keydown', onSearchKeydown);
       if (canvasEl) {
@@ -957,6 +1027,8 @@
       popRowEls = [];
       menuRowEls = [];
       lastEls = [];
+      bookmark = null;
+      onBookmarkJump = null;
     }
 
     paperWrapEl.__outlineDestroy = destroy;
@@ -972,6 +1044,7 @@
       closeAll,
       jumpToIndex,
       getHeadings,
+      setBookmark,
       destroy,
     };
   }

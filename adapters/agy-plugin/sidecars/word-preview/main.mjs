@@ -46,6 +46,7 @@ const watched = [
   join(coreDir, 'lib', 'bridge.mjs'),
   join(coreDir, 'lib', 'figure-tags.mjs'),
   join(coreDir, 'lib', 'block-tags.mjs'),
+  join(coreDir, 'lib', 'bookmarks.mjs'),
   join(coreDir, 'lib', 'proposals.mjs'),
   join(coreDir, 'lib', 'proposal-cli.mjs'),
   join(coreDir, 'lib', 'history.mjs'),
