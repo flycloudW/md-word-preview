@@ -20,6 +20,7 @@
     hostMode: window.__WORD_PREVIEW_HOST__ || 'standalone',
     agentDispatch: { agyAgentApi: false, proposalCliPath: '' },
     figureTags: {},
+    figureTagItems: [],
     blockTags: {},
     proposals: [],
     dispatchBusy: false,
@@ -291,8 +292,8 @@
     if ($('mdEditor')) $('mdEditor').readOnly = isDocx;
     if ($('paperHintFoot')) {
       $('paperHintFoot').textContent = isDocx
-        ? '点击任意段落/标题/表格原地改写（按所选规范自动排版） · 公式/目录/域代码自动保护 · 改前自动进历史时光机'
-        : '点击任意段落/公式/表格原地编辑 · Ctrl+S 保存 · 改完实时同步原文件';
+        ? '双击任意段落/标题/表格原地改写，单击可选中复制 · 公式/目录/域代码自动保护 · 软保护段双击可解锁 · 改前自动进历史'
+        : '双击任意段落/公式/表格原地编辑，单击可选中复制 · Ctrl+S 保存 · 改完实时同步原文件';
     }
   }
 
@@ -405,8 +406,14 @@
     const mySeq = ++fileSessionSeq;
     conflictForceArmedUntil = 0;
     try {
-      if (state.filePath && state.dirty && !isSameFilePath(state.filePath, p)) {
-        await saveFile({ silent: true, keepEditing: false }).catch(() => {});
+      if (state.filePath && !isSameFilePath(state.filePath, p)) {
+        if (state.docKind === 'docx' && paperEditor && paperEditor.isEditing()) {
+          paperEditor.commitActive(false);
+          await docxPatchChain.catch(() => {});
+        } else if (state.dirty) {
+          const savedOk = await saveFile({ silent: true, keepEditing: false }).catch(() => false);
+          if (!savedOk) return;
+        }
       }
       const data = await api(`/api/file?path=${encodeURIComponent(p)}`);
       if (mySeq !== fileSessionSeq) return;
@@ -436,6 +443,7 @@
     state.filePath = data.path;
     state.docKind = isDocx ? 'docx' : (data.docKind || (/\.tex$/i.test(data.path) ? 'tex' : 'md'));
     state.figureTags = {};
+    state.figureTagItems = [];
     state.blockTags = {};
     state.proposals = [];
     state.eol = content.includes('\r\n') ? '\r\n' : '\n';
@@ -483,7 +491,7 @@
       if (!recovered) toast(`已打开 ${baseName(data.path)}`);
     } else {
       setMode('paper');
-      if (!recovered) toast(`已打开 ${baseName(data.path)}（已开启自动保存，点击段落即可编辑）`);
+      if (!recovered) toast(`已打开 ${baseName(data.path)}（已开启自动保存，双击段落原地编辑，单击可选中文字）`);
     }
     } finally {
       if (isSameFilePath(openingFileTarget, p)) openingFileTarget = '';
@@ -506,6 +514,7 @@
     state.filePath = '';
     state.docKind = 'md';
     state.figureTags = {};
+    state.figureTagItems = [];
     state.blockTags = {};
     state.proposals = [];
     state.mtimeMs = 0;
@@ -677,6 +686,7 @@
             path: targetPath, baseHash: curHash, op: 'update', bodyIndex: req.bodyIndex,
             text: req.updateCurrent.text, role: req.updateCurrent.role,
             presetId: state.presetId, enforceSpec: state.docxLockSpec,
+            forceUnlock: Boolean(req.updateCurrent.force || req.force),
           },
         });
         curHash = pre.contentHash || curHash;
@@ -687,6 +697,7 @@
           path: targetPath, baseHash: curHash, op: req.op || 'update', bodyIndex: req.bodyIndex,
           text: req.text, rows: req.rows, role: req.role || '',
           presetId: state.presetId, enforceSpec: state.docxLockSpec,
+          forceUnlock: Boolean(req.force),
         },
       });
       if (mySeq !== fileSessionSeq || !isSameFilePath(targetPath, state.filePath)) return;
@@ -1263,7 +1274,14 @@
     $('btnModePreview').onclick = () => { if (paperEditor && paperEditor.isEditing()) paperEditor.commitActive(false); renderPreview(false); };
     $('btnForceRender').onclick = () => renderPreview(true);
     $('btnSave').onclick = () => saveFile().catch((e) => toast(e.message, true));
-    if ($('btnReviewQueue')) $('btnReviewQueue').onclick = () => reviewQueue && reviewQueue.toggle();
+    if ($('btnReviewQueue')) $('btnReviewQueue').onclick = () => {
+      if (!state.filePath) return toast('请先打开一个论文文档后再使用子代理审阅');
+      if (!reviewQueue) return;
+      if (state.mode !== 'paper') setMode('paper');
+      reviewQueue.jumpToFirstPending();
+    };
+    if ($('btnTutorial')) $('btnTutorial').onclick = () => window.PaperPaneOnboarding && window.PaperPaneOnboarding.open(0);
+    if ($('btnPasteOpen')) $('btnPasteOpen').onclick = () => openFromClipboardText();
     if ($('btnHistory')) $('btnHistory').onclick = () => historyPanel && historyPanel.open();
     if ($('fileFilterBar')) {
       $('fileFilterBar').addEventListener('click', (e) => {
@@ -1652,7 +1670,10 @@
     window.addEventListener('dragover', (e) => {
       if (draggingInsideEditor) return;
       e.preventDefault();
-      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+      if (e.dataTransfer) {
+        const ea = String(e.dataTransfer.effectAllowed || '').toLowerCase();
+        e.dataTransfer.dropEffect = ea === 'link' ? 'link' : (ea === 'move' ? 'move' : 'copy');
+      }
       showOverlayFor(e.clientX, e.clientY);
     }, true);
 
@@ -1757,7 +1778,9 @@
     const res = await api(`/api/figure-tags?file=${encodeURIComponent(mdPath)}`);
     if (expectedSeq !== fileSessionSeq || !isSameFilePath(mdPath, state.filePath)) return;
     state.figureTags = res.byRel || {};
+    state.figureTagItems = Array.isArray(res.items) ? res.items : [];
     paperEditor.setFigureTags(state.figureTags);
+    if (reviewQueue && reviewQueue.setTags) reviewQueue.setTags(state.figureTagItems, state.blockTags);
   }
 
   async function saveFigureTagItem(payload) {
@@ -1767,6 +1790,10 @@
       if (seq === fileSessionSeq && isSameFilePath(payload && payload.mdPath, state.filePath)) {
         if (res && res.tagsStamp) state.tagsStamp = res.tagsStamp;
         state.figureTags = res.byRel || {};
+        state.figureTagItems = Object.entries(res.allTags || {})
+          .map(([key, item]) => ({ key, ...item }))
+          .filter((t) => t && isSameFilePath(t.mdPath, state.filePath));
+        if (reviewQueue && reviewQueue.setTags) reviewQueue.setTags(state.figureTagItems, state.blockTags);
       }
       toast(payload.status === 'none' ? '已清除图片标签' : '已保存图片修改标签（不改 .md）');
       return res.byRel || {};
@@ -1782,6 +1809,7 @@
     if (expectedSeq !== fileSessionSeq || !isSameFilePath(mdPath, state.filePath)) return;
     state.blockTags = res.byAnchor || {};
     paperEditor.setBlockTags(state.blockTags);
+    if (reviewQueue && reviewQueue.setTags) reviewQueue.setTags(state.figureTagItems, state.blockTags);
   }
 
   async function saveBlockTagItem(payload) {
@@ -1791,6 +1819,7 @@
       if (seq === fileSessionSeq && isSameFilePath(payload && payload.mdPath, state.filePath)) {
         if (res && res.tagsStamp) state.tagsStamp = res.tagsStamp;
         state.blockTags = res.byAnchor || {};
+        if (reviewQueue && reviewQueue.setTags) reviewQueue.setTags(state.figureTagItems, state.blockTags);
       }
       toast(payload.status === 'none' ? '已清除段落标签' : '已保存段落修改标签（不改 .md）');
       return res.byAnchor || {};
@@ -1900,7 +1929,7 @@
         ]);
         const okN = (res.applied || []).length;
         const errN = (res.conflicts || []).length;
-        toast(errN ? `已采纳 ${okN} 条，${errN} 条因原文已改跳过（请在抽屉逐条确认）` : `已全部原子采纳 ${okN} 条提案`, errN > 0);
+        toast(errN ? `已采纳 ${okN} 条，${errN} 条因原文已改跳过（请通过右侧刻度条或上下箭头逐条确认）` : `已全部原子采纳 ${okN} 条提案`, errN > 0);
       } catch (err) {
         toast(`批量采纳失败: ${err.message}`, true);
       }
@@ -2279,6 +2308,93 @@
     } catch {}
   }
 
+  function looksLikeDocPathClipboard(rawText) {
+    const trimmed = String(rawText || '').trim();
+    if (!trimmed || trimmed.length > 512) return false;
+    const lines = trimmed.split(/\r?\n/).map((l) => l.trim().replace(/^["'`]+|["'`]+$/g, '')).filter(Boolean);
+    if (!lines.length || lines.length > 5) return false;
+    return lines.every((ln) => (
+      /^file:\/\//i.test(ln) ||
+      (/^(?:[A-Za-z]:[\\/]|\/|~\/|\.\.?[\\/]|[^<>|*?]+\.(?:md|markdown|tex|docx)$)/i.test(ln) && /\.(?:md|markdown|tex|docx)(?:[#?].*)?$/i.test(ln))
+    ));
+  }
+
+  async function tryOpenPastedCandidates(rawText, file = null) {
+    const text = String(rawText || '').trim().replace(/^["'`]+|["'`]+$/g, '');
+    const looksLikeDoc = Boolean(
+      (file && /\.(?:md|markdown|tex|docx)$/i.test(file.name || '')) ||
+      looksLikeDocPathClipboard(text)
+    );
+    if (!looksLikeDoc) return false;
+    const candidates = [];
+    if (file && file.path) candidates.push(file.path);
+    if (text) {
+      for (const ln of text.split(/\r?\n/)) {
+        const clean = ln.trim().replace(/^["'`]+|["'`]+$/g, '');
+        if (clean) candidates.push(clean);
+      }
+    }
+    try {
+      const res = await api('/api/file/resolve', {
+        method: 'POST',
+        body: {
+          candidates,
+          workspaceRoots: hostWorkspaceRoots,
+          fileName: file ? file.name : '',
+          fileSize: file ? file.size : 0,
+          lastModified: file ? file.lastModified : 0,
+        },
+      });
+      if (res && res.path) {
+        await openFile(res.path, false);
+        return true;
+      }
+    } catch (err) {
+      toast(`未找到粘贴的路径对应的文档: ${err.message}`, true);
+      return true;
+    }
+    return false;
+  }
+
+  async function openFromClipboardText() {
+    let warned = false;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+        const txt = (await navigator.clipboard.readText()) || '';
+        if (txt.trim()) {
+          const handled = await tryOpenPastedCandidates(txt);
+          if (handled) return;
+          toast('剪贴板里不是 .md / .tex / .docx 文件路径，已为你展开路径输入框', true);
+          warned = true;
+        }
+      }
+    } catch {}
+    $('pathInputBar').classList.remove('hidden');
+    $('filePathInput').focus();
+    if (!warned) toast('请在此粘贴绝对路径后按回车，或在空白处直接按 Ctrl+V');
+  }
+
+  function bindGlobalPasteOpen() {
+    window.addEventListener('paste', (e) => {
+      if (document.querySelector('.modal:not(.hidden), .onb-modal:not(.hidden)')) return;
+      const t = e.target;
+      const el = t instanceof Element ? t : (t && t.parentElement);
+      if (el && (el.isContentEditable || (typeof el.closest === 'function' && el.closest('input, textarea, select, [contenteditable]')))) return;
+      const cd = e.clipboardData;
+      if (!cd) return;
+      const file = cd.files && cd.files[0] ? cd.files[0] : null;
+      const txt = cd.getData('text/uri-list') || cd.getData('text/plain') || '';
+      if (!file && !txt.trim()) return;
+      const looksLikeDoc = Boolean(
+        (file && /\.(?:md|markdown|tex|docx)$/i.test(file.name || '')) ||
+        looksLikeDocPathClipboard(txt)
+      );
+      if (!looksLikeDoc) return;
+      e.preventDefault();
+      tryOpenPastedCandidates(txt, file);
+    });
+  }
+
   function bindHostMessages() {
     window.addEventListener('message', (e) => {
       if (e.source !== window && e.source !== window.parent) return;
@@ -2341,7 +2457,8 @@
         onRejectProposal: (p, fb, auto) => rejectProposal(p, fb, auto),
         onDismissProposal: (p) => dismissProposal(p),
         onDiscussProposal: (p) => copySingleToMainChat(p),
-        onOpenReviewDrawer: () => { if (reviewQueue) reviewQueue.open(); },
+        onStepProposal: (delta, _p, curPos) => { if (reviewQueue && reviewQueue.jumpRelative) reviewQueue.jumpRelative(delta, curPos); },
+        onOpenReviewDrawer: () => { if (reviewQueue && reviewQueue.jumpToFirstPending) reviewQueue.jumpToFirstPending(); },
         onDispatchItem: (item) => dispatchSingleTag(item),
         onDispatchAll: () => dispatchAllPendingTags(state.proposals || [], false),
         onCopyPrompt: async (promptTxt, count) => {
@@ -2352,6 +2469,9 @@
     }
     if (window.ReviewQueue) {
       reviewQueue = window.ReviewQueue.createReviewQueue({
+        paperWrapEl: $('paperWrap'),
+        stepperEl: $('reviewStepper'),
+        sheetEl: $('paperSheet'),
         fetchBlobUrl: fetchPaperAssetUrl,
         getDispatchMode,
         setDispatchMode,
@@ -2360,6 +2480,10 @@
           if (paperEditor && paperEditor.scrollToProposal) {
             if (!paperEditor.scrollToProposal(p)) toast('未在当前视图找到该锚点，可能原文已被编辑', true);
           }
+        },
+        onJumpTag: (tag) => {
+          if (state.mode !== 'paper') setMode('paper');
+          if (paperEditor && paperEditor.scrollToTag) paperEditor.scrollToTag(tag);
         },
         onAccept: (p) => acceptProposal(p),
         onAcceptAll: () => acceptAllProposals(),
@@ -2402,7 +2526,18 @@
     }
     bindEvents();
     bindDragAndDrop();
+    bindGlobalPasteOpen();
     bindHostMessages();
+    if (window.PaperPaneOnboarding && typeof window.PaperPaneOnboarding.init === 'function') {
+      window.PaperPaneOnboarding.init({
+        onOpenPicker: () => { $('fileModal').classList.remove('hidden'); loadFileList(); },
+        onJumpReview: () => {
+          if (!state.filePath) return toast('请先打开一个论文文档后再使用子代理审阅');
+          if (state.mode !== 'paper') setMode('paper');
+          if (reviewQueue && reviewQueue.jumpToFirstPending) reviewQueue.jumpToFirstPending();
+        },
+      });
+    }
     connectEventStream();
     try {
       const boot = await api('/api/bootstrap');

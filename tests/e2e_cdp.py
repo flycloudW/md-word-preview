@@ -204,6 +204,21 @@ def audit_sample_math(cdp: CDP):
     assert audit["katexFallback"] == 0 and audit["errFallback"] == 0 and audit["inlineErr"] == 0, audit
     assert "Cambria Math" in audit["fontFam"] and len(audit["tagCollisions"]) == 0, audit
 
+    # Verify first-run onboarding tutorial auto-opens, steps 0->3, persists, and reopens via ? 教程 button
+    wait_for(cdp, "Boolean(document.getElementById('onboardingModal')) && !document.getElementById('onboardingModal').classList.contains('hidden')")
+    time.sleep(0.25)
+    cdp.shot(SHOT_DIR / "10_onboarding_tutorial.png")
+    for _ in range(3):
+        cdp.eval("document.getElementById('btnOnbNext').click()")
+        time.sleep(0.08)
+    assert cdp.eval("document.getElementById('btnOnbNext').textContent.includes('开始使用')")
+    cdp.eval("document.getElementById('btnOnbNext').click()")
+    wait_for(cdp, "document.getElementById('onboardingModal').classList.contains('hidden') && localStorage.getItem('pp_onboarded_v1') === '1'")
+    cdp.eval("document.getElementById('btnTutorial').click()")
+    wait_for(cdp, "!document.getElementById('onboardingModal').classList.contains('hidden')")
+    cdp.eval("document.getElementById('btnOnbSkip').click()")
+    wait_for(cdp, "document.getElementById('onboardingModal').classList.contains('hidden')")
+
     cdp.eval("""(() => {
       const b = document.querySelector('.paper-block.paper-type-math');
       if (b) b.scrollIntoView({ behavior: 'instant', block: 'start' });
@@ -211,7 +226,11 @@ def audit_sample_math(cdp: CDP):
     time.sleep(0.3)
     cdp.shot(SHOT_DIR / "01_sample_math.png")
 
+    # Single click MUST NOT open editor (protects text selection); dblclick opens editor!
     cdp.eval("document.querySelector('.paper-block.paper-type-math').click()")
+    time.sleep(0.15)
+    assert cdp.eval("document.querySelectorAll('.block-editor-ta').length === 0"), "Single click must NOT open editor!"
+    cdp.eval("document.querySelector('.paper-block.paper-type-math').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))")
     wait_for(cdp, "document.querySelectorAll('.block-live-preview math').length >= 1")
     time.sleep(0.25)
     cdp.shot(SHOT_DIR / "02_live_math_editor.png")
@@ -327,9 +346,9 @@ def verify_tags_mcp_and_editing(cdp: CDP, data_dir: Path, work_dir: Path, base_u
     finally:
         mcp.close()
 
-    # 3. 3-way merge auto-save + image hot-reload + 2-step delete
+    # 3. 3-way merge auto-save + image hot-reload + 2-step delete (via dblclick)
     assert len(cdp.bad_http) == 0, f"Unexpected HTTP >=400 before conflict-merge test: {cdp.bad_http}"
-    cdp.eval("document.querySelectorAll('.paper-block')[1].click()")
+    cdp.eval("document.querySelectorAll('.paper-block')[1].dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))")
     wait_for(cdp, "Boolean(document.querySelector('.block-editor-ta'))")
     cdp.eval("(() => { const ta = document.querySelector('.block-editor-ta'); ta.value = '第一段用户本地编辑并含公式 $N=128$。'; ta.dispatchEvent(new Event('input', {bubbles:true})); })()")
     time.sleep(0.15)
@@ -352,7 +371,7 @@ def verify_tags_mcp_and_editing(cdp: CDP, data_dir: Path, work_dir: Path, base_u
     wait_for(cdp, f"document.querySelector('.paper-img').src !== {json.dumps(src_before)}")
 
     # 2-step delete (no window.confirm) & reload persistence
-    cdp.eval("document.querySelectorAll('.paper-block')[3].click()")
+    cdp.eval("document.querySelectorAll('.paper-block')[3].dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))")
     wait_for(cdp, "Boolean(document.querySelector('[data-act=\"delete\"]'))")
     cdp.eval("document.querySelector('[data-act=\"delete\"]').click()")
     assert cdp.eval("document.querySelector('[data-act=\"delete\"]').textContent.includes('确认删除')")
@@ -465,10 +484,10 @@ def verify_tex_support(cdp: CDP, work_dir: Path, base_url: str):
     assert hashlib.sha256(tex_copy.read_bytes()).hexdigest() == tex_sha0, "Tagging mutated .tex file!"
     assert "1 图 / 1 段待改" in cdp.eval("document.getElementById('paperPageBadge').textContent")
 
-    # Lossless in-place edit of closing paragraph -> verify preamble & table untouched
+    # Lossless in-place edit of closing paragraph -> verify preamble & table untouched (dblclick)
     cdp.eval("""(() => {
       const ps = Array.from(document.querySelectorAll('.paper-block.paper-type-paragraph'));
-      ps[ps.length - 1].click();
+      ps[ps.length - 1].dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
     })()""")
     wait_for(cdp, "Boolean(document.querySelector('.block-editor-ta'))")
     cdp.eval("""(() => {
@@ -535,8 +554,11 @@ def verify_docx_support(cdp: CDP, work_dir: Path, base_url: str):
     wait_for(cdp, "Boolean(document.querySelector('.paper-type-image .fig-tag-banner.st-todo'))")
     assert hashlib.sha256(docx_copy.read_bytes()).hexdigest() == docx_sha0, "Tagging mutated .docx!"
 
-    # Edit a paragraph with semantic role selector visible
+    # Edit a paragraph with semantic role selector visible (single click must NOT open; dblclick opens!)
     cdp.eval("document.querySelector('.paper-block.paper-type-paragraph:not(.docx-readonly)').click()")
+    time.sleep(0.12)
+    assert cdp.eval("document.querySelectorAll('.block-editor-ta').length === 0"), "Single click on .docx paragraph must NOT open editor!"
+    cdp.eval("document.querySelector('.paper-block.paper-type-paragraph:not(.docx-readonly)').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))")
     wait_for(cdp, "Boolean(document.querySelector('.be-role-select')) && Boolean(document.querySelector('.block-editor-ta'))")
     cdp.eval("""(() => {
       const ta = document.querySelector('.block-editor-ta');
@@ -652,31 +674,50 @@ def verify_close_dark_drop_and_review(cdp: CDP, work_dir: Path, base_url: str):
     })()""")
     wait_for(cdp, "Boolean(document.querySelector('.blk-tag-banner .fig-mini-dispatch')) && Boolean(document.querySelector('#paperPageBadge .pb-dispatch-btn'))")
 
-    req = urllib.request.Request(
-        f"{base_url}/api/proposals/submit",
-        data=json.dumps({
-            "mdPath": str(scratch_md), "targetKind": "block",
-            "baseText": "第二段用于测试两步删除。",
-            "proposedText": "第二段已通过并发子代理优化并由审阅队列原子采纳。",
-            "rationale": "统一学术语气并消除口语表达", "workerLabel": "Subagent-B1", "ticketId": "B1",
-        }).encode("utf-8"),
-        headers={"Content-Type": "application/json"}, method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        sub = json.loads(resp.read().decode("utf-8"))
-    assert sub["ok"], sub
-    wait_for(cdp, "Boolean(document.querySelector('#paperSheet .prop-review-card .prop-diff-add')) && Boolean(document.querySelector('#paperSheet .prop-review-card .prop-btn-dismiss')) && document.getElementById('reviewBadge').textContent === '1'")
-    cdp.eval("document.getElementById('btnReviewQueue').click()")
-    wait_for(cdp, "!document.getElementById('reviewDrawer').classList.contains('hidden') && document.querySelectorAll('#reviewDrawerList .drawer-prop-card').length === 1 && Boolean(document.getElementById('dispatchModeSelect')) && Boolean(document.getElementById('btnDispatchAll'))")
-    time.sleep(0.25)
-    cdp.shot(SHOT_DIR / "09_review_queue.png")
+    # Submit 2 subagent proposals -> verify NO blocking side drawer, Notion right-edge #reviewRail + 1/2 ↑↓ stepper + in-place jump!
+    for idx, (base_t, prop_t, tid) in enumerate([
+        ("第一段含公式 $y = \\mathbf{w}^\\top \\mathbf{x} + b$ 验证。", "第一段已由子代理 B1 优化公式与学术衔接。", "B1"),
+        ("第二段用于测试两步删除。", "第二段已通过并发子代理优化并由审阅队列原子采纳。", "B2"),
+    ]):
+        req = urllib.request.Request(
+            f"{base_url}/api/proposals/submit",
+            data=json.dumps({
+                "mdPath": str(scratch_md), "targetKind": "block",
+                "baseText": base_t, "proposedText": prop_t,
+                "rationale": f"提案 {tid} 学术表达润色", "workerLabel": f"Subagent-{tid}", "ticketId": tid,
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"}, method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            sub = json.loads(resp.read().decode("utf-8"))
+        assert sub["ok"], sub
 
-    # Click Accept inside in-place review card -> disk updates & badge clears!
-    cdp.eval("document.querySelector('#paperSheet .prop-review-card .prop-btn-accept').click()")
-    wait_for(cdp, "document.getElementById('paperSheet').innerText.includes('由审阅队列原子采纳') && document.getElementById('reviewBadge').classList.contains('hidden')")
-    assert "由审阅队列原子采纳" in scratch_md.read_text(encoding="utf-8")
+    wait_for(cdp, "document.querySelectorAll('#paperSheet .prop-review-card').length === 2 && document.getElementById('reviewBadge').textContent === '2'")
+    wait_for(cdp, "!document.getElementById('reviewDrawer') && Boolean(document.getElementById('reviewRail')) && !document.getElementById('reviewRail').classList.contains('hidden') && document.querySelectorAll('#reviewRail .rr-tick').length >= 2")
+    wait_for(cdp, "!document.getElementById('reviewStepper').classList.contains('hidden') && document.getElementById('reviewStepper').textContent.includes('/2') && document.querySelectorAll('.prop-card-stepper').length === 2")
+
+    # Click topbar ⚡ 子代理审阅 -> jumps directly to 1st in-place proposal (NO side drawer!) & test ↑/↓ stepper
+    cdp.eval("document.getElementById('btnReviewQueue').click()")
+    wait_for(cdp, "document.getElementById('reviewStepper').textContent.includes('1/2')")
+    cdp.eval("document.querySelector('#reviewStepper [data-step=\"1\"]').click()")
+    wait_for(cdp, "document.getElementById('reviewStepper').textContent.includes('2/2')")
+    cdp.eval("document.querySelector('#reviewStepper [data-step=\"-1\"]').click()")
+    wait_for(cdp, "document.getElementById('reviewStepper').textContent.includes('1/2')")
+    # Pin Notion rail popover briefly for visual verification screenshot (must NOT leak tags from other files!)
+    cdp.eval("document.querySelector('#reviewRail .rr-ticks').click()")
+    wait_for(cdp, "document.getElementById('reviewRail').classList.contains('is-open')")
+    time.sleep(0.35)
+    pop_txt = cdp.eval("document.querySelector('#reviewRail .rr-popover').innerText")
+    assert "TeX 插图配色微调" not in pop_txt, f"Cross-file tag leaked into Notion rail: {pop_txt}"
+    cdp.shot(SHOT_DIR / "09_review_queue.png")
     cdp.eval("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))")
-    wait_for(cdp, "document.getElementById('reviewDrawer').classList.contains('hidden')")
+
+    # Accept 2nd proposal & dismiss 1st proposal -> disk updates accurately & badge clears!
+    cdp.eval("document.querySelectorAll('#paperSheet .prop-review-card')[1].querySelector('.prop-btn-accept').click()")
+    wait_for(cdp, "document.getElementById('paperSheet').innerText.includes('由审阅队列原子采纳') && document.getElementById('reviewBadge').textContent === '1'")
+    cdp.eval("document.querySelector('#paperSheet .prop-review-card .prop-btn-dismiss').click()")
+    wait_for(cdp, "document.getElementById('reviewBadge').classList.contains('hidden')")
+    assert "由审阅队列原子采纳" in scratch_md.read_text(encoding="utf-8")
     print("CLOSE_DARK_DROP_REVIEW_E2E_PASSED")
 
 

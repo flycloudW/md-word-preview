@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="/vendor/temml/Temml-Local.css" />
   <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
   <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/onboarding.css" />
 </head>
 <body>
   <div class="app">
@@ -23,13 +24,16 @@
           <button id="btnTogglePathEdit" class="icon-btn" title="手动输入文件路径">
             <svg class="ic" viewBox="0 0 24 24"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
           </button>
+          <button id="btnPasteOpen" class="icon-btn" title="一键读取剪贴板路径并打开（也可在侧栏空白处直接 Ctrl+V）">
+            <svg class="ic" viewBox="0 0 24 24"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1"/></svg>
+          </button>
           <button id="btnCloseFile" class="icon-btn hidden" title="关闭当前文件并返回首页（自动保存未落盘改动）">
             <svg class="ic" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
           </button>
         </div>
 
         <div class="segmented" role="tablist">
-          <button id="btnModePaper" class="seg-btn active" role="tab" title="仿 Word 纸面所见即所得块编辑（点击任意段落原地改字）">
+          <button id="btnModePaper" class="seg-btn active" role="tab" title="仿 Word 纸面所见即所得块编辑（双击任意段落原地改字，单击可选中复制文字）">
             <svg class="ic" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>
             <span>纸面编辑</span>
           </button>
@@ -87,15 +91,19 @@
           <button id="btnSave" class="icon-btn" title="保存原文件 (Ctrl+S)">
             <svg class="ic" viewBox="0 0 24 24"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
           </button>
-          <button id="btnReviewQueue" class="btn btn-soft btn-sm review-trigger" title="逐条/批量派发待改标注给子代理，并在这里或纸面原地选择「采纳修改 / 不修改 / 打回重改」">
+          <button id="btnReviewQueue" class="btn btn-soft btn-sm review-trigger" title="点击直接跳转到纸面第一处待验收提案原地选择「采纳 / 不修改 / 打回」（也可悬停右侧刻度条快速跳转与派发）">
             <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
             <span>⚡ 子代理审阅</span>
             <span id="reviewBadge" class="review-badge hidden">0</span>
           </button>
+          <span id="reviewStepper" class="review-stepper hidden" aria-label="上下待验收提案跳转"></span>
           <button id="btnHistory" class="btn btn-soft btn-sm hist-trigger" title="版本历史与 AI 修改前自动备份（查看差异并一键回退）">
             <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><polyline points="3 3 3 8 8 8"/><polyline points="12 7 12 12 15 14"/></svg>
             <span>历史</span>
             <span id="historyBadge" class="hist-badge hidden">0</span>
+          </button>
+          <button id="btnTutorial" class="btn btn-soft btn-sm" type="button" title="打开 PaperPane 新手使用教程（4 步快速上手）">
+            <span>? 教程</span>
           </button>
           <button id="btnExportDocx" class="icon-btn" title="导出 .docx 到同目录">
             <svg class="ic" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
@@ -116,7 +124,7 @@
         <div class="welcome-card">
           <div class="welcome-badge">PaperPane · Markdown / LaTeX / Word 论文侧栏</div>
           <h2>锁定学校格式规范，所见即所得专注写内容</h2>
-          <p>直接把 <code>.md</code> / <code>.tex</code> / <code>.docx</code> 论文<b>拖到这里</b>即可原地编辑；支持导入学校规范或官方模板锁定格式、离线 Cambria Math 公式、插图/段落待改标注与 AI 改前自动备份。</p>
+          <p>支持从<b>系统文件夹直接拖入</b> <code>.md</code> / <code>.tex</code> / <code>.docx</code>，或在侧栏空白处按 <b><code>Ctrl+V</code> 粘贴路径</b>即可打开；<b>双击</b>段落原地改字、单击自由划词复制，支持离线 Cambria Math 公式、子代理一键改稿验收与改前历史备份。</p>
           <div class="welcome-actions">
             <button id="btnWelcomePick" class="btn btn-primary">选择 .md / .tex / .docx 文件</button>
             <button id="btnWelcomeImport" class="btn btn-soft">导入学校/期刊格式规范</button>
@@ -129,15 +137,17 @@
       </section>
 
       <section id="paperView" class="pane-view">
-        <div id="paperCanvas" class="paper-canvas">
-          <article class="paper-page">
-            <div id="paperHeader" class="paper-running-header"></div>
-            <div id="paperSheet" class="paper-sheet"></div>
-          </article>
+        <div id="paperWrap" class="paper-wrap">
+          <div id="paperCanvas" class="paper-canvas">
+            <article class="paper-page">
+              <div id="paperHeader" class="paper-running-header"></div>
+              <div id="paperSheet" class="paper-sheet"></div>
+            </article>
+          </div>
+          <div id="paperPageBadge" class="paper-page-badge hidden" title="纯视觉估算页码，不写入源码；切「真文档预览」可核对最终精确页数">第 1 / 1 页</div>
         </div>
-        <div id="paperPageBadge" class="paper-page-badge hidden" title="纯视觉估算页码，不写入源码；切「真文档预览」可核对最终精确页数">第 1 / 1 页</div>
         <footer class="editor-foot">
-          <span id="paperHintFoot" class="foot-path">点击任意段落/公式/表格原地编辑 · Ctrl+S 保存 · 改完实时同步原文件</span>
+          <span id="paperHintFoot" class="foot-path">双击任意段落/公式/表格原地编辑，单击可选中复制 · Ctrl+S 保存 · 改完实时同步原文件</span>
           <span id="paperMetaText" class="foot-meta"></span>
         </footer>
       </section>
@@ -351,44 +361,13 @@
     </div>
   </div>
 
-  <!-- Collapsible Subagent Revision Review Drawer -->
-  <aside id="reviewDrawer" class="review-drawer hidden" aria-label="待验收审阅队列">
-    <div class="review-drawer-head">
-      <div>
-        <h3>待验收审阅队列</h3>
-        <p id="reviewDrawerSub" class="modal-sub">子代理修改提案暂存隔离，仅在点击采纳后原子落盘（采纳前自动进历史）</p>
-      </div>
-      <button id="btnCloseReviewDrawer" class="icon-btn" type="button" title="收起审阅抽屉 (Esc)">
-        <svg class="ic" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-      </button>
-    </div>
-    <div class="review-drawer-bar">
-      <div class="review-filter-tabs">
-        <button type="button" class="tab-btn active" data-review-tab="pending_review">待验收</button>
-        <button type="button" class="tab-btn" data-review-tab="all">全部提案</button>
-        <button type="button" class="tab-btn" data-review-tab="rejected">已打回</button>
-      </div>
-      <div class="review-drawer-acts">
-        <select id="dispatchModeSelect" class="be-role-select" title="选择派发给 AI / 子代理的方式">
-          <option value="main">⚡ 发主对话开子代理</option>
-          <option value="new_conv">🧵 新开独立子对话</option>
-          <option value="comment">📎 挂入输入框</option>
-          <option value="copy">📋 仅复制指令</option>
-        </select>
-        <button id="btnDispatchAll" class="btn btn-primary btn-sm" type="button" title="自动将本章所有待改标注派发给子代理并发修改（完成后原地弹 Diff 供采纳或拒绝）">⚡ 一键派发</button>
-        <button id="btnCopyDispatch" class="btn btn-soft btn-sm" type="button" title="仅复制 1-to-1 并发派单指令到剪贴板">📋</button>
-        <button id="btnAcceptAllProposals" class="btn btn-primary btn-sm hidden" type="button" title="两步确认后按稳定锚点顺序原子采纳全部待验收提案">✓ 全部采纳</button>
-      </div>
-    </div>
-    <div id="reviewDrawerList" class="review-drawer-list"></div>
-  </aside>
-
   <script src="/vendor/temml/temml.min.js"></script>
   <script src="/vendor/katex/katex.min.js"></script>
   <script src="/tex-parser.js"></script>
   <script src="/review-queue.js"></script>
   <script src="/paper-editor.js"></script>
   <script src="/history-panel.js"></script>
+  <script src="/onboarding.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

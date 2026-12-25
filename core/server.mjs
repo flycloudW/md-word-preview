@@ -19,6 +19,8 @@ const STATIC_FILES = {
   '/': { file: 'index.html', type: 'text/html; charset=utf-8' },
   '/index.html': { file: 'index.html', type: 'text/html; charset=utf-8' },
   '/styles.css': { file: 'styles.css', type: 'text/css; charset=utf-8' },
+  '/onboarding.css': { file: 'onboarding.css', type: 'text/css; charset=utf-8' },
+  '/onboarding.js': { file: 'onboarding.js', type: 'application/javascript; charset=utf-8' },
   '/tex-parser.js': { file: 'tex-parser.js', type: 'application/javascript; charset=utf-8' },
   '/paper-editor.js': { file: 'paper-editor.js', type: 'application/javascript; charset=utf-8' },
   '/history-panel.js': { file: 'history-panel.js', type: 'application/javascript; charset=utf-8' },
@@ -33,7 +35,7 @@ const ASSET_MIME = {
   '.css': 'text/css; charset=utf-8', '.woff2': 'font/woff2', '.woff': 'font/woff', '.ttf': 'font/ttf',
 };
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.bmp']);
-const WATCHED_UI_FILES = ['index.html', 'styles.css', 'tex-parser.js', 'paper-editor.js', 'history-panel.js', 'review-queue.js', 'app.js'].map((f) => join(PUBLIC_DIR, f));
+const WATCHED_UI_FILES = ['index.html', 'styles.css', 'onboarding.css', 'onboarding.js', 'tex-parser.js', 'paper-editor.js', 'history-panel.js', 'review-queue.js', 'app.js'].map((f) => join(PUBLIC_DIR, f));
 
 function sha1Hex(data) {
   return createHash('sha1').update(data).digest('hex');
@@ -683,6 +685,7 @@ export async function startServer(options = {}) {
           role: body.role || '',
           spec: preset || body.spec || null,
           enforceSpec: Boolean(body.enforceSpec),
+          forceUnlock: Boolean(body.forceUnlock),
         }));
         if (patched && patched.conflict) {
           return sendJson(res, 409, { ok: false, ...patched });

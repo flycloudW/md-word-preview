@@ -612,7 +612,15 @@
     ta.style.height = `${Math.max(44, ta.scrollHeight + 4)}px`;
   }
 
-  function buildEditorBox(block, callbacks, { isTex = false, isDocx = false, autoEqNum = 0 } = {}) {
+  const INTERACTIVE_BLOCK_UI_SEL = [
+    'button', 'a', 'input', 'select', 'textarea',
+    '.fig-tag-bar', '.blk-tag-bar', '.fig-tag-banner', '.blk-tag-banner',
+    '.fig-tag-ghost', '.fig-tag-editor', '.prop-review-card',
+    '.block-editor', '.block-editor-box', '.soft-unlock-bar',
+    '[data-fig-ui="1"]', '[data-blk-ui="1"]', '[data-prop-ui="1"]',
+  ].join(', ');
+
+  function buildEditorBox(block, callbacks, { isTex = false, isDocx = false, autoEqNum = 0, forceUnlock = false } = {}) {
     const wrap = document.createElement('div');
     wrap.className = 'block-editor-box';
 
@@ -628,11 +636,12 @@
         </select>`
       : '';
     const locLabel = isDocx ? `Word 块 #${(block.bodyIndex ?? block.startLine) + 1}` : `第 ${block.startLine + 1} 行`;
+    const unlockBadge = forceUnlock ? '<span class="be-unlock-badge">🔓 已解锁</span>' : '';
 
     const bar = document.createElement('div');
     bar.className = 'block-editor-bar';
     bar.innerHTML = `
-      <span class="block-editor-tag">${TYPE_LABELS[block.type] || '段落'} · ${locLabel}</span>
+      <span class="block-editor-tag">${TYPE_LABELS[block.type] || '段落'} · ${locLabel}${unlockBadge}</span>
       ${roleSelectHtml}
       <div class="block-editor-actions">
         <button type="button" class="be-btn be-primary" data-act="done" title="应用修改 (Ctrl+Enter)">完成</button>
@@ -848,7 +857,7 @@
     };
     syncPills();
 
-    ['mousedown', 'click'].forEach((ev) => box.addEventListener(ev, (e) => e.stopPropagation()));
+    ['mousedown', 'click', 'dblclick'].forEach((ev) => box.addEventListener(ev, (e) => e.stopPropagation()));
     box.addEventListener('click', (e) => {
       const pBtn = e.target.closest('.fig-pill-btn');
       if (pBtn) {
@@ -881,7 +890,7 @@
       onTextChange, onLiveInput, onSaveRequest, onSaveFigureTag, onSaveBlockTag, onCopyPrompt,
       onDocxPatch, onReadOnlyNotice,
       onAcceptProposal, onRejectProposal, onDismissProposal, onDiscussProposal, onOpenReviewDrawer,
-      onDispatchItem, onDispatchAll,
+      onStepProposal, onDispatchItem, onDispatchAll,
     } = opts;
     let fullText = '';
     let filePath = '';
@@ -895,6 +904,8 @@
     let activeIdx = -1;
     let activeTa = null;
     let activeGetRole = null;
+    let activeForceUnlock = false;
+    let softUnlockIdx = -1;
     let pageTops = [0];
     let totalPages = 1;
     let wideMathBlocks = [];
@@ -951,7 +962,7 @@
         : '';
       const revN = proposals.filter((x) => x.status === 'pending_review').length;
       const revTxt = revN
-        ? ` <span class="pb-review-pill" title="打开待验收审阅队列抽屉">· ✦ ${revN} 待验收</span>`
+        ? ` <span class="pb-review-pill" title="点击跳转到待验收提案">· ✦ ${revN} 待验收</span>`
         : '';
       pageBadgeEl.innerHTML = `<span class="pb-num">第 ${cur} / ${totalPages} 页</span>${revTxt}${figTxt}${warnTxt}`;
       pageBadgeEl.classList.remove('hidden');
@@ -993,8 +1004,59 @@
       });
     }
 
+    function isHardLockedDocxBlock(blk) {
+      if (docKind !== 'docx' || !blk) return false;
+      if (blk.hardLocked === true) return true;
+      if (blk.type === 'math' || blk.type === 'image' || blk.type === 'protected') return true;
+      if (blk.softLocked === true && !blk.editable) return false;
+      return blk.editable === false;
+    }
+
+    function isSoftLockedDocxBlock(blk) {
+      if (docKind !== 'docx' || !blk) return false;
+      if (isHardLockedDocxBlock(blk)) return false;
+      return blk.softLocked === true && !blk.editable;
+    }
+
+    function clearSoftUnlockBar() {
+      softUnlockIdx = -1;
+      sheetEl.querySelectorAll('.soft-unlock-bar').forEach((n) => n.remove());
+    }
+
+    function showSoftUnlockBar(idx) {
+      const blk = blocks[idx];
+      if (!blk || !isSoftLockedDocxBlock(blk)) return;
+      if (activeIdx >= 0) commitActive(false);
+      const wasSame = softUnlockIdx === idx;
+      clearSoftUnlockBar();
+      if (wasSame) { schedulePaginate(40); return; }
+      const node = sheetEl.querySelector(`.paper-block[data-idx="${idx}"]`);
+      if (!node || node.classList.contains('editing')) return;
+      softUnlockIdx = idx;
+      const bar = document.createElement('div');
+      bar.className = 'soft-unlock-bar';
+      bar.setAttribute('data-blk-ui', '1');
+      const reason = blk.lockReason || blk.protectedReason || '此段含超链接/特殊内联，强制解锁改写将保留段落格式但展平链接';
+      bar.innerHTML = `
+        <span class="su-text">🔓 ${escHtml(reason)}</span>
+        <div class="su-acts">
+          <button type="button" class="be-btn su-confirm">确认解锁编辑</button>
+          <button type="button" class="be-btn su-cancel">取消</button>
+        </div>`;
+      ['mousedown', 'click', 'dblclick'].forEach((ev) => bar.addEventListener(ev, (e) => e.stopPropagation()));
+      bar.querySelector('.su-confirm').onclick = () => {
+        clearSoftUnlockBar();
+        openBlockEditor(idx, { forceUnlock: true });
+      };
+      bar.querySelector('.su-cancel').onclick = () => {
+        clearSoftUnlockBar();
+        schedulePaginate(40);
+      };
+      node.appendChild(bar);
+    }
+
     function paginatePaper() {
-      if (activeIdx >= 0 || openTagIdx >= 0 || openBlockTagIdx >= 0) return;
+      if (activeIdx >= 0 || openTagIdx >= 0 || openBlockTagIdx >= 0 || softUnlockIdx >= 0) return;
       sheetEl.querySelectorAll('[data-visual-only="1"]').forEach((n) => n.remove());
       const nodes = Array.from(sheetEl.querySelectorAll('.paper-block'));
       if (!nodes.length) { totalPages = 1; pageTops = [0]; updatePageBadge(); return; }
@@ -1007,7 +1069,7 @@
 
       const contentHeightOf = (node) => {
         let h = node.getBoundingClientRect().height;
-        node.querySelectorAll('[data-fig-ui="1"], [data-blk-ui="1"]:not(.blk-tag-btn), [data-prop-ui="1"]').forEach((ui) => {
+        node.querySelectorAll('[data-fig-ui="1"], [data-blk-ui="1"]:not(.blk-tag-btn), [data-prop-ui="1"], .soft-unlock-bar').forEach((ui) => {
           h -= ui.getBoundingClientRect().height + 6;
         });
         return Math.max(16, h);
@@ -1148,8 +1210,11 @@
       }
       activeIdx = -1;
       activeTa = null;
+      activeGetRole = null;
+      activeForceUnlock = false;
       openTagIdx = -1;
       openBlockTagIdx = -1;
+      softUnlockIdx = -1;
       renderAll();
       if (changed && onTextChange && !skipAutoSave) onTextChange(fullText, { immediateSave: !saveNow });
       if (reopenIdx >= 0 && reopenIdx < blocks.length) openBlockEditor(reopenIdx);
@@ -1162,15 +1227,17 @@
       const blk = blocks[idx];
       const val = activeTa.value;
       const role = activeGetRole ? activeGetRole() : (blk.role || '');
+      const force = activeForceUnlock;
       if (docKind === 'docx') {
         activeIdx = -1;
         activeTa = null;
         activeGetRole = null;
+        activeForceUnlock = false;
         const changed = val !== blk.raw || (role && role !== blk.role);
         renderAll();
         if (changed && onDocxPatch) {
           const op = !val.trim() ? 'delete' : 'update';
-          onDocxPatch({ op, bodyIndex: blk.bodyIndex, text: val, role });
+          onDocxPatch({ op, bodyIndex: blk.bodyIndex, text: val, role, ...(force ? { force: true } : {}) });
         }
         return changed;
       }
@@ -1184,19 +1251,28 @@
       return changed || isDel;
     }
 
-    function openBlockEditor(idx) {
+    function openBlockEditor(idx, { forceUnlock = false } = {}) {
       if (activeIdx === idx) return;
       if (activeIdx >= 0) commitActive(false);
       const blk = blocks[idx];
       if (!blk) return;
-      if (docKind === 'docx' && blk.editable === false) {
-        if (onReadOnlyNotice) onReadOnlyNotice(blk.protectedReason || '该 Word 原生对象受保护（只读）');
-        return;
+      if (docKind === 'docx') {
+        if (isHardLockedDocxBlock(blk)) {
+          if (onReadOnlyNotice) onReadOnlyNotice(blk.lockReason || blk.protectedReason || '该 Word 原生对象受保护（只读）');
+          return;
+        }
+        if (isSoftLockedDocxBlock(blk) && !forceUnlock) {
+          showSoftUnlockBar(idx);
+          return;
+        }
       }
+      clearSoftUnlockBar();
       const node = sheetEl.querySelector(`.paper-block[data-idx="${idx}"]`);
       if (!node) return;
       activeIdx = idx;
+      activeForceUnlock = Boolean(forceUnlock);
       node.classList.add('editing');
+      node.removeAttribute('title');
       node.innerHTML = '';
       const isTex = isTexPath(filePath);
       const isDocx = docKind === 'docx';
@@ -1205,15 +1281,17 @@
           if (!isDocx && onLiveInput) onLiveInput(getLiveContent());
         },
         onCommit: (val, saveNow, role) => {
+          const force = activeForceUnlock;
           if (isDocx) {
             activeIdx = -1;
             activeTa = null;
             activeGetRole = null;
+            activeForceUnlock = false;
             const changed = val !== blk.raw || (role && role !== blk.role);
             renderAll();
             if (changed && onDocxPatch) {
               const op = !val.trim() ? 'delete' : 'update';
-              onDocxPatch({ op, bodyIndex: blk.bodyIndex, text: val, role });
+              onDocxPatch({ op, bodyIndex: blk.bodyIndex, text: val, role, ...(force ? { force: true } : {}) });
             }
             return;
           }
@@ -1230,21 +1308,25 @@
           activeIdx = -1;
           activeTa = null;
           activeGetRole = null;
+          activeForceUnlock = false;
           renderAll();
           if (hadLiveEdit && onTextChange) onTextChange(fullText, { immediateSave: true });
         },
         onInsertAfter: (val, role) => {
+          const force = activeForceUnlock;
           if (isDocx) {
             activeIdx = -1;
             activeTa = null;
             activeGetRole = null;
+            activeForceUnlock = false;
             renderAll();
             if (onDocxPatch) {
               const changed = val !== blk.raw || (role && role !== blk.role);
               onDocxPatch({
                 op: 'insert_after', bodyIndex: blk.bodyIndex, text: '在此输入新段落…',
-                updateCurrent: changed ? { text: val, role } : null,
+                updateCurrent: changed ? { text: val, role, ...(force ? { force: true } : {}) } : null,
                 reopenNext: true,
+                ...(force ? { force: true } : {}),
               });
             }
             return;
@@ -1257,19 +1339,21 @@
           applyNewText(inserted, { reopenIdx: idx + 1 });
         },
         onDelete: () => {
+          const force = activeForceUnlock;
           if (isDocx) {
             activeIdx = -1;
             activeTa = null;
             activeGetRole = null;
+            activeForceUnlock = false;
             renderAll();
-            if (onDocxPatch) onDocxPatch({ op: 'delete', bodyIndex: blk.bodyIndex });
+            if (onDocxPatch) onDocxPatch({ op: 'delete', bodyIndex: blk.bodyIndex, ...(force ? { force: true } : {}) });
             return;
           }
           const next = deleteBlockText(fullText, blk);
           syncMigratedBlockTag(idx, next, true);
           applyNewText(next, { saveNow: false });
         },
-      }, { isTex, isDocx, autoEqNum: eqNums[idx] || 0 });
+      }, { isTex, isDocx, autoEqNum: eqNums[idx] || 0, forceUnlock: activeForceUnlock });
       activeTa = ta;
       activeGetRole = getRole;
       node.appendChild(wrap);
@@ -1327,7 +1411,7 @@
           bar.className = 'fig-tag-ghost';
           bar.innerHTML = `<button type="button" class="fig-add-btn" data-fact="edit" title="给此图添加待修改标签与修改备注（不写入 .md）">+ 标记待改</button>`;
         }
-        ['mousedown', 'click'].forEach((ev) => bar.addEventListener(ev, (e) => e.stopPropagation()));
+        ['mousedown', 'click', 'dblclick'].forEach((ev) => bar.addEventListener(ev, (e) => e.stopPropagation()));
         bar.addEventListener('click', async (e) => {
           const btn = e.target.closest('[data-fact]');
           if (!btn) return;
@@ -1478,7 +1562,7 @@
               <button type="button" class="fig-mini-btn" data-bact="copy" title="复制此段原文与修改要求">复制</button>
               <button type="button" class="fig-mini-btn fig-mini-danger" data-bact="clear" title="直接删除此段落标签（不改 .md）">删除</button>
             </div>`;
-          ['mousedown', 'click'].forEach((ev) => bar.addEventListener(ev, (e) => e.stopPropagation()));
+          ['mousedown', 'click', 'dblclick'].forEach((ev) => bar.addEventListener(ev, (e) => e.stopPropagation()));
           bar.addEventListener('click', async (e) => {
             const btn = e.target.closest('[data-bact]');
             if (!btn) return;
@@ -1594,6 +1678,14 @@
       return -1;
     }
 
+    function pulseJumpHighlight(targetEl) {
+      if (!targetEl) return;
+      targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      targetEl.classList.remove('prop-jump-highlight', 'sync-flash');
+      void targetEl.offsetWidth;
+      targetEl.classList.add('prop-jump-highlight');
+    }
+
     function refreshAllProposals() {
       clearPropBlobs();
       const myGen = propBlobGen;
@@ -1609,36 +1701,82 @@
           imgEl.src = u;
         }).catch(() => { imgEl.alt = '图片加载失败'; });
       };
+      const mounted = [];
       for (const prop of pending) {
         const idx = findBlockIdxForProposal(prop);
         if (idx < 0) continue;
         const el = sheetEl.querySelector(`.paper-block[data-idx="${idx}"]`);
         if (!el || el.classList.contains('editing')) continue;
+        mounted.push({ prop, idx, el });
+      }
+      mounted.sort((a, b) => a.idx - b.idx);
+      const pendingTotal = mounted.length;
+      mounted.forEach(({ prop, el }, pos) => {
         el.classList.add('blk-has-review');
         const card = window.ReviewQueue.buildProposalCardEl(prop, {
           isDrawer: false,
           loadImage,
+          pendingIndex: pos,
+          pendingTotal,
+          onStep: (delta, p, curPos) => {
+            if (typeof onStepProposal === 'function') {
+              onStepProposal(delta, p, curPos);
+              return;
+            }
+            if (typeof CustomEvent === 'function') {
+              const ev = new CustomEvent('paperpane:proposal-step', {
+                bubbles: true, cancelable: true,
+                detail: { delta, prop: p, curPos },
+              });
+              if (!sheetEl.dispatchEvent(ev)) return;
+            }
+            const cards = Array.from(sheetEl.querySelectorAll('.prop-review-card'));
+            if (!cards.length) return;
+            const nextPos = ((curPos + delta) % cards.length + cards.length) % cards.length;
+            pulseJumpHighlight(cards[nextPos]);
+          },
           onAccept: onAcceptProposal,
           onReject: onRejectProposal,
           onDiscuss: onDiscussProposal,
           onDismiss: onDismissProposal,
         });
         card.setAttribute('data-prop-ui', '1');
-        ['mousedown', 'click'].forEach((ev) => card.addEventListener(ev, (e) => e.stopPropagation()));
+        ['mousedown', 'click', 'dblclick'].forEach((ev) => card.addEventListener(ev, (e) => e.stopPropagation()));
         el.appendChild(card);
-      }
+      });
       updatePageBadge();
     }
 
     function scrollToProposal(prop) {
+      if (prop && prop.id) {
+        const card = Array.from(sheetEl.querySelectorAll('.prop-review-card')).find((c) => c.dataset.proposalId === prop.id);
+        if (card) { pulseJumpHighlight(card); return true; }
+      }
       const idx = findBlockIdxForProposal(prop);
       if (idx < 0) return false;
       const el = sheetEl.querySelector(`.paper-block[data-idx="${idx}"]`);
       if (!el) return false;
-      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      el.classList.remove('sync-flash');
-      void el.offsetWidth;
-      el.classList.add('sync-flash');
+      pulseJumpHighlight(el.querySelector('.prop-review-card') || el);
+      return true;
+    }
+
+    function scrollToTag(tagItem) {
+      if (!tagItem) return false;
+      let target = null;
+      if (tagItem.targetKind === 'figure' && tagItem.relSrc) {
+        const want = normRelKey(tagItem.relSrc);
+        target = Array.from(sheetEl.querySelectorAll('.paper-block.paper-type-image')).find((n) => n.dataset.figRel === want) || null;
+      } else if (tagItem.anchor) {
+        const ai = blockAnchors.indexOf(tagItem.anchor);
+        if (ai >= 0) target = sheetEl.querySelector(`.paper-block[data-idx="${ai}"]`);
+        if (!target) {
+          for (const [idx, entry] of lastMatchedBlockMap.entries()) {
+            if (entry && entry.anc === tagItem.anchor) { target = sheetEl.querySelector(`.paper-block[data-idx="${idx}"]`); break; }
+          }
+        }
+      }
+      if (!target) return false;
+      pulseJumpHighlight(target);
       return true;
     }
 
@@ -1681,18 +1819,36 @@
       const frag = document.createDocumentFragment();
       blocks.forEach((blk, idx) => {
         const el = document.createElement('div');
-        const readonly = isDocx && blk.editable === false;
-        el.className = `paper-block paper-type-${blk.type}${readonly ? ' docx-readonly' : ''}`;
+        const hardLocked = isHardLockedDocxBlock(blk);
+        const softLocked = isSoftLockedDocxBlock(blk);
+        const editable = !hardLocked && !softLocked;
+        const lockCls = hardLocked ? ' docx-readonly docx-hard-locked' : (softLocked ? ' docx-soft-locked' : ' paper-editable');
+        el.className = `paper-block paper-type-${blk.type}${lockCls}`;
         if (changedSet && changedSet.has(idx)) el.classList.add('sync-flash');
         el.dataset.idx = String(idx);
+        if (blockAnchors[idx]) el.dataset.anchor = blockAnchors[idx];
+        if (blk.type === 'image') {
+          const { src } = parseDocImageMeta(blk.raw, isTex, blk);
+          if (src) el.dataset.figRel = normRelKey(src);
+        }
+        if (editable) {
+          el.title = '双击编辑，单击可选中复制文字';
+        } else if (softLocked) {
+          el.title = blk.lockReason || blk.protectedReason || '此段含超链接或特殊内联，双击可确认解锁编辑';
+        } else {
+          el.title = blk.lockReason || blk.protectedReason || '该 Word 原生对象受保护（只读）';
+        }
         const tagBtnHtml = (blk.type !== 'image' && blk.type !== 'texmeta')
           ? `<button type="button" class="blk-tag-btn" data-blk-ui="1" title="给此段落/块添加待修改标签（不改原文件）">🏷 标记待改</button>`
           : '';
-        const hoverLabel = readonly ? `${TYPE_LABELS[blk.type] || '对象'} · 🔒 只读保护` : `${TYPE_LABELS[blk.type] || '段落'} · 点击编辑`;
+        const hoverLabel = hardLocked
+          ? `${TYPE_LABELS[blk.type] || '对象'} · 🔒 只读保护`
+          : (softLocked ? `${TYPE_LABELS[blk.type] || '段落'} · 🔓 双击解锁` : `${TYPE_LABELS[blk.type] || '段落'} · 双击编辑`);
         el.innerHTML = `<span class="block-hover-tag"><span>${hoverLabel}</span>${tagBtnHtml}</span>${renderDocBlockHtml(blk, isTex, -1, eqNums[idx] || 0, isDocx)}`;
         const trig = el.querySelector('.blk-tag-btn');
         if (trig) {
           trig.addEventListener('mousedown', (e) => e.stopPropagation());
+          trig.addEventListener('dblclick', (e) => e.stopPropagation());
           trig.addEventListener('click', (e) => {
             e.stopPropagation();
             if (activeIdx >= 0) commitActive(false);
@@ -1701,8 +1857,18 @@
             schedulePaginate(40);
           });
         }
-        el.addEventListener('click', (e) => {
-          if (e.target.closest('a.paper-link') || e.target.closest('[data-fig-ui="1"]') || e.target.closest('[data-blk-ui="1"]') || e.target.closest('[data-prop-ui="1"]') || el.classList.contains('editing')) return;
+        el.addEventListener('dblclick', (e) => {
+          const targetEl = (typeof Element !== 'undefined' && e.target instanceof Element)
+            ? e.target
+            : (e.target && e.target.nodeType === 1 ? e.target : (e.target && e.target.parentElement));
+          if (el.classList.contains('editing') || (targetEl && targetEl.closest && targetEl.closest(INTERACTIVE_BLOCK_UI_SEL))) return;
+          if (hardLocked) {
+            if (onReadOnlyNotice) onReadOnlyNotice(blk.lockReason || blk.protectedReason || '该 Word 原生对象受保护（只读）');
+            return;
+          }
+          e.preventDefault();
+          try { if (window.getSelection) window.getSelection().removeAllRanges(); } catch {}
+          if (softLocked) { showSoftUnlockBar(idx); return; }
           openBlockEditor(idx);
         });
         frag.appendChild(el);
@@ -1764,23 +1930,24 @@
       });
     }
 
+    let mdStartedInEditing = false;
+    const toTargetEl = (t) => {
+      if (!t) return null;
+      if (typeof Element !== 'undefined' ? t instanceof Element : t.nodeType === 1) return t;
+      return t.parentElement || null;
+    };
     container.addEventListener('mousedown', (e) => {
-      if (activeIdx < 0 || e.target.closest('.paper-block.editing')) return;
-      if (e.target.closest('[data-fig-ui="1"]') || e.target.closest('[data-blk-ui="1"]') || e.target.closest('[data-prop-ui="1"]')) {
-        commitActive(false);
-        return;
-      }
-      const other = e.target.closest('.paper-block');
-      const prevIdx = activeIdx;
-      const prevCount = blocks.length;
-      const targetIdx = other ? Number(other.dataset.idx) : -1;
+      const targetEl = toTargetEl(e.target);
+      mdStartedInEditing = Boolean(activeIdx >= 0 && targetEl && targetEl.closest && targetEl.closest('.paper-block.editing'));
+    });
+    container.addEventListener('click', (e) => {
+      if (activeIdx < 0) return;
+      if (mdStartedInEditing) { mdStartedInEditing = false; return; }
+      const targetEl = toTargetEl(e.target);
+      if (targetEl && targetEl.closest && (targetEl.closest('.paper-block.editing') || targetEl.closest(INTERACTIVE_BLOCK_UI_SEL))) return;
+      const sel = window.getSelection ? window.getSelection().toString() : '';
+      if (sel) return;
       commitActive(false);
-      if (targetIdx >= 0 && targetIdx !== prevIdx) {
-        const delta = blocks.length - prevCount;
-        const adjIdx = targetIdx > prevIdx ? targetIdx + delta : targetIdx;
-        e.preventDefault();
-        if (adjIdx >= 0 && adjIdx < blocks.length) requestAnimationFrame(() => openBlockEditor(adjIdx));
-      }
     });
 
     return {
@@ -1804,11 +1971,13 @@
         if (highlightChanges) undoStack.length = 0;
         openTagIdx = -1;
         openBlockTagIdx = -1;
+        softUnlockIdx = -1;
         const prevRaws = highlightChanges ? blocks.map((b) => b.raw) : null;
         fullText = normalizedNext;
         activeIdx = -1;
         activeTa = null;
         activeGetRole = null;
+        activeForceUnlock = false;
         const nextBlocks = parseDocBlocks(fullText, isTexPath(filePath)).blocks;
         let changed = null;
         if (prevRaws) {
@@ -1834,9 +2003,11 @@
         fullText = String(docxModel.plainText || '');
         openTagIdx = -1;
         openBlockTagIdx = -1;
+        softUnlockIdx = -1;
         activeIdx = -1;
         activeTa = null;
         activeGetRole = null;
+        activeForceUnlock = false;
         let changed = null;
         if (prevRaws && Array.isArray(docxModel.blocks)) {
           changed = new Set();
@@ -1862,8 +2033,10 @@
         activeIdx = -1;
         activeTa = null;
         activeGetRole = null;
+        activeForceUnlock = false;
         openTagIdx = -1;
         openBlockTagIdx = -1;
+        softUnlockIdx = -1;
         figureTagsByRel = {};
         blockTagsByAnchor = {};
         proposals = [];
@@ -1879,8 +2052,14 @@
       setBlockTags(byAnchor) { blockTagsByAnchor = byAnchor || {}; refreshAllBlockTags(); schedulePaginate(40); },
       setProposals(items) { proposals = Array.isArray(items) ? items : []; refreshAllProposals(); schedulePaginate(40); },
       scrollToProposal,
+      scrollToTag,
       closeTagEditors() {
-        if (openTagIdx < 0 && openBlockTagIdx < 0) return false;
+        const hadSoft = softUnlockIdx >= 0;
+        if (hadSoft) clearSoftUnlockBar();
+        if (openTagIdx < 0 && openBlockTagIdx < 0) {
+          if (hadSoft) schedulePaginate(40);
+          return hadSoft;
+        }
         openTagIdx = -1;
         openBlockTagIdx = -1;
         refreshAllFigureTags();
@@ -1903,6 +2082,7 @@
         fullText = prev;
         openTagIdx = -1;
         openBlockTagIdx = -1;
+        softUnlockIdx = -1;
         renderAll();
         if (onTextChange) onTextChange(fullText, { immediateSave: true });
         return true;

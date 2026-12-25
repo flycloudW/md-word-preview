@@ -1123,6 +1123,84 @@ async function testInlineMathDocxAndDirectDispatchBridge(root) {
   console.log('PASS [12] .docx inline-math/bold/superscript lossless edit + proposal-cli live roundtrip + /_sidecar auth');
 }
 
+async function testDocxSoftUnlockAndOnboardingAssets(root) {
+  const py = detectPython();
+  const dataDir = join(root, 'b_data');
+  const workDir = join(root, 'b_work');
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(workDir, { recursive: true });
+  const srv = await startServer({ port: 0, dataDir, token: 'b_tok_789', registerRuntime: false });
+  const hdr = { 'X-Sidecar-Token': srv.token, 'Content-Type': 'application/json' };
+  try {
+    // 1. Onboarding standalone assets served cleanly & topbar has ? tutorial + no wide reviewDrawer
+    const [rJs, rCss, rHtml] = await Promise.all([
+      fetch(`${srv.url}/onboarding.js`),
+      fetch(`${srv.url}/onboarding.css`),
+      fetch(`${srv.url}/`),
+    ]);
+    assert.equal(rJs.status, 200);
+    assert.equal(rCss.status, 200);
+    const html = await rHtml.text();
+    assert.ok(html.includes('id="btnTutorial"') && html.includes('id="reviewStepper"') && html.includes('id="paperWrap"'), 'Missing Stage B UI hooks');
+    assert.ok(!html.includes('id="reviewDrawer"'), 'Legacy blocking wide reviewDrawer must be removed');
+
+    // 2. .docx soft-lock (<w:hyperlink>) vs hard-lock (<w:fldChar>) + forceUnlock does NOT bypass 409 conflict!
+    if (py.ok) {
+      const lockDocx = join(workDir, 'soft_hard_lock.docx');
+      const mkPy = [
+        'import sys, zipfile',
+        'W="http://schemas.openxmlformats.org/wordprocessingml/2006/main"',
+        'ct="""<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"""',
+        'rels="""<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"""',
+        'doc=f"""<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{W}"><w:body><w:p><w:r><w:t>参考链接：</w:t></w:r><w:hyperlink><w:r><w:t>PaperPane</w:t></w:r></w:hyperlink></w:p><w:p><w:r><w:t>当前页码：</w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></w:body></w:document>"""',
+        'with zipfile.ZipFile(sys.argv[1], "w") as z: z.writestr("[Content_Types].xml", ct); z.writestr("_rels/.rels", rels); z.writestr("word/document.xml", doc)',
+      ].join('\n');
+      assert.equal(spawnSync(py.command, [...py.prefixArgs, '-c', mkPy, lockDocx], { encoding: 'utf8', windowsHide: true }).status, 0);
+
+      const rOpen = await (await fetch(`${srv.url}/api/file?path=${encodeURIComponent(lockDocx)}`, { headers: hdr })).json();
+      const bSoft = rOpen.docx.blocks[0];
+      const bHard = rOpen.docx.blocks[1];
+      assert.equal(bSoft.editable, false);
+      assert.equal(bSoft.softLocked, true, JSON.stringify(bSoft));
+      assert.equal(bSoft.hardLocked, false);
+      assert.ok(bSoft.raw.includes('PaperPane'), bSoft.raw);
+      assert.equal(bHard.hardLocked, true, JSON.stringify(bHard));
+
+      // Without forceUnlock -> must reject
+      const rNoForce = await fetch(`${srv.url}/api/docx/patch`, {
+        method: 'POST', headers: hdr,
+        body: JSON.stringify({ path: lockDocx, baseHash: rOpen.contentHash, op: 'update', bodyIndex: bSoft.bodyIndex, text: '已改写', role: 'paragraph' }),
+      });
+      assert.notEqual(rNoForce.status, 200, 'Soft-locked block must reject without forceUnlock');
+
+      // Stale baseHash WITH forceUnlock: true -> MUST still return 409 (forceUnlock must NOT bypass conflict guard!)
+      const rStale = await fetch(`${srv.url}/api/docx/patch`, {
+        method: 'POST', headers: hdr,
+        body: JSON.stringify({ path: lockDocx, baseHash: 'deadbeef0000', op: 'update', bodyIndex: bSoft.bodyIndex, text: '已改写', role: 'paragraph', forceUnlock: true }),
+      });
+      assert.equal(rStale.status, 409, 'forceUnlock must NOT bypass 409 optimistic-lock conflict guard');
+
+      // Valid baseHash + forceUnlock: true -> succeeds cleanly!
+      const rOk = await (await fetch(`${srv.url}/api/docx/patch`, {
+        method: 'POST', headers: hdr,
+        body: JSON.stringify({ path: lockDocx, baseHash: rOpen.contentHash, op: 'update', bodyIndex: bSoft.bodyIndex, text: '已确认解锁改写链接段落。', role: 'paragraph', forceUnlock: true }),
+      })).json();
+      assert.equal(rOk.ok, true, JSON.stringify(rOk));
+      assert.ok(rOk.content.includes('已确认解锁改写链接段落。'));
+
+      // Hard-locked field paragraph WITH forceUnlock: true -> MUST still reject!
+      const rHardFail = await fetch(`${srv.url}/api/docx/patch`, {
+        method: 'POST', headers: hdr,
+        body: JSON.stringify({ path: lockDocx, baseHash: rOk.contentHash, op: 'update', bodyIndex: bHard.bodyIndex, text: '试图强改域代码', role: 'paragraph', forceUnlock: true }),
+      });
+      assert.notEqual(rHardFail.status, 200, 'Hard-locked field paragraph must reject even with forceUnlock: true');
+    }
+  } finally {
+    await srv.close();
+  }
+  console.log('PASS [13] Onboarding assets + .docx soft-unlock (with 409 guard preserved) + hard-lock enforcement');
+}
+
 async function main() {
   const root = mkdtempSync(join(tmpdir(), 'mdwp-composite-'));
   try {
@@ -1138,6 +1216,7 @@ async function main() {
     await testSubagentProposalQueueAndDropResolution(root);
     await testWordCompatAndFormatParserRegressions(root);
     await testInlineMathDocxAndDirectDispatchBridge(root);
+    await testDocxSoftUnlockAndOnboardingAssets(root);
     console.log('ALL_COMPOSITE_SUITE_PASSED!');
   } finally {
     rmSync(root, { recursive: true, force: true });

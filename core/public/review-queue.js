@@ -76,6 +76,7 @@
       : 'prop-review-card';
     card.dataset.proposalId = prop.id;
     card.addEventListener('click', (e) => e.stopPropagation());
+    card.addEventListener('dblclick', (e) => e.stopPropagation());
 
     const head = document.createElement('div');
     head.className = 'prop-head';
@@ -92,7 +93,38 @@
     who.textContent = `${tagPrefix}${worker}${roundTxt}`;
     title.appendChild(who);
     head.appendChild(title);
-    if (isDrawer && typeof opts.onJump === 'function') {
+    if (!isDrawer && prop.status === 'pending_review' && Number(opts.pendingTotal) >= 2 && Number.isInteger(opts.pendingIndex)) {
+      const stepWrap = document.createElement('div');
+      stepWrap.className = 'prop-card-stepper';
+      stepWrap.setAttribute('aria-label', '切换待验收提案');
+      const cnt = document.createElement('span');
+      cnt.className = 'prop-step-count';
+      cnt.textContent = `${opts.pendingIndex + 1}/${opts.pendingTotal}`;
+      const btnPrev = document.createElement('button');
+      btnPrev.type = 'button';
+      btnPrev.className = 'prop-step-btn';
+      btnPrev.dataset.step = '-1';
+      btnPrev.title = '上一条待验收提案';
+      btnPrev.textContent = '↑';
+      btnPrev.onclick = (e) => {
+        e.stopPropagation();
+        if (typeof opts.onStep === 'function') opts.onStep(-1, prop, opts.pendingIndex);
+      };
+      const btnNext = document.createElement('button');
+      btnNext.type = 'button';
+      btnNext.className = 'prop-step-btn';
+      btnNext.dataset.step = '1';
+      btnNext.title = '下一条待验收提案';
+      btnNext.textContent = '↓';
+      btnNext.onclick = (e) => {
+        e.stopPropagation();
+        if (typeof opts.onStep === 'function') opts.onStep(1, prop, opts.pendingIndex);
+      };
+      stepWrap.appendChild(cnt);
+      stepWrap.appendChild(btnPrev);
+      stepWrap.appendChild(btnNext);
+      head.appendChild(stepWrap);
+    } else if (isDrawer && typeof opts.onJump === 'function') {
       const btnJump = document.createElement('button');
       btnJump.type = 'button';
       btnJump.className = 'prop-btn';
@@ -319,136 +351,698 @@
     return lines.join('\n');
   }
 
-  function createReviewQueue(opts) {
-    const drawerEl = document.getElementById('reviewDrawer');
-    const listEl = document.getElementById('reviewDrawerList');
-    const subEl = document.getElementById('reviewDrawerSub');
+  function normRelKey(src) {
+    let s = String(src || '').trim();
+    const m = s.match(/^(.*?\.(?:png|jpe?g|gif|webp|svg|bmp))(?:[?#].*)?$/i);
+    s = m ? m[1] : s.split(/[?#]/)[0];
+    try { s = decodeURIComponent(s); } catch {}
+    return s.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+  }
+
+  function normalizeTagEntries(raw, kind) {
+    const out = [];
+    if (!raw) return out;
+    const list = Array.isArray(raw)
+      ? raw.map((v, i) => [String(i), v])
+      : (typeof raw === 'object' ? Object.entries(raw) : []);
+    for (const [k, tag] of list) {
+      if (!tag || typeof tag !== 'object') continue;
+      const st = String(tag.status || '').toLowerCase();
+      if (st !== 'todo' && st !== 'doing') continue;
+      out.push({
+        targetKind: kind,
+        status: st,
+        key: kind === 'figure' ? normRelKey(tag.relSrc || k) : String(tag.anchor || k),
+        relSrc: kind === 'figure' ? (tag.relSrc || k) : '',
+        anchor: kind === 'block' ? (tag.anchor || k) : '',
+        startLine: Number(tag.startLine) || 0,
+        ticketId: tag.ticketId || '',
+        label: String(tag.note || tag.snippet || tag.alt || tag.relSrc || (kind === 'figure' ? '待改插图' : '待改段落')).replace(/\s+/g, ' ').trim(),
+        raw: tag,
+      });
+    }
+    return out;
+  }
+
+  function pulseTargetEl(el) {
+    if (!el) return;
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    el.classList.remove('prop-jump-highlight', 'sync-flash');
+    void el.offsetWidth;
+    el.classList.add('prop-jump-highlight');
+  }
+
+  function buildRailDom(mountHost, isFixed) {
+    let railEl = document.getElementById('reviewRail');
+    if (!railEl) {
+      railEl = document.createElement('aside');
+      railEl.id = 'reviewRail';
+      railEl.setAttribute('aria-label', '待验收与标注导览轨');
+      mountHost.appendChild(railEl);
+    } else if (railEl.parentElement !== mountHost) {
+      mountHost.appendChild(railEl);
+    }
+    railEl.className = `review-rail hidden${isFixed ? ' is-fixed' : ''}`;
+    railEl.innerHTML = `
+      <div class="rr-popover" role="dialog" aria-label="审阅与标注列表">
+        <div class="rr-pop-head">
+          <div class="rr-pop-title-row">
+            <span id="railSummary" class="rr-summary">待验收 0 · 待改 0</span>
+            <button type="button" class="rr-close-btn" title="收起浮层 (Esc)" aria-label="收起">✕</button>
+          </div>
+          <div class="rr-pop-controls">
+            <select id="railDispatchMode" class="rr-mode-select" title="选择派发给 AI / 子代理的方式">
+              <option value="main">⚡ 主对话</option>
+              <option value="new_conv">🧵 子对话</option>
+              <option value="comment">📎 输入框</option>
+              <option value="copy">📋 仅复制</option>
+            </select>
+            <button type="button" id="btnRailDispatch" class="rr-act-btn rr-act-dispatch" title="派发待改标注给子代理并发修改">⚡ 派发</button>
+            <button type="button" id="btnRailAcceptAll" class="rr-act-btn rr-act-accept hidden" title="两步确认后全部原子采纳">✓ 全部采纳</button>
+          </div>
+        </div>
+        <div class="rr-pop-list"></div>
+      </div>
+      <div class="rr-ticks" role="list" aria-label="快速刻度导览" title="点击固定或收起审阅浮层"></div>`;
+    return {
+      railEl,
+      popoverEl: railEl.querySelector('.rr-popover'),
+      summaryEl: railEl.querySelector('#railSummary'),
+      closeBtn: railEl.querySelector('.rr-close-btn'),
+      modeSel: railEl.querySelector('#railDispatchMode'),
+      btnDispatch: railEl.querySelector('#btnRailDispatch'),
+      btnAcceptAll: railEl.querySelector('#btnRailAcceptAll'),
+      listEl: railEl.querySelector('.rr-pop-list'),
+      ticksEl: railEl.querySelector('.rr-ticks'),
+    };
+  }
+
+  function createReviewQueue(rawOpts = {}) {
+    const opts = rawOpts || {};
+    const legacyDrawer = document.getElementById('reviewDrawer');
+    if (legacyDrawer) legacyDrawer.classList.add('hidden');
     const badgeEl = document.getElementById('reviewBadge');
-    const btnAcceptAll = document.getElementById('btnAcceptAllProposals');
-    const btnDispatchAll = document.getElementById('btnDispatchAll');
-    const btnCopyDispatch = document.getElementById('btnCopyDispatch');
-    const modeSel = document.getElementById('dispatchModeSelect');
-    const btnClose = document.getElementById('btnCloseReviewDrawer');
-    const tabBtns = Array.from(document.querySelectorAll('[data-review-tab]'));
-
-    let items = [];
-    let activeTab = 'pending_review';
-    let acceptAllArmedUntil = 0;
-    let acceptAllTimer = null;
-    let renderGen = 0;
-    const blobUrls = [];
-
-    function clearBlobs() {
-      renderGen++;
-      while (blobUrls.length) URL.revokeObjectURL(blobUrls.pop());
+    const mountHost = opts.paperWrapEl || document.getElementById('paperWrap') || document.getElementById('paperView') || document.body;
+    const prevRail = document.getElementById('reviewRail');
+    if (prevRail && typeof prevRail.__rqDestroy === 'function') prevRail.__rqDestroy();
+    if (mountHost && typeof mountHost.__rqDestroy === 'function') mountHost.__rqDestroy();
+    let isFixed = mountHost === document.body || mountHost === document.documentElement;
+    if (!isFixed && typeof window.getComputedStyle === 'function') {
+      try { isFixed = /^(auto|scroll)$/i.test(window.getComputedStyle(mountHost).overflowY || ''); } catch {}
     }
 
-    function loadImage(url, imgEl) {
-      if (!opts.fetchBlobUrl) return;
-      const myGen = renderGen;
-      opts.fetchBlobUrl(url).then((u) => {
-        if (myGen !== renderGen) { URL.revokeObjectURL(u); return; }
-        blobUrls.push(u);
-        imgEl.src = u;
-      }).catch(() => { imgEl.alt = '图片加载失败'; });
+    const dom = buildRailDom(mountHost, isFixed);
+    const usesExternalStepper = Boolean(opts.stepperEl);
+    let stepperEl = opts.stepperEl || document.getElementById('reviewMiniStepper');
+    if (!stepperEl) {
+      stepperEl = document.createElement('div');
+      stepperEl.id = 'reviewMiniStepper';
+      stepperEl.className = `review-mini-stepper hidden${isFixed ? ' is-fixed' : ''}`;
+      stepperEl.setAttribute('aria-label', '待验收提案切换');
+      mountHost.appendChild(stepperEl);
+    } else if (!usesExternalStepper && stepperEl.parentElement !== mountHost) {
+      mountHost.appendChild(stepperEl);
+    }
+
+    let items = Array.isArray(opts.items) ? opts.items : [];
+    let figureTags = opts.figureTags || {};
+    let blockTags = opts.blockTags || {};
+    let activePendingIdx = 0;
+    let activeProposalId = '';
+    let activeEntryKey = '';
+    let hoverOpen = false;
+    let popoverPinned = false;
+    let leaveTimer = null;
+    let flashTimer = null;
+    let acceptAllArmedUntil = 0;
+    let acceptAllTimer = null;
+    let cachedEntries = [];
+    let cachedPending = [];
+
+    function getSheetEl() {
+      return opts.sheetEl || document.getElementById('paperSheet');
+    }
+
+    function findCardElById(id) {
+      const sheet = getSheetEl();
+      if (!sheet || !id) return null;
+      const cards = sheet.querySelectorAll('.prop-review-card');
+      for (const c of cards) {
+        if (c.dataset.proposalId === id) return c;
+      }
+      return null;
+    }
+
+    function getOrderedPending() {
+      const pending = items.filter((x) => x && x.status === 'pending_review');
+      if (!pending.length) return [];
+      const sheet = getSheetEl();
+      const cardOrder = new Map();
+      if (sheet) {
+        Array.from(sheet.querySelectorAll('.prop-review-card')).forEach((el, idx) => {
+          if (el.dataset.proposalId) cardOrder.set(el.dataset.proposalId, { idx, el });
+        });
+      }
+      return pending
+        .map((prop, origIdx) => {
+          const hit = cardOrder.get(prop.id);
+          return { prop, origIdx, domIdx: hit ? hit.idx : 1e9 + origIdx, cardEl: hit ? hit.el : null };
+        })
+        .sort((a, b) => a.domIdx - b.domIdx);
+    }
+
+    function buildRailEntries() {
+      const ordered = getOrderedPending();
+      const rejected = items.filter((x) => x && x.status === 'rejected');
+      const coveredFigs = new Set();
+      const coveredBlocks = new Set();
+      for (const p of [...ordered.map((x) => x.prop), ...rejected]) {
+        if (p.targetKind === 'figure' && p.relSrc) coveredFigs.add(normRelKey(p.relSrc));
+        else if (p.anchor) coveredBlocks.add(p.anchor);
+      }
+
+      const entries = [];
+      ordered.forEach(({ prop }, i) => {
+        const fallbackTicket = `${prop.targetKind === 'figure' ? 'F' : 'B'}${i + 1}`;
+        const snippet = prop.rationale || prop.proposedText || prop.baseText || prop.relSrc || '待验收提案';
+        entries.push({
+          key: `prop:${prop.id}`,
+          kind: 'proposal',
+          tickKind: 'pending',
+          pendingIdx: i,
+          ticketId: prop.ticketId || fallbackTicket,
+          label: String(snippet).replace(/\s+/g, ' ').trim(),
+          prop,
+        });
+      });
+
+      rejected.forEach((prop, i) => {
+        const fbs = Array.isArray(prop.feedbackHistory) ? prop.feedbackHistory : [];
+        const lastFb = fbs.length ? fbs[fbs.length - 1].text : '';
+        entries.push({
+          key: `prop:${prop.id}`,
+          kind: 'proposal',
+          tickKind: 'rejected',
+          pendingIdx: -1,
+          ticketId: prop.ticketId || `R${i + 1}`,
+          label: String(lastFb || prop.rationale || prop.relSrc || '已打回待重改').replace(/\s+/g, ' ').trim(),
+          prop,
+        });
+      });
+
+      const sheet = getSheetEl();
+      const blockOrder = new Map();
+      const figOrder = new Map();
+      if (sheet) {
+        Array.from(sheet.querySelectorAll('.paper-block')).forEach((el, idx) => {
+          if (el.dataset.anchor) blockOrder.set(el.dataset.anchor, idx);
+          if (el.dataset.figRel) figOrder.set(el.dataset.figRel, idx);
+        });
+      }
+      const pendingBlks = normalizeTagEntries(blockTags, 'block').filter((t) => !coveredBlocks.has(t.anchor));
+      const pendingFigs = normalizeTagEntries(figureTags, 'figure').filter((t) => !coveredFigs.has(t.key));
+      const mergedTags = [
+        ...pendingBlks.map((t, i) => ({ ...t, ord: blockOrder.has(t.anchor) ? blockOrder.get(t.anchor) : (1e6 + (t.startLine || i)) })),
+        ...pendingFigs.map((t, i) => ({ ...t, ord: figOrder.has(t.key) ? figOrder.get(t.key) : (1e6 + 5e4 + i) })),
+      ].sort((a, b) => a.ord - b.ord);
+
+      let bSeq = 0;
+      let fSeq = 0;
+      for (const t of mergedTags) {
+        const badge = t.ticketId || (t.targetKind === 'figure' ? `F${++fSeq}` : `B${++bSeq}`);
+        entries.push({
+          key: `tag:${t.targetKind}:${t.key}`,
+          kind: 'tag',
+          tickKind: t.status === 'doing' ? 'doing' : 'todo',
+          pendingIdx: -1,
+          ticketId: badge,
+          label: t.label,
+          targetKind: t.targetKind,
+          anchor: t.anchor,
+          relSrc: t.relSrc,
+          relKey: t.key,
+          tagPayload: t,
+        });
+      }
+      return { ordered, rejectedCount: rejected.length, pendingTagCount: mergedTags.length, entries };
     }
 
     function resetAcceptAllBtn(pendingCount) {
       acceptAllArmedUntil = 0;
       clearTimeout(acceptAllTimer);
-      if (!btnAcceptAll) return;
-      btnAcceptAll.classList.toggle('hidden', pendingCount === 0);
-      btnAcceptAll.classList.remove('btn-danger-armed');
-      btnAcceptAll.textContent = `✓ 全部采纳 (${pendingCount})`;
+      if (!dom.btnAcceptAll) return;
+      dom.btnAcceptAll.classList.toggle('hidden', pendingCount === 0);
+      dom.btnAcceptAll.classList.remove('btn-danger-armed');
+      dom.btnAcceptAll.textContent = pendingCount > 1 ? `✓ 全部采纳 (${pendingCount})` : '✓ 全部采纳';
     }
 
-    function updateSummaryUi() {
-      const pending = items.filter((x) => x.status === 'pending_review');
-      if (badgeEl) {
-        badgeEl.textContent = String(pending.length);
-        badgeEl.classList.toggle('hidden', pending.length === 0);
+    function syncPopoverOpenClass() {
+      const openNow = hoverOpen || popoverPinned;
+      dom.railEl.classList.toggle('is-open', openNow);
+      dom.railEl.classList.toggle('is-pinned', popoverPinned);
+      const hasAny = cachedEntries.length > 0;
+      dom.railEl.classList.toggle('hidden', !hasAny && !popoverPinned);
+    }
+
+    function updateStepperUi() {
+      const n = cachedPending.length;
+      if (!stepperEl) return;
+      if (n === 0) {
+        stepperEl.classList.add('hidden');
+        stepperEl.innerHTML = '';
+        return;
       }
-      resetAcceptAllBtn(pending.length);
-      if (subEl) {
-        subEl.textContent = pending.length
-          ? `当前 ${pending.length} 条子代理提案待验收 · 仅在点击采纳后原子落盘并自动进历史`
-          : '子代理修改提案暂存隔离，仅在点击采纳后原子落盘（采纳前自动进历史）';
+      const cur = Math.max(0, Math.min(activePendingIdx, n - 1));
+      stepperEl.classList.remove('hidden');
+      if (!stepperEl.querySelector('.rr-step-label')) {
+        stepperEl.innerHTML = `
+          <button type="button" class="rr-step-label" title="定位当前待验收提案">${cur + 1}/${n}</button>
+          <button type="button" class="rr-step-btn" data-step="-1" title="上一条待验收提案 (↑)">↑</button>
+          <button type="button" class="rr-step-btn" data-step="1" title="下一条待验收提案 (↓)">↓</button>`;
+        stepperEl.onclick = (e) => {
+          e.stopPropagation();
+          const btn = e.target.closest('.rr-step-btn');
+          if (btn) { jumpRelative(Number(btn.dataset.step) || 1); return; }
+          if (e.target.closest('.rr-step-label')) jumpToIndex(activePendingIdx);
+        };
+      } else {
+        const lbl = stepperEl.querySelector('.rr-step-label');
+        if (lbl) lbl.textContent = `${cur + 1}/${n}`;
       }
+    }
+
+    function updateActiveVisuals() {
+      dom.ticksEl.querySelectorAll('.rr-tick').forEach((el) => {
+        el.classList.toggle('is-active', Boolean(activeEntryKey && el.dataset.entryKey === activeEntryKey));
+      });
+      dom.listEl.querySelectorAll('.rr-row').forEach((el) => {
+        el.classList.toggle('is-active', Boolean(activeEntryKey && el.dataset.entryKey === activeEntryKey));
+      });
+      updateStepperUi();
     }
 
     function render() {
-      clearBlobs();
-      updateSummaryUi();
-      if (!listEl || !isOpen()) return;
-      listEl.innerHTML = '';
-      const filtered = activeTab === 'all' ? items : items.filter((x) => x.status === activeTab);
-      if (!filtered.length) {
-        const empty = document.createElement('div');
-        empty.className = 'review-empty';
-        empty.textContent = activeTab === 'pending_review'
-          ? '暂无待验收的子代理提案。\n可先在纸面给段落/插图打标，然后点上方「🚀 复制派单」发给主对话并发修改。'
-          : '该分类下暂无提案记录。';
-        listEl.appendChild(empty);
-        return;
+      const built = buildRailEntries();
+      cachedPending = built.ordered;
+      cachedEntries = built.entries;
+      const pendingN = cachedPending.length;
+      if (pendingN === 0) {
+        activePendingIdx = 0;
+        activeProposalId = '';
+      } else {
+        const foundIdx = activeProposalId ? cachedPending.findIndex((x) => x.prop.id === activeProposalId) : -1;
+        activePendingIdx = foundIdx >= 0 ? foundIdx : Math.max(0, Math.min(activePendingIdx, pendingN - 1));
+        activeProposalId = cachedPending[activePendingIdx].prop.id;
+        if (!activeEntryKey || !cachedEntries.some((e) => e.key === activeEntryKey)) {
+          activeEntryKey = `prop:${activeProposalId}`;
+        }
       }
-      for (const prop of filtered) {
-        listEl.appendChild(buildProposalCardEl(prop, {
-          isDrawer: true,
-          loadImage,
-          onJump: (p) => { if (opts.onJump) opts.onJump(p); },
-          onAccept: (p) => (opts.onAccept ? opts.onAccept(p) : null),
-          onReject: (p, fb, auto) => (opts.onReject ? opts.onReject(p, fb, auto) : null),
-          onDiscuss: (p) => { if (opts.onDiscuss) opts.onDiscuss(p); },
-          onDismiss: (p) => (opts.onDismiss ? opts.onDismiss(p) : null),
-        }));
+      if (badgeEl) {
+        badgeEl.textContent = String(pendingN);
+        badgeEl.classList.toggle('hidden', pendingN === 0);
+      }
+      resetAcceptAllBtn(pendingN);
+      if (dom.modeSel && typeof opts.getDispatchMode === 'function') {
+        dom.modeSel.value = opts.getDispatchMode();
+      }
+      if (dom.summaryEl) {
+        const rejTxt = built.rejectedCount ? ` · 打回 ${built.rejectedCount}` : '';
+        dom.summaryEl.textContent = `待验收 ${pendingN} · 待改 ${built.pendingTagCount}${rejTxt}`;
+      }
+      dom.ticksEl.innerHTML = '';
+      dom.listEl.innerHTML = '';
+      if (!cachedEntries.length) {
+        const empty = document.createElement('div');
+        empty.className = 'rr-empty';
+        empty.textContent = '暂无待验收提案或待改标注。\n悬停段落/插图点「标记待改」即可加入队列。';
+        dom.listEl.appendChild(empty);
+      } else {
+        for (const entry of cachedEntries) {
+          const isAct = Boolean(activeEntryKey && entry.key === activeEntryKey);
+          const tick = document.createElement('button');
+          tick.type = 'button';
+          tick.className = `rr-tick rr-tick-${entry.tickKind}${isAct ? ' is-active' : ''}`;
+          tick.dataset.entryKey = entry.key;
+          tick.title = `${entry.ticketId} · ${entry.label.slice(0, 48)}`;
+          tick.setAttribute('aria-label', tick.title);
+          tick.onclick = (e) => { e.stopPropagation(); activateEntry(entry, false); };
+          dom.ticksEl.appendChild(tick);
+
+          const row = document.createElement('button');
+          row.type = 'button';
+          row.className = `rr-row rr-row-${entry.tickKind}${isAct ? ' is-active' : ''}`;
+          row.dataset.entryKey = entry.key;
+          row.title = entry.label;
+          const dot = document.createElement('span');
+          dot.className = `rr-dot rr-dot-${entry.tickKind}`;
+          const bdg = document.createElement('span');
+          bdg.className = `rr-badge rr-badge-${entry.tickKind}`;
+          bdg.textContent = entry.ticketId;
+          const txt = document.createElement('span');
+          txt.className = 'rr-row-text';
+          txt.textContent = entry.label;
+          row.appendChild(dot);
+          row.appendChild(bdg);
+          row.appendChild(txt);
+          row.onclick = (e) => { e.stopPropagation(); activateEntry(entry, true); };
+          dom.listEl.appendChild(row);
+        }
+      }
+      syncPopoverOpenClass();
+      updateStepperUi();
+    }
+
+    function jumpToProposalTarget(prop) {
+      if (!prop) return false;
+      const card = findCardElById(prop.id);
+      if (card && card.offsetParent !== null) {
+        pulseTargetEl(card);
+        return true;
+      }
+      if (typeof opts.onJump === 'function') {
+        opts.onJump(prop);
+        requestAnimationFrame(() => {
+          const el = findCardElById(prop.id);
+          if (el) pulseTargetEl(el);
+        });
+        return true;
+      }
+      if (card) { pulseTargetEl(card); return true; }
+      return false;
+    }
+
+    function jumpToTagEntry(entry) {
+      if (!entry) return false;
+      if (typeof opts.onJumpTag === 'function') {
+        const ok = opts.onJumpTag(entry.tagPayload || entry);
+        if (ok !== false) return true;
+      }
+      const sheet = getSheetEl();
+      if (!sheet) return false;
+      let target = null;
+      const blocks = Array.from(sheet.querySelectorAll('.paper-block'));
+      if (entry.targetKind === 'figure' && entry.relKey) {
+        target = blocks.find((n) => n.dataset.figRel === entry.relKey) || null;
+      } else if (entry.anchor) {
+        target = blocks.find((n) => n.dataset.anchor === entry.anchor) || null;
+      }
+      if (!target) {
+        target = sheet.querySelector('.paper-block.blk-has-todo, .paper-block.blk-has-doing, .paper-block.fig-has-todo');
+      }
+      if (!target) return false;
+      pulseTargetEl(target);
+      return true;
+    }
+
+    function jumpToIndex(idx) {
+      const ordered = getOrderedPending();
+      cachedPending = ordered;
+      if (!ordered.length) return false;
+      const n = ordered.length;
+      activePendingIdx = ((idx % n) + n) % n;
+      const item = ordered[activePendingIdx];
+      activeProposalId = item.prop.id;
+      activeEntryKey = `prop:${item.prop.id}`;
+      jumpToProposalTarget(item.prop);
+      updateActiveVisuals();
+      return true;
+    }
+
+    function jumpRelative(delta, fromIndex) {
+      const ordered = getOrderedPending();
+      cachedPending = ordered;
+      if (!ordered.length) return false;
+      const base = Number.isInteger(fromIndex) ? fromIndex : activePendingIdx;
+      return jumpToIndex(base + (Number(delta) || 0));
+    }
+
+    function jumpToProposalId(id) {
+      const ordered = getOrderedPending();
+      const idx = ordered.findIndex((x) => x.prop.id === id);
+      if (idx >= 0) return jumpToIndex(idx);
+      const prop = items.find((x) => x && x.id === id);
+      if (!prop) return false;
+      activeEntryKey = `prop:${prop.id}`;
+      jumpToProposalTarget(prop);
+      updateActiveVisuals();
+      return true;
+    }
+
+    function flashPopover(ms = 3600) {
+      clearTimeout(flashTimer);
+      popoverPinned = true;
+      syncPopoverOpenClass();
+      if (ms > 0) {
+        flashTimer = setTimeout(() => {
+          if (!hoverOpen && popoverPinned) { popoverPinned = false; syncPopoverOpenClass(); }
+        }, ms);
       }
     }
 
-    for (const btn of tabBtns) {
-      btn.onclick = () => {
-        activeTab = btn.dataset.reviewTab || 'pending_review';
-        for (const b of tabBtns) b.classList.toggle('active', b === btn);
-        render();
-      };
+    function jumpToFirstPending() {
+      const ordered = getOrderedPending();
+      cachedPending = ordered;
+      if (ordered.length > 0) {
+        return jumpToIndex(0);
+      }
+      const firstTag = cachedEntries.find((e) => e.kind === 'tag');
+      if (firstTag) {
+        activeEntryKey = firstTag.key;
+        jumpToTagEntry(firstTag);
+        updateActiveVisuals();
+        flashPopover(3600);
+        return false;
+      }
+      const firstRej = cachedEntries.find((e) => e.tickKind === 'rejected');
+      if (firstRej) {
+        activeEntryKey = firstRej.key;
+        jumpToProposalTarget(firstRej.prop);
+        updateActiveVisuals();
+        flashPopover(3600);
+        return false;
+      }
+      togglePopover(true);
+      return false;
     }
-    if (btnClose) btnClose.onclick = () => close();
-    if (modeSel && opts.getDispatchMode && opts.setDispatchMode) {
-      modeSel.value = opts.getDispatchMode();
-      modeSel.onchange = () => opts.setDispatchMode(modeSel.value);
+
+    function activateEntry(entry, fromPopoverRow) {
+      if (!entry) return;
+      if (entry.kind === 'proposal' && entry.tickKind === 'pending') {
+        jumpToIndex(entry.pendingIdx >= 0 ? entry.pendingIdx : 0);
+      } else if (entry.kind === 'proposal') {
+        activeEntryKey = entry.key;
+        jumpToProposalTarget(entry.prop);
+        updateActiveVisuals();
+      } else {
+        activeEntryKey = entry.key;
+        jumpToTagEntry(entry);
+        updateActiveVisuals();
+      }
+      if (fromPopoverRow && popoverPinned) {
+        popoverPinned = false;
+        syncPopoverOpenClass();
+      }
     }
-    if (btnDispatchAll) {
-      btnDispatchAll.onclick = () => { if (opts.onDispatchAll) opts.onDispatchAll(items); };
+
+    function togglePopover(force) {
+      clearTimeout(flashTimer);
+      clearTimeout(leaveTimer);
+      const next = typeof force === 'boolean' ? force : !popoverPinned;
+      popoverPinned = next;
+      if (!next) hoverOpen = false;
+      syncPopoverOpenClass();
+      return popoverPinned;
     }
-    if (btnCopyDispatch) {
-      btnCopyDispatch.onclick = () => { if (opts.onCopyDispatch) opts.onCopyDispatch(items); };
+
+    function closePopover() {
+      return togglePopover(false);
     }
-    if (btnAcceptAll) {
-      btnAcceptAll.onclick = async () => {
-        const pending = items.filter((x) => x.status === 'pending_review');
+
+    function isPopoverOpen() {
+      return Boolean(hoverOpen || popoverPinned);
+    }
+
+    const toTargetEl = (t) => {
+      if (!t) return null;
+      if (typeof Element !== 'undefined' ? t instanceof Element : t.nodeType === 1) return t;
+      return t.parentElement || null;
+    };
+
+    const onRailEnter = () => {
+      clearTimeout(leaveTimer);
+      clearTimeout(flashTimer);
+      hoverOpen = true;
+      syncPopoverOpenClass();
+    };
+    const onRailLeave = () => {
+      clearTimeout(leaveTimer);
+      leaveTimer = setTimeout(() => { hoverOpen = false; syncPopoverOpenClass(); }, 180);
+    };
+    const onRailFocusIn = () => {
+      clearTimeout(leaveTimer);
+      hoverOpen = true;
+      syncPopoverOpenClass();
+    };
+    const onRailFocusOut = (e) => {
+      if (e.relatedTarget && dom.railEl.contains(e.relatedTarget)) return;
+      clearTimeout(leaveTimer);
+      leaveTimer = setTimeout(() => { hoverOpen = false; syncPopoverOpenClass(); }, 120);
+    };
+    const onRailClick = (e) => e.stopPropagation();
+    const onTicksClick = (e) => {
+      e.stopPropagation();
+      const tEl = toTargetEl(e.target);
+      if (tEl && tEl.closest && tEl.closest('.rr-tick')) return;
+      togglePopover();
+    };
+
+    dom.railEl.addEventListener('mouseenter', onRailEnter);
+    dom.railEl.addEventListener('mouseleave', onRailLeave);
+    dom.railEl.addEventListener('focusin', onRailFocusIn);
+    dom.railEl.addEventListener('focusout', onRailFocusOut);
+    dom.railEl.addEventListener('click', onRailClick);
+    if (dom.ticksEl) dom.ticksEl.addEventListener('click', onTicksClick);
+    if (dom.closeBtn) dom.closeBtn.onclick = (e) => { e.stopPropagation(); closePopover(); };
+
+    if (dom.modeSel && opts.getDispatchMode && opts.setDispatchMode) {
+      dom.modeSel.value = opts.getDispatchMode();
+      dom.modeSel.onchange = () => opts.setDispatchMode(dom.modeSel.value);
+    }
+    if (dom.btnDispatch) {
+      dom.btnDispatch.onclick = () => { if (opts.onDispatchAll) opts.onDispatchAll(items); };
+    }
+    if (dom.btnAcceptAll) {
+      dom.btnAcceptAll.onclick = async () => {
+        const pending = items.filter((x) => x && x.status === 'pending_review');
         if (!pending.length) return;
         if (Date.now() > acceptAllArmedUntil) {
           acceptAllArmedUntil = Date.now() + 5000;
-          btnAcceptAll.classList.add('btn-danger-armed');
-          btnAcceptAll.textContent = `再次点击确认采纳 ${pending.length} 条`;
+          dom.btnAcceptAll.classList.add('btn-danger-armed');
+          dom.btnAcceptAll.textContent = `确认采纳 ${pending.length} 条`;
           clearTimeout(acceptAllTimer);
           acceptAllTimer = setTimeout(() => resetAcceptAllBtn(pending.length), 5000);
           return;
         }
         resetAcceptAllBtn(pending.length);
-        btnAcceptAll.disabled = true;
-        try { if (opts.onAcceptAll) await opts.onAcceptAll(); } finally { btnAcceptAll.disabled = false; }
+        dom.btnAcceptAll.disabled = true;
+        try { if (opts.onAcceptAll) await opts.onAcceptAll(); } finally { dom.btnAcceptAll.disabled = false; }
       };
     }
 
-    function open() { if (drawerEl) { drawerEl.classList.remove('hidden'); render(); } }
-    function close() { if (drawerEl) drawerEl.classList.add('hidden'); clearBlobs(); }
-    function toggle() { if (isOpen()) close(); else open(); }
-    function isOpen() { return Boolean(drawerEl && !drawerEl.classList.contains('hidden')); }
-    function setProposals(nextItems) { items = Array.isArray(nextItems) ? nextItems : []; render(); }
-    function clear() { items = []; close(); render(); }
+    const onDocClick = (e) => {
+      if (!popoverPinned) return;
+      if (e.target && dom.railEl.contains(e.target)) return;
+      const tEl = toTargetEl(e.target);
+      if (tEl && tEl.closest && tEl.closest('#btnReviewQueue, .pb-review-pill')) return;
+      closePopover();
+    };
+    const onDocKeydown = (e) => {
+      if (e.key === 'Escape' && (popoverPinned || hoverOpen)) closePopover();
+    };
+    const onProposalStep = (e) => {
+      const det = (e && e.detail) || {};
+      if (jumpRelative(det.delta, det.curPos)) e.preventDefault();
+    };
+    document.addEventListener('click', onDocClick);
+    document.addEventListener('keydown', onDocKeydown);
+    document.addEventListener('paperpane:proposal-step', onProposalStep);
 
-    return { open, close, toggle, isOpen, setProposals, clear };
+    let destroyed = false;
+    function destroy() {
+      if (destroyed) return;
+      destroyed = true;
+      clearTimeout(leaveTimer);
+      clearTimeout(flashTimer);
+      clearTimeout(acceptAllTimer);
+      leaveTimer = null;
+      flashTimer = null;
+      acceptAllTimer = null;
+      hoverOpen = false;
+      popoverPinned = false;
+      dom.railEl.removeEventListener('mouseenter', onRailEnter);
+      dom.railEl.removeEventListener('mouseleave', onRailLeave);
+      dom.railEl.removeEventListener('focusin', onRailFocusIn);
+      dom.railEl.removeEventListener('focusout', onRailFocusOut);
+      dom.railEl.removeEventListener('click', onRailClick);
+      if (dom.ticksEl) dom.ticksEl.removeEventListener('click', onTicksClick);
+      document.removeEventListener('click', onDocClick);
+      document.removeEventListener('keydown', onDocKeydown);
+      document.removeEventListener('paperpane:proposal-step', onProposalStep);
+      if (dom.railEl.__rqDestroy === destroy) delete dom.railEl.__rqDestroy;
+      if (mountHost && mountHost.__rqDestroy === destroy) delete mountHost.__rqDestroy;
+      if (stepperEl) stepperEl.onclick = null;
+      dom.railEl.classList.remove('is-open', 'is-pinned');
+      dom.railEl.classList.add('hidden');
+    }
+    dom.railEl.__rqDestroy = destroy;
+    if (mountHost) mountHost.__rqDestroy = destroy;
+
+    function setProposals(nextItems) {
+      items = Array.isArray(nextItems) ? nextItems : [];
+      render();
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => {
+          const fresh = getOrderedPending();
+          if (fresh.length === cachedPending.length && fresh.some((x, i) => cachedPending[i] && x.prop.id !== cachedPending[i].prop.id)) {
+            render();
+          }
+        });
+      }
+    }
+
+    function setTags(nextFigTags, nextBlkTags) {
+      figureTags = nextFigTags || {};
+      blockTags = nextBlkTags || {};
+      render();
+    }
+
+    function clear() {
+      items = [];
+      figureTags = {};
+      blockTags = {};
+      activePendingIdx = 0;
+      activeProposalId = '';
+      activeEntryKey = '';
+      closePopover();
+      render();
+    }
+
+    render();
+
+    return {
+      jumpToFirstPending,
+      jumpRelative,
+      jumpToIndex,
+      jumpToProposalId,
+      togglePopover,
+      closePopover,
+      isPopoverOpen,
+      setProposals,
+      setTags,
+      clear,
+      destroy,
+      getPendingCount: () => cachedPending.length,
+      getActiveIndex: () => activePendingIdx,
+      railEl: dom.railEl,
+      stepperEl,
+      openDrawer: () => togglePopover(true),
+      closeDrawer: () => closePopover(),
+      isDrawerOpen: () => isPopoverOpen(),
+      open: () => togglePopover(true),
+      close: () => closePopover(),
+      toggle: () => togglePopover(),
+      isOpen: () => isPopoverOpen(),
+    };
   }
 
-  window.ReviewQueue = { buildInlineDiffEl, buildProposalCardEl, buildSingleTicketPrompt, buildDispatchPromptText, createReviewQueue };
+  window.ReviewQueue = {
+    computeDiffOps,
+    buildInlineDiffEl,
+    buildProposalCardEl,
+    buildInlineReviewCard: buildProposalCardEl,
+    buildSingleTicketPrompt,
+    buildDispatchPromptText,
+    create: createReviewQueue,
+    createReviewQueue,
+  };
 })();
