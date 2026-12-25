@@ -1139,19 +1139,21 @@ async function testDocxSoftUnlockAndOnboardingAssets(root) {
   const hdr = { 'X-Sidecar-Token': srv.token, 'Content-Type': 'application/json' };
   try {
     // 1. Onboarding & Outline standalone assets served cleanly & topbar has ? tutorial + no wide reviewDrawer
-    const [rJs, rCss, rOlJs, rOlCss, rHtml] = await Promise.all([
+    const [rJs, rCss, rOlJs, rOlCss, rFcJs, rHtml] = await Promise.all([
       fetch(`${srv.url}/onboarding.js`),
       fetch(`${srv.url}/onboarding.css`),
       fetch(`${srv.url}/outline-rail.js`),
       fetch(`${srv.url}/outline-rail.css`),
+      fetch(`${srv.url}/format-checker.js`),
       fetch(`${srv.url}/`),
     ]);
     assert.equal(rJs.status, 200);
     assert.equal(rCss.status, 200);
     assert.equal(rOlJs.status, 200);
     assert.equal(rOlCss.status, 200);
+    assert.equal(rFcJs.status, 200);
     const html = await rHtml.text();
-    assert.ok(html.includes('id="btnTutorial"') && html.includes('id="reviewStepper"') && html.includes('id="paperWrap"'), 'Missing Stage B UI hooks');
+    assert.ok(html.includes('id="btnTutorial"') && html.includes('id="reviewStepper"') && html.includes('id="paperWrap"') && html.includes('id="btnFormatCheck"') && html.includes('id="formatCheckModal"'), 'Missing Stage B/O UI hooks');
     assert.ok(!html.includes('id="reviewDrawer"'), 'Legacy blocking wide reviewDrawer must be removed');
 
     // 2. .docx soft-lock (<w:hyperlink>) vs hard-lock (<w:fldChar>) + forceUnlock does NOT bypass 409 conflict!

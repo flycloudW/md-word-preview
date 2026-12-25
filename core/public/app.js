@@ -267,6 +267,7 @@
 
   let paperEditor = null;
   let historyPanel = null;
+  let formatChecker = null;
   let reviewQueue = null;
   let outlineRail = null;
   let hostWorkspaceRoots = [];
@@ -664,6 +665,7 @@
   function syncDocxUiBar() {
     const isDocx = state.docKind === 'docx';
     if ($('docxFormatBar')) $('docxFormatBar').classList.toggle('hidden', !isDocx || !state.filePath);
+    if ($('btnFormatCheck')) $('btnFormatCheck').classList.toggle('hidden', !state.filePath);
     if ($('btnDocxExtractSpec')) $('btnDocxExtractSpec').classList.toggle('hidden', !isDocx || !state.filePath);
     if ($('btnCloseFile')) $('btnCloseFile').classList.toggle('hidden', !state.filePath);
     if ($('btnExportTex')) $('btnExportTex').classList.toggle('hidden', !state.filePath || state.docKind !== 'md');
@@ -853,6 +855,7 @@
     $('fileNameLabel').title = data.path;
     $('mdEditor').value = content;
     $('pathInputBar').classList.add('hidden');
+    if (formatChecker) formatChecker.close();
     closeMoreMenu();
     closeAgentModelPopover();
     syncDocxUiBar();
@@ -931,6 +934,7 @@
     if (paperEditor && paperEditor.clear) paperEditor.clear();
     if (paperEditor && paperEditor.setBookmark) paperEditor.setBookmark(null);
     if (historyPanel) { historyPanel.close(); historyPanel.updateBadge(0); }
+    if (formatChecker) formatChecker.close();
     if (reviewQueue) reviewQueue.clear();
     if (outlineRail) {
       outlineRail.clear();
@@ -1953,6 +1957,11 @@
       syncWordToggleStates();
     };
     if ($('btnDocxApplySpec')) $('btnDocxApplySpec').onclick = () => applyCurrentSpecToDocx();
+    if ($('btnFormatCheck')) $('btnFormatCheck').onclick = () => {
+      closeMoreMenu();
+      if (!state.filePath) return toast('请先打开论文文档后再体检');
+      if (formatChecker) formatChecker.open();
+    };
     if ($('btnDocxExtractSpec')) $('btnDocxExtractSpec').onclick = () => { closeMoreMenu(); extractCurrentDocxSpec(); };
     $('btnExportDocx').onclick = () => { closeMoreMenu(); doExport(false); };
     if ($('btnExportTex')) $('btnExportTex').onclick = () => { closeMoreMenu(); doExportTex(); };
@@ -2102,6 +2111,7 @@
         $('fileModal').classList.add('hidden');
         $('formatModal').classList.add('hidden');
         if (historyPanel) historyPanel.close();
+        if (formatChecker) formatChecker.close();
         if (reviewQueue) reviewQueue.close();
         if (outlineRail) outlineRail.closeAll();
         closeMoreMenu(true);
@@ -2482,6 +2492,7 @@
             state.dirty = true;
             lastSavedContent = '';
             if (historyPanel) { historyPanel.close(); historyPanel.updateBadge(0); }
+            if (formatChecker) formatChecker.close();
             if (reviewQueue) reviewQueue.clear();
             syncDocxUiBar();
             $('fileNameLabel').textContent = `${file.name} (未绑定路径)`;
@@ -3510,6 +3521,68 @@
           updateMeta();
           if (state.mode === 'preview') renderPreview(false);
         },
+      });
+    }
+    if (window.PaperPaneChecker && $('formatCheckModal')) {
+      formatChecker = window.PaperPaneChecker.createModal($('formatCheckModal'), {
+        getContext: () => {
+          if (paperEditor && paperEditor.isEditing && paperEditor.isEditing()) {
+            paperEditor.commitActive(false);
+          }
+          if (state.mode === 'edit' && state.docKind !== 'docx' && paperEditor && state.filePath) {
+            paperEditor.syncFromSource(restoreEol($('mdEditor').value), { nextPath: state.filePath, preset: getActivePreset() });
+            if (reviewQueue && reviewQueue.refreshStaleState) reviewQueue.refreshStaleState();
+          }
+          return {
+            blocks: (paperEditor && typeof paperEditor.getBlocksSnapshot === 'function') ? paperEditor.getBlocksSnapshot() : [],
+            docKind: state.docKind || 'md',
+            staleCount: (reviewQueue && typeof reviewQueue.getStaleCount === 'function') ? reviewQueue.getStaleCount() : 0,
+          };
+        },
+        onJumpBlock: (idx) => {
+          const needSwitch = state.mode !== 'paper';
+          if (needSwitch) setMode('paper');
+          const doJump = () => {
+            if (paperEditor && typeof paperEditor.scrollToBlockIndex === 'function') {
+              paperEditor.scrollToBlockIndex(idx);
+            }
+          };
+          if (needSwitch && typeof requestAnimationFrame === 'function') requestAnimationFrame(doJump);
+          else doJump();
+        },
+        onTagBlock: async (finding) => {
+          if (!state.filePath || !paperEditor || typeof paperEditor.getBlocksSnapshot !== 'function') return false;
+          const blks = paperEditor.getBlocksSnapshot();
+          let blk = finding.anchor ? blks.find((b) => b.anchor === finding.anchor) : null;
+          if (!blk && Number.isInteger(finding.blockIdx)) {
+            const byIdx = blks.find((b) => b.idx === finding.blockIdx);
+            if (byIdx && (!finding.anchor || byIdx.anchor === finding.anchor)) blk = byIdx;
+          }
+          if (!blk || !blk.anchor || blk.type === 'image') return false;
+          const prev = (state.blockTags && state.blockTags[blk.anchor]) || null;
+          const prevStatus = String((prev && prev.status) || '').toLowerCase();
+          const nextStatus = (prevStatus === 'doing' || prevStatus === 'review') ? prevStatus : 'todo';
+          const addNote = String(finding.tagNote || finding.title || '').trim();
+          const prevNote = String((prev && prev.note) || '').trim();
+          const mergedNote = prevNote
+            ? (prevNote.includes(addNote) ? prevNote : `${prevNote}；${addNote}`)
+            : addNote;
+          const updated = await saveBlockTagItem({
+            mdPath: state.filePath,
+            anchor: blk.anchor,
+            rawText: blk.raw,
+            status: nextStatus,
+            note: mergedNote,
+            blockType: blk.type,
+            startLine: blk.startLine,
+            endLine: blk.endLine,
+            snippet: finding.snippet || '',
+          });
+          if (!updated) return false;
+          if (paperEditor && paperEditor.setBlockTags) paperEditor.setBlockTags(updated);
+          return true;
+        },
+        onClearStale: () => clearStaleProposalsForCurrentFile(),
       });
     }
     bindEvents();

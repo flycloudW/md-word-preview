@@ -1904,3 +1904,47 @@ body.vscode-dark .rr-tick-doing:hover,
 body.vscode-dark .rr-tick-doing.is-active,
 body.vscode-high-contrast .rr-tick-doing:hover,
 body.vscode-high-contrast .rr-tick-doing.is-active { background: #6ee7b7; box-shadow: 0 0 0 2px rgba(52, 211, 153, 0.28); }
+
+
+/* === Stage O: Paper Format Checker Modal === */
+.modal-fc { width: min(680px, 94vw); max-height: 84vh; display: flex; flex-direction: column; }
+.fc-tabs { padding: 0 18px; }
+.fc-list {
+  flex: 1; overflow-y: auto; padding: 14px 18px 18px;
+  display: flex; flex-direction: column; gap: 10px;
+}
+.fc-empty {
+  padding: 36px 16px; text-align: center; border-radius: 10px;
+  border: 1px dashed var(--wp-border-strong); background: var(--wp-surface-subtle);
+  color: var(--wp-text-secondary); font-size: 13px; font-weight: 500;
+}
+.fc-item {
+  border: 1px solid var(--wp-border); border-left: 3px solid var(--wp-border-strong);
+  border-radius: 9px; padding: 10px 12px; background: var(--wp-surface);
+  display: flex; flex-direction: column; gap: 6px;
+}
+.fc-item.fc-sev-error { border-left-color: var(--wp-danger); }
+.fc-item.fc-sev-warn { border-left-color: var(--wp-amber); }
+.fc-item.fc-sev-info { border-left-color: var(--wp-accent); }
+.fc-item-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.fc-item-title-wrap { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.fc-badge {
+  display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 99px;
+  font-size: 10.5px; font-weight: 700; flex-shrink: 0;
+}
+.fc-badge.fc-sev-error { background: var(--wp-danger-soft); color: var(--wp-danger); }
+.fc-badge.fc-sev-warn { background: var(--wp-amber-soft); color: var(--wp-amber); }
+.fc-badge.fc-sev-info { background: var(--wp-violet-soft); color: var(--wp-accent); }
+.fc-cat {
+  font-size: 11px; font-weight: 600; color: var(--wp-muted);
+  background: var(--wp-surface-subtle); padding: 1px 6px; border-radius: 4px;
+}
+.fc-title { font-size: 13px; font-weight: 600; color: var(--wp-text); }
+.fc-item-acts { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.fc-detail { font-size: 12px; color: var(--wp-text-secondary); line-height: 1.5; }
+.fc-snippet {
+  font-size: 11.5px; color: var(--wp-muted); background: var(--wp-surface-subtle);
+  border: 1px solid var(--wp-border); border-radius: 6px; padding: 5px 8px;
+  font-family: "Cascadia Mono", Consolas, "Microsoft YaHei UI", monospace;
+  word-break: break-word; line-height: 1.45;
+}

@@ -1061,6 +1061,69 @@ def verify_rendered_proposal_and_tag_math(cdp, work_dir: Path, base_url: str):
     print("RENDERED_PROPOSAL_AND_TAG_MATH_E2E_PASSED")
 
 
+def verify_format_checker(cdp, work_dir: Path, base_url: str):
+    fc_md = work_dir / "format_check_sample.md"
+    punc_line = "中文,混用半角逗号以及（不配对括号) 应当被精准检出。"
+    fc_md.write_text(
+        "# 第一章 信号分析\n\n"
+        "### 1.1.1 直接跳至三级标题\n\n"
+        "图 2-1 展示了滤波器幅频响应的对比结果，设 $x$ 为输入，文献 [1], [2] 与纯净公式 $f(x, y) = 3.14$ 及链接 https://example.com/a,b 均不应触发误报。\n\n"
+        f"{punc_line}\n\n"
+        "图 2-1 滤波器幅频响应\n\n"
+        "图 2-3 未被正文引用且跳号的相位曲线\n",
+        encoding="utf-8",
+    )
+    cdp.eval(f"""(() => {{
+      const bar = document.getElementById('pathInputBar');
+      if (bar.classList.contains('hidden')) document.getElementById('btnTogglePathEdit').click();
+      document.getElementById('filePathInput').value = {json.dumps(str(fc_md))};
+      document.getElementById('btnOpenPath').click();
+    }})()""")
+    wait_for(cdp, "document.getElementById('fileNameLabel').textContent === 'format_check_sample.md' && document.querySelectorAll('.paper-block').length >= 6")
+
+    # Pre-attach a user handwritten 'doing' tag on punc_line -> format checker '标为待改' MUST append, NEVER overwrite or downgrade!
+    pre_tag = urllib.request.Request(
+        f"{base_url}/api/block-tags",
+        data=json.dumps({"mdPath": str(fc_md), "rawText": punc_line, "status": "doing", "note": "作者原有手写备注"}).encode("utf-8"),
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    with urllib.request.urlopen(pre_tag, timeout=15) as resp:
+        assert json.loads(resp.read().decode("utf-8"))["ok"]
+    wait_for(cdp, "document.querySelector('.blk-tag-banner .fig-note-text')?.textContent.includes('作者原有手写备注')")
+
+    cdp.eval("document.getElementById('btnMoreMenu').click()")
+    wait_for(cdp, "!document.getElementById('moreMenuPopover').classList.contains('hidden') && !document.getElementById('btnFormatCheck').classList.contains('hidden')")
+    cdp.eval("document.getElementById('btnFormatCheck').click()")
+    wait_for(cdp, "!document.getElementById('formatCheckModal').classList.contains('hidden') && document.querySelectorAll('#fcList .fc-item').length >= 4")
+    fc_titles = cdp.eval("Array.from(document.querySelectorAll('#fcList .fc-title')).map(x => x.textContent)")
+    fc_snips = cdp.eval("Array.from(document.querySelectorAll('#fcList .fc-snippet')).map(x => x.textContent)")
+    assert any("缺少 图 2-2" in t for t in fc_titles), fc_titles
+    assert any("正文未引用 图 2-3" in t for t in fc_titles), fc_titles
+    assert not any("编号重复：图 2-1" in t for t in fc_titles), f"Prose lead-in falsely treated as duplicate caption: {fc_titles}"
+    assert not any("正文未引用 图 2-1" in t for t in fc_titles), fc_titles
+    assert any("标题层级跳跃" in t for t in fc_titles), fc_titles
+    assert any("混用半角标点" in t for t in fc_titles), fc_titles
+    assert not any("纯净公式" in s for s in fc_snips), f"False positive on clean math/citation/URL paragraph: {fc_snips}"
+    cdp.shot(SHOT_DIR / "14_format_checker_modal.png")
+
+    # Click '标为待改' on the punctuation finding -> MUST preserve '作者原有手写备注' and keep 'doing' status
+    cdp.eval("""(() => {
+      const items = Array.from(document.querySelectorAll('#fcList .fc-item'));
+      const pItem = items.find((el) => el.textContent.includes('混用半角标点'));
+      pItem.querySelector('.btn-soft').click();
+    })()""")
+    wait_for(cdp, "Array.from(document.querySelectorAll('.blk-tag-banner .fig-note-text')).some(x => x.textContent.includes('作者原有手写备注') && x.textContent.includes('混用半角标点'))")
+    q_fc = urllib.parse.quote(str(fc_md), safe="")
+    with urllib.request.urlopen(f"{base_url}/api/block-tags?file={q_fc}", timeout=10) as resp:
+        fc_tags = json.loads(resp.read().decode("utf-8"))
+    assert any(it["status"] == "doing" and "作者原有手写备注" in it["note"] and "混用半角标点" in it["note"] for it in fc_tags.get("items", [])), fc_tags
+
+    # Escape closes #formatCheckModal cleanly
+    cdp.eval("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))")
+    wait_for(cdp, "document.getElementById('formatCheckModal').classList.contains('hidden')")
+    print("FORMAT_CHECKER_E2E_PASSED")
+
+
 def main():
     assert SAMPLE_MD.exists(), f"Missing sample fixture: {SAMPLE_MD}"
     assert EDGE_BIN.exists(), f"Missing browser binary: {EDGE_BIN}"
@@ -1087,6 +1150,7 @@ def main():
         verify_docx_support(cdp, work_dir, base_url)
         verify_close_dark_drop_and_review(cdp, work_dir, base_url)
         verify_rendered_proposal_and_tag_math(cdp, work_dir, base_url)
+        verify_format_checker(cdp, work_dir, base_url)
         verify_real_word_render(base_url, work_dir)
 
         assert len(cdp.errors) == 0, f"Console/JS errors: {cdp.errors}"

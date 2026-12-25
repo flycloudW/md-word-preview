@@ -3280,6 +3280,26 @@
       scrollToBookmark,
       scrollToProposal,
       scrollToTag,
+      scrollToBlockIndex(idx) {
+        if (!Number.isInteger(idx) || idx < 0 || idx >= blocks.length) return false;
+        const el = sheetEl.querySelector(`.paper-block[data-idx="${idx}"]`);
+        if (!el) return false;
+        pulseJumpHighlight(el);
+        return true;
+      },
+      getBlocksSnapshot() {
+        return blocks.map((b, idx) => ({
+          idx,
+          type: (b && b.type) || 'paragraph',
+          level: (b && b.level) || 0,
+          raw: (b && b.raw) || '',
+          tag: (b && b.tag) || '',
+          anchor: blockAnchors[idx] || '',
+          bodyIndex: (b && Number.isInteger(b.bodyIndex)) ? b.bodyIndex : -1,
+          startLine: (b && Number.isInteger(b.startLine)) ? (b.startLine + 1) : 0,
+          endLine: (b && Number.isInteger(b.endLine)) ? (b.endLine + 1) : 0,
+        }));
+      },
       closeTagEditors() {
         const hadSoft = softUnlockIdx >= 0;
         if (hadSoft) clearSoftUnlockBar();
