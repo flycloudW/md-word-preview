@@ -2074,8 +2074,9 @@
         api(`/api/block-tags?file=${encodeURIComponent(targetPath)}`).catch(() => ({ items: [] })),
       ]);
       if (seq !== fileSessionSeq || !isSameFilePath(targetPath, state.filePath)) return;
-      const openFigs = (figs.items || []).filter((x) => x.status !== 'done');
-      const openBlks = (blks.items || []).filter((x) => x.status !== 'done');
+      const isDispatchable = (x) => x && x.status !== 'done' && (x.status === 'todo' || Boolean(String(x.note || '').trim()));
+      const openFigs = (figs.items || []).filter(isDispatchable);
+      const openBlks = (blks.items || []).filter(isDispatchable);
       const propsSource = (Array.isArray(allProposals) && allProposals.length) ? allProposals : (state.proposals || []);
       const rej = propsSource.filter((x) => x && x.status === 'rejected');
       if (!forceCopy && !openFigs.length && !openBlks.length && !rej.length) {

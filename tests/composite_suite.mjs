@@ -894,8 +894,8 @@ async function testSubagentProposalQueueAndDropResolution(root) {
       (await fetch(`${srv.url}/api/block-tags?file=${encodeURIComponent(mdPath)}`, { headers: hdr })).json(),
       (await fetch(`${srv.url}/api/figure-tags?file=${encodeURIComponent(mdPath)}`, { headers: hdr })).json(),
     ]);
-    assert.ok(bAfter.items.length === 2 && bAfter.items.every((x) => x.status === 'doing'), `Accepted blocks must stay doing: ${JSON.stringify(bAfter.items)}`);
-    assert.ok(fAfter.items.length === 1 && fAfter.items[0].status === 'doing', `Accepted figure must stay doing: ${JSON.stringify(fAfter.items)}`);
+    assert.ok(bAfter.items.length === 2 && bAfter.items.every((x) => x.status === 'doing' && x.note === ''), `Accepted blocks must stay doing with cleared note: ${JSON.stringify(bAfter.items)}`);
+    assert.ok(fAfter.items.length === 1 && fAfter.items[0].status === 'doing' && fAfter.items[0].note === '', `Accepted figure must stay doing with cleared note: ${JSON.stringify(fAfter.items)}`);
 
     // 4b. Security regressions: non-image figure target rejected, rejecting accepted proposal blocked, resolve into dataDir blocked
     const rNonImg = await fetch(`${srv.url}/api/proposals/submit`, {

@@ -1397,14 +1397,17 @@
         const bar = document.createElement('div');
         bar.setAttribute('data-fig-ui', '1');
         if (meta) {
+          const hasNote = Boolean(String(tag.note || '').trim());
+          const canDispatch = hasNote && tag.status !== 'done';
           bar.className = `fig-tag-banner ${meta.cls}`;
           bar.innerHTML = `
             <span class="fig-badge ${meta.cls}">${meta.icon} ${meta.label}</span>
-            <span class="fig-note-text">${escHtml(tag.note || '未填写具体修改说明，点右侧编辑补充')}</span>
+            <span class="fig-note-text">${escHtml(tag.note || (tag.status === 'doing' ? '已采纳上一版，可双击或自行调整；满意后点「✓ 定稿」或「删除」' : '未填写具体修改说明，点右侧编辑补充'))}</span>
             <div class="fig-banner-acts">
-              <button type="button" class="fig-mini-btn fig-mini-dispatch" data-fact="dispatch" title="直接自动派发给子代理重绘/修改此图，完成后原地并排对比供你选择采纳或拒绝">⚡ 派子代理改</button>
+              ${canDispatch ? '<button type="button" class="fig-mini-btn fig-mini-dispatch" data-fact="dispatch" title="直接自动派发给子代理重绘/修改此图，完成后原地并排对比供你选择采纳或拒绝">⚡ 派子代理改</button>' : ''}
+              ${(!canDispatch && tag.status === 'doing') ? '<button type="button" class="fig-mini-btn" data-fact="done" title="标记该图为已定稿">✓ 定稿</button>' : ''}
               <button type="button" class="fig-mini-btn" data-fact="edit">编辑</button>
-              <button type="button" class="fig-mini-btn" data-fact="copy" title="复制此图路径与修改说明">复制</button>
+              ${hasNote ? '<button type="button" class="fig-mini-btn" data-fact="copy" title="复制此图路径与修改说明">复制</button>' : ''}
               <button type="button" class="fig-mini-btn fig-mini-danger" data-fact="clear" title="直接删除此图片标签（不改 .md）">删除</button>
             </div>`;
         } else {
@@ -1436,6 +1439,15 @@
           } else if (btn.dataset.fact === 'copy' && onCopyPrompt) {
             const promptTxt = formatRevisionPrompt([{ alt: (tag && tag.alt) || alt, relSrc: src, absPath: (tag && tag.absPath) || src, status: (tag && tag.status) || 'todo', note: (tag && tag.note) || '' }], [], targetFile);
             onCopyPrompt(promptTxt, 1);
+          } else if (btn.dataset.fact === 'done') {
+            openTagIdx = -1;
+            if (onSaveFigureTag) {
+              const updated = await onSaveFigureTag({ mdPath: targetFile, relSrc: src, alt, status: 'done', note: (tag && tag.note) || '' });
+              if (filePath !== targetFile) return;
+              if (updated && typeof updated === 'object') figureTagsByRel = updated;
+            }
+            refreshAllFigureTags();
+            schedulePaginate(40);
           } else if (btn.dataset.fact === 'clear') {
             openTagIdx = -1;
             if (onSaveFigureTag) {
@@ -1550,16 +1562,19 @@
         }
 
         if (meta) {
+          const hasNote = Boolean(String(tag.note || '').trim());
+          const canDispatch = hasNote && tag.status !== 'done';
           const bar = document.createElement('div');
           bar.setAttribute('data-blk-ui', '1');
           bar.className = `fig-tag-banner blk-tag-banner ${meta.cls}`;
           bar.innerHTML = `
             <span class="fig-badge ${meta.cls}">${meta.icon} ${meta.label}</span>
-            <span class="fig-note-text">${escHtml(tag.note || '未填写具体修改说明，点右侧编辑补充')}</span>
+            <span class="fig-note-text">${escHtml(tag.note || (tag.status === 'doing' ? '已采纳上一版，可双击段落继续微调；满意后点「✓ 定稿」或「删除」' : '未填写具体修改说明，点右侧编辑补充'))}</span>
             <div class="fig-banner-acts">
-              <button type="button" class="fig-mini-btn fig-mini-dispatch" data-bact="dispatch" title="直接自动派发给子代理修改此段，完成后原地弹 Diff 供你选择采纳或拒绝">⚡ 派子代理改</button>
+              ${canDispatch ? '<button type="button" class="fig-mini-btn fig-mini-dispatch" data-bact="dispatch" title="直接自动派发给子代理修改此段，完成后原地弹 Diff 供你选择采纳或拒绝">⚡ 派子代理改</button>' : ''}
+              ${(!canDispatch && tag.status === 'doing') ? '<button type="button" class="fig-mini-btn" data-bact="done" title="标记该段为已定稿">✓ 定稿</button>' : ''}
               <button type="button" class="fig-mini-btn" data-bact="edit">编辑</button>
-              <button type="button" class="fig-mini-btn" data-bact="copy" title="复制此段原文与修改要求">复制</button>
+              ${hasNote ? '<button type="button" class="fig-mini-btn" data-bact="copy" title="复制此段原文与修改要求">复制</button>' : ''}
               <button type="button" class="fig-mini-btn fig-mini-danger" data-bact="clear" title="直接删除此段落标签（不改 .md）">删除</button>
             </div>`;
           ['mousedown', 'click', 'dblclick'].forEach((ev) => bar.addEventListener(ev, (e) => e.stopPropagation()));
@@ -1591,6 +1606,17 @@
                 status: tag.status || 'todo', note: tag.note || '',
               }], targetFile);
               onCopyPrompt(promptTxt, 1);
+            } else if (btn.dataset.bact === 'done') {
+              openBlockTagIdx = -1;
+              if (onSaveBlockTag) {
+                const updated = await onSaveBlockTag({
+                  mdPath: targetFile, anchor: storedAnchor, status: 'done', note: (tag && tag.note) || '',
+                });
+                if (filePath !== targetFile) return;
+                if (updated && typeof updated === 'object') blockTagsByAnchor = updated;
+              }
+              refreshAllBlockTags();
+              schedulePaginate(40);
             } else if (btn.dataset.bact === 'clear') {
               openBlockTagIdx = -1;
               if (onSaveBlockTag) {
