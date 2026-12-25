@@ -1,0 +1,26 @@
+{
+  "id": "paper-pane",
+  "name": "PaperPane",
+  "version": "2.4.0",
+  "description": "Format-locked live paper editor & inline-diff review workbench for Markdown (.md), LaTeX (.tex), and native Word (.docx) in Alma's built-in Browser side pane.",
+  "author": {
+    "name": "flycloudW",
+    "url": "https://github.com/flycloudW/paper-pane"
+  },
+  "type": ["tool"],
+  "tags": [
+    "academic",
+    "writing",
+    "docx",
+    "latex",
+    "markdown",
+    "paper-editor",
+    "inline-diff"
+  ],
+  "repository": "https://github.com/yetone/alma-plugins",
+  "path": "plugins/paper-pane",
+  "homepage": "https://github.com/flycloudW/paper-pane",
+  "downloads": 0,
+  "rating": 0,
+  "featured": false
+}

@@ -30,4 +30,6 @@ jobs:
       - name: Build standalone VSIX
         run: npm run build:vsix
       - name: Run cross-platform composite test suite
-        run: npm run test:composite
+        run: |
+          npm run test:composite
+          npm run test:alma-plugin
