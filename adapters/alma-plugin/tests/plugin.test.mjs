@@ -272,19 +272,29 @@ test('standalone mock server: all 10 tools, schemas, validation, anti-orphan 409
   await mock.commands.get('paper-pane.openStatus')();
   assert.match(mock.notifications[0].message, /xelatex/);
 
-  // 2. open: workspace-relative path + listeners=0 includes token; listeners>0 hides token
+  // 2. open: first open in Alma session (even when another IDE has listeners=1) returns `alma iab goto` + token;
+  //    subsequent open with listeners>0 switches via SSE without token; open_new_tab=true re-issues open_command
+  srv.state.listeners = 1;
   const openFirst = await mock.tools.get('paperpane_open').execute({ file_path: 'ch1.md' });
   assert.equal(openFirst.ok, true);
   assert.equal(openFirst.file_path, resolve(fakeWorkspace, 'ch1.md'));
   assert.equal(openFirst.token_included_in_url, true);
   assert.equal(new URL(openFirst.url).searchParams.get('token'), srv.token);
+  assert.equal(openFirst.open_command, `alma iab goto "${openFirst.url}"`);
+  assert.match(openFirst.next_action, /alma iab goto/);
 
   srv.state.listeners = 2;
   const openLive = await mock.tools.get('paperpane_open').execute({ file_path: 'ch1.md' });
   assert.equal(openLive.ok, true);
   assert.equal(openLive.url, srv.url);
+  assert.equal(openLive.open_command, '');
   assert.equal(openLive.token_included_in_url, false);
   assert.equal(openLive.url.includes('token='), false);
+
+  const openReopen = await mock.tools.get('paperpane_open').execute({ file_path: 'ch1.md', open_new_tab: true });
+  assert.equal(openReopen.ok, true);
+  assert.equal(openReopen.token_included_in_url, true);
+  assert.equal(openReopen.open_command, `alma iab goto "${openReopen.url}"`);
 
   // 3. submit_proposal validation + list + reply + list_queue
   const badBodyIdx = await mock.tools.get('paperpane_submit_proposal').execute({

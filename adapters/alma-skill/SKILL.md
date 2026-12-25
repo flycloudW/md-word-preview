@@ -7,10 +7,11 @@ description: Turn Alma's built-in Browser side pane into PaperPane — a format-
 
 通过标准 `stdio MCP` 与 Alma 右侧内置 **Browser 侧栏**，把 PaperPane 论文编辑器直接嵌入 Alma：弥补通用文件预览对 `.docx` 只读、丢失原生 OMML 公式、缺少学校格式锁定与段内红绿 Diff 审阅的短板，并与 VS Code / Cursor / Codex / Antigravity 共享 `~/.md-word-preview` 数据目录。
 
-## 1. 在 Alma 右侧内置浏览器侧栏打开论文
-1. 确认已在 Alma **Settings → MCP** 注册 `md-word-preview`（命令 `node`，参数 `["<path-to-repo>/mcp/server.mjs"]`，环境变量 `MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW=1`）。
-2. 调用 MCP `open_in_preview(file_path)`，拿到带鉴权的本地 `url` 与当前已连接客户端数 `listeners`。
-3. 若 `listeners == 0` 或返回 `action == "server_ready_for_in_app_browser"`：在 Alma 右侧 `Artifacts → Browser` 标签页（或执行 `alma browser open "<url>"`）直接打开该 `url`；若侧栏已打开（`listeners >= 1`），前端已通过 SSE 自动切换，无需新开标签页。
+## 1. 在 Alma 右侧内置浏览器侧栏直接打开论文
+1. 优先调用插件工具 `paperpane_open(file_path)`（或 MCP `open_in_preview(file_path)`），获取带鉴权的回环 `url` 与精确命令 `open_command`。
+2. 若返回了非空 `open_command`（首次打开侧栏，或 `listeners == 0` / `open_new_tab: true`）：**立即通过 Bash 执行 `alma iab goto "<url>"`**，直接把 PaperPane 显示在 Alma 右侧内置浏览器侧栏（`Artifacts → Browser` / PiP 浮窗）。
+   - **切勿**使用 `alma browser`（那个会打开用户的外部 Chrome 而不是 Alma 右侧栏），也不要只把 URL 贴给用户让用户手动打开；
+   - 若同一 Alma 会话内侧栏已打开且 `listeners >= 1`，前端已通过 SSE 自动切换文件，无需重开；如果用户关掉了侧栏标签，传 `open_new_tab: true` 再执行 `alma iab goto "<url>"`。
 
 ## 2. 主对话默认走段内红绿 Diff 提案（不打断阅读与手改）
 当用户在 PaperPane 侧栏查看或修改 `.md` / `.tex` / `.docx` 并让 Alma 对话润色、精简或调整局部段落/插图时：

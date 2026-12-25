@@ -213,6 +213,7 @@ function wrapExecute(fn) {
 }
 
 function buildCoreTools(client, getBaseDir) {
+  let lastOpenedSessionKey = '';
   return [
     {
       id: 'paperpane_status',
@@ -239,13 +240,18 @@ function buildCoreTools(client, getBaseDir) {
     },
     {
       id: 'paperpane_open',
-      description: 'Open a local .md / .tex / .docx paper in PaperPane and return the authenticated loopback URL for Alma\'s built-in Browser side pane (Artifacts -> Browser).',
+      description: 'Open a local .md / .tex / .docx paper in PaperPane and return the exact `alma iab goto "<url>"` command to display it immediately in Alma\'s built-in sidebar browser (never use `alma browser` for external Chrome).',
       schema: {
         type: 'object',
         properties: {
           file_path: {
             type: 'string',
             description: 'Absolute or relative path to the local .md, .tex, or .docx paper.',
+          },
+          open_new_tab: {
+            type: 'boolean',
+            default: false,
+            description: 'Set true to force returning a fresh authenticated loopback URL and `alma iab goto` command (e.g., if the user closed the sidebar tab).',
           },
         },
         required: ['file_path'],
@@ -257,9 +263,13 @@ function buildCoreTools(client, getBaseDir) {
           body: { path: absPath, source: 'alma' },
         });
         const listeners = Number(data.listeners) || 0;
+        const sessionKey = `${instance.baseUrl}|${instance.bootId || ''}`;
+        const forceNewTab = params.open_new_tab === true;
+        const needOpenInSidebar = forceNewTab || listeners === 0 || lastOpenedSessionKey !== sessionKey;
         let url = instance.baseUrl;
         let tokenIncludedInUrl = false;
-        if (listeners === 0) {
+        let openCommand = '';
+        if (needOpenInSidebar) {
           const openUrl = new URL('/', instance.baseUrl);
           if (instance.token) {
             openUrl.searchParams.set('token', instance.token);
@@ -267,19 +277,23 @@ function buildCoreTools(client, getBaseDir) {
           }
           openUrl.searchParams.set('file', absPath);
           url = openUrl.toString();
+          openCommand = `alma iab goto "${url}"`;
+          lastOpenedSessionKey = sessionKey;
         }
-        const hint = listeners > 0
-          ? 'An active PaperPane browser pane already switched to this paper via SSE (no token query param needed).'
-          : 'Open the returned loopback "url" in Alma\'s built-in Browser side pane (Artifacts -> Browser) to edit and review inline diffs live.';
+        const nextAction = needOpenInSidebar
+          ? `Run this exact command via Bash right now to open PaperPane inside Alma's built-in sidebar browser: ${openCommand} (Do NOT use \`alma browser\`, which controls external Chrome, and do NOT merely print the URL to the user.)`
+          : 'PaperPane is already open in Alma\'s sidebar browser and switched to this file automatically via SSE (no token query param needed). If the sidebar browser tab was closed, call paperpane_open again with open_new_tab: true and run the returned open_command.';
         return {
           ok: true,
           file_path: absPath,
           url,
           base_url: instance.baseUrl,
+          open_command: openCommand,
           authenticated: Boolean(instance.token),
           token_included_in_url: tokenIncludedInUrl,
           listeners,
-          hint,
+          next_action: nextAction,
+          hint: nextAction,
         };
       }),
     },

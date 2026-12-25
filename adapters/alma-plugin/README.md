@@ -21,7 +21,7 @@ Turn Alma's built-in **Browser side pane** (`Artifacts -> Browser`) into a forma
 | Tool ID | Purpose |
 | :--- | :--- |
 | `paperpane_status` | Check server health, loopback URL, and local rendering capabilities (`Word`, `LibreOffice`, `XeLaTeX`, `Pandoc`, `Python`). |
-| `paperpane_open` | Open a `.md`, `.tex`, or `.docx` paper and return the authenticated loopback URL for Alma's Browser side pane. |
+| `paperpane_open` | Open a `.md`, `.tex`, or `.docx` paper and return the exact `alma iab goto "<url>"` command for Alma's built-in sidebar browser. |
 | `paperpane_list_queue` | Aggregate open paragraph tags, figure tags, and rejected proposal feedback into a single revision queue. |
 | `paperpane_submit_proposal` | Stage a non-destructive inline red-green diff (block) or side-by-side figure proposal without modifying the file on disk. |
 | `paperpane_list_proposals` | List proposals and feedback threads for a paper (optionally filtered by status). |
@@ -50,7 +50,7 @@ Turn Alma's built-in **Browser side pane** (`Artifacts -> Browser`) into a forma
 - Strictly rejects any non-loopback `paperPane.serverUrl` before issuing network requests, and disables HTTP redirects (`redirect: 'error'`) on all loopback probes and API calls.
 - Never terminates externally launched PaperPane servers on unload; only cleans up a child process spawned by this plugin.
 - Auth tokens are sent via `X-Sidecar-Token` and redacted (raw, URL-encoded, and `?token=` query forms) from error messages.
-- **`paperpane_open` loopback URL boundary**: When no browser pane is connected yet (`listeners === 0`), `paperpane_open` returns a local loopback URL containing `?file=...&token=...` solely so Alma's built-in Browser side pane (`Artifacts -> Browser`) can establish its initial authenticated session on `127.0.0.1`. Once a side pane is connected (`listeners > 0`), `paperpane_open` switches papers over SSE and returns the clean `baseUrl` without any `?token=` query parameter.
+- **`paperpane_open` loopback URL boundary**: On the first `paperpane_open` call in an Alma session (or when `listeners === 0` / `open_new_tab: true`), `paperpane_open` returns a loopback URL containing `?file=...&token=...` alongside the exact `alma iab goto "<url>"` command so Alma's built-in sidebar browser (`Artifacts -> Browser`) can authenticate immediately on `127.0.0.1` even when another IDE already has PaperPane open. Subsequent switches in the same Alma session with connected listeners update over SSE and return the clean `baseUrl` without any `?token=` query parameter.
 
 ## 简明中文说明
 

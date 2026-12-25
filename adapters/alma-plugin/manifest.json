@@ -33,7 +33,7 @@
       {
         "id": "paperpane_open",
         "name": "Open Paper",
-        "description": "Open a local .md / .tex / .docx paper in PaperPane and return the authenticated loopback URL for Alma's built-in Browser side pane (Artifacts -> Browser)."
+        "description": "Open a local .md / .tex / .docx paper in PaperPane and return the exact `alma iab goto` command to display it immediately in Alma's built-in sidebar browser."
       },
       {
         "id": "paperpane_list_queue",
