@@ -7,7 +7,7 @@
 
 [![Release](https://img.shields.io/github/v/release/flycloudW/paper-pane?color=2563eb)](https://github.com/flycloudW/paper-pane/releases)
 [![CI](https://github.com/flycloudW/paper-pane/actions/workflows/ci.yml/badge.svg)](https://github.com/flycloudW/paper-pane/actions/workflows/ci.yml)
-[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-crimson.svg)](./LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 [![Node.js >= 18.17](https://img.shields.io/badge/Node.js-%3E%3D18.17-339933.svg)](https://nodejs.org/)
 [![Cross-Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-blue.svg)](#跨平台依赖说明)
 
@@ -51,7 +51,7 @@
 
 ## 简体中文
 
-支持 **VS Code、Cursor、Windsurf、Trae、OpenAI Codex、Antigravity 与独立伴侣窗**，一套本地服务 + 同一份共享数据，在所有 IDE / Agent 中无缝并行编辑论文。
+支持 **VS Code、Cursor、Windsurf、Trae、OpenAI Codex、Antigravity、Alma 与独立伴侣窗**，一套本地服务 + 同一份共享数据，在所有 IDE / Agent 中无缝并行编辑论文。
 
 ### 核心特性（`v2.4.0`）
 - **全新 Modern Studio 极简双主题 UI & 交互式引导**：采用清冷瓷白 / 深空黑曜中性基调配单主色靛蓝，两层顶栏无缝收口、带框即开启的 Word 风格开关、去重合并的单卡段内审阅提案，彻底隔离宿主深色模式 CSS 变量冲突；首次启动自带交互式新手引导，点击顶栏 `?` 可随时重开。
@@ -76,6 +76,7 @@ paper-pane/ (package: md-word-preview)
 │   ├── vscode-ext/            # 1 个 .vsix 通吃 VS Code / Cursor / Windsurf / Trae
 │   ├── cli-app/               # 零 Electron 系统 Edge/Chrome --app 无边框伴侣窗
 │   ├── codex-skill/           # Codex 桌面端内置浏览器侧栏联动技能
+│   ├── alma-skill/            # Alma 原生 Skill-first + 内置 Browser 侧栏联动技能
 │   └── agy-plugin/            # Antigravity 原生右侧栏插件（内置 mcp_config.json + rules/AGENTS.md + 同步脚本）
 └── tests/                     # 跨三平台复合测试套件 + 无头浏览器 CDP 端到端回归
 ```
@@ -87,14 +88,15 @@ paper-pane/ (package: md-word-preview)
 ### 快速上手（按软件选对应薄壳）
 
 0. **最省事：复制下面这段话，让你的 AI 一键自动配置（推荐）**
-   直接发给您正在用的 AI Agent（Codex / Antigravity / Cursor / Windsurf / Trae），它会自动克隆、自检并按您当前的软件装好侧栏与 MCP：
+   直接发给您正在用的 AI Agent（Codex / Antigravity / Alma / Cursor / Windsurf / Trae），它会自动克隆、自检并按您当前的软件装好侧栏与 MCP：
    ```text
    请帮我把 https://github.com/flycloudW/paper-pane 克隆到本地合适目录，并根据我当前使用的 IDE / Agent 自动完成一站式配置：
    1. 检查 Node.js (>=18.17) 并运行 `npm run test:composite` 验证环境正常；
    2. 若我用 VS Code / Cursor / Windsurf / Trae：运行 `npm run build:vsix` 并安装生成的 `dist/md-word-preview-2.4.0.vsix`；
    3. 若我用 OpenAI Codex：在 `~/.codex/config.toml` 注册 `mcp/server.mjs`（加环境变量 `MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW=1`，使界面直接嵌在 Codex 内置浏览器侧栏）并复制 `adapters/codex-skill/SKILL.md` 到 `~/.codex/skills/md-word-preview/SKILL.md`；
    4. 若我用 Antigravity：运行 `node adapters/agy-plugin/sync-to-agy.mjs --apply` 一行安装原生右侧栏插件（已自动打包内置 MCP 服务、mcp_config.json 与 rules/AGENTS.md，无需手动额外配 MCP）；
-   5. 全部配好后给我验证结果，并告诉我怎么打开第一个 `.md` / `.tex` / `.docx` 文件。
+   5. 若我用 Alma：在 Alma Settings → MCP 注册 `mcp/server.mjs`（命令 `node`，环境变量 `MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW=1`），并将 `adapters/alma-skill/SKILL.md` 复制到项目的 `.alma/skills/md-word-preview/SKILL.md`，用右侧内置 Browser 侧栏打开预览；
+   6. 全部配好后给我验证结果，并告诉我怎么打开第一个 `.md` / `.tex` / `.docx` 文件。
    ```
 
 1. **VS Code / Cursor / Windsurf / Trae（单文件 `.vsix`）**：
@@ -128,7 +130,12 @@ paper-pane/ (package: md-word-preview)
    ```
    - 插件包已原生内置 `sidecars/word-preview/mcp`、`mcp_config.json`（自动配置 `NODE_USE_ENV_PROXY=0`）与 `rules/AGENTS.md`（段内提案优先协作规范），同步或解压后即可直接拥有侧栏 UI + 14 项 MCP 工具 + 协作规则。
 
-4. **独立无边框伴侣窗（任意终端）**：
+4. **Alma（原生 Skill-first + 右侧内置 Browser 侧栏 + MCP）**：
+   - 在 Alma **Settings → MCP** 添加 stdio 服务：`command: node`、`args: ["<path-to-repo>/mcp/server.mjs"]`，环境变量设 `MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW=1`；
+   - 将 `adapters/alma-skill/SKILL.md` 复制到工作区 `.alma/skills/md-word-preview/SKILL.md`（或全局 Skills 目录）；
+   - 对话中调用 `open_in_preview` 后直接在 Alma 右侧 `Artifacts → Browser` 侧栏打开本地地址，即可在 Alma 中原生无损直改 `.docx` / `.tex` / `.md` 与段内红绿 Diff 审阅。
+
+5. **独立无边框伴侣窗（任意终端）**：
    ```bash
    node adapters/cli-app/index.mjs path/to/chapter.md
    ```
@@ -139,13 +146,13 @@ paper-pane/ (package: md-word-preview)
 - 测试命令：`npm run test:check` · `npm run build:vsix` · `npm run test:composite` · `python tests/e2e_cdp.py`
 
 ### 开源许可
-采用 **[MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE)**（`LicenseRef-MITNC-1.0`）：允许全球独立开发者、学者与非排除机构自由使用、修改、分发和商用；明确排除 Anthropic, PBC 及其关联方与 Claude 系列模型/爬虫的任何授权。第三方离线公式库声明见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。
+采用 **[MIT License](./LICENSE)** 开源，欢迎自由使用、修改、二次分发与商用。第三方离线公式库声明见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。
 
 ---
 
 ## English
 
-A local-first **Markdown (`.md`), LaTeX (`.tex`), and Word (`.docx`)** live paper editor & AI review sidebar for **VS Code, Cursor, Windsurf, Trae, OpenAI Codex, Antigravity, and standalone terminals** — powered by one shared local server and one shared data directory (`~/.md-word-preview`).
+A local-first **Markdown (`.md`), LaTeX (`.tex`), and Word (`.docx`)** live paper editor & AI review sidebar for **VS Code, Cursor, Windsurf, Trae, OpenAI Codex, Antigravity, Alma, and standalone terminals** — powered by one shared local server and one shared data directory (`~/.md-word-preview`).
 
 ### Key Features (`v2.4.0`)
 - **Modern Studio Dual-Theme UI & Interactive Onboarding**: Crisp porcelain-light and deep-obsidian-dark neutral palettes anchored by a single indigo accent, seamless two-tier header, Word-style bordered active toggles, deduplicated single-card inline review proposals, full isolation from host IDE dark-mode CSS variable conflicts, and an interactive first-run onboarding tour (re-openable anytime via `?` in the header).
@@ -163,14 +170,15 @@ A local-first **Markdown (`.md`), LaTeX (`.tex`), and Word (`.docx`)** live pape
 ### Quick Start
 
 0. **Easiest Way: One-Prompt Setup by Your AI Agent (Recommended)**
-   Paste this prompt into your AI Agent (Codex / Antigravity / Cursor / Windsurf / Trae) to clone, verify, and install the right adapter + MCP automatically:
+   Paste this prompt into your AI Agent (Codex / Antigravity / Alma / Cursor / Windsurf / Trae) to clone, verify, and install the right adapter + MCP automatically:
    ```text
    Clone https://github.com/flycloudW/paper-pane to a clean local folder and configure it automatically for my current IDE / Agent:
    1. Verify Node.js (>=18.17) and run `npm run test:composite` to confirm the environment works;
    2. If I'm using VS Code / Cursor / Windsurf / Trae: run `npm run build:vsix` and install the generated `dist/md-word-preview-2.4.0.vsix`;
    3. If I'm using OpenAI Codex: register `mcp/server.mjs` in `~/.codex/config.toml` (with `MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW=1` so it opens inside Codex's built-in browser sidebar) and copy `adapters/codex-skill/SKILL.md` to `~/.codex/skills/md-word-preview/SKILL.md`;
    4. If I'm using Antigravity: run `node adapters/agy-plugin/sync-to-agy.mjs --apply` to install the native side-pane plugin (includes bundled MCP server, mcp_config.json, and rules/AGENTS.md out of the box);
-   5. Verify the setup and tell me how to open my first `.md` / `.tex` / `.docx` file.
+   5. If I'm using Alma: register `mcp/server.mjs` in Alma Settings → MCP (`node`, with `MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW=1`), copy `adapters/alma-skill/SKILL.md` to `.alma/skills/md-word-preview/SKILL.md`, and open the preview URL inside Alma's built-in Browser side pane;
+   6. Verify the setup and tell me how to open my first `.md` / `.tex` / `.docx` file.
    ```
 
 1. **VS Code / Cursor / Windsurf / Trae (`.vsix`)**:
@@ -184,11 +192,12 @@ A local-first **Markdown (`.md`), LaTeX (`.tex`), and Word (`.docx`)** live pape
    Register `mcp/server.mjs` in `~/.codex/config.toml` with `MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW = "1"` (see config snippet above) and optionally copy `adapters/codex-skill/SKILL.md` to `~/.codex/skills/md-word-preview/SKILL.md`, or run `node core/server.mjs --port 3789` and open `http://127.0.0.1:3789` in Codex's right-side Browser pane.
 3. **Antigravity (Native Side-Pane Plugin with Bundled MCP & Rules)**:
    Unzip `md-word-preview-agy-plugin.zip` into `~/.gemini/config/plugins/` or run `node adapters/agy-plugin/sync-to-agy.mjs --apply`. The bundle natively ships `sidecars/word-preview/mcp`, `mcp_config.json` (`NODE_USE_ENV_PROXY=0`), and `rules/AGENTS.md`, enabling the sidebar UI, 14 MCP tools, and inline-proposal workflow out of the box.
-4. **Standalone Frameless Companion**: `node adapters/cli-app/index.mjs path/to/chapter.md`
+4. **Alma (Native Skill-First + Built-in Browser Side Pane + MCP)**: Register `mcp/server.mjs` in Alma **Settings → MCP** with `MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW = "1"`, copy `adapters/alma-skill/SKILL.md` into `.alma/skills/md-word-preview/SKILL.md`, and open PaperPane right inside Alma's `Artifacts → Browser` side pane for live `.docx` / `.tex` / `.md` editing and inline diff review.
+5. **Standalone Frameless Companion**: `node adapters/cli-app/index.mjs path/to/chapter.md`
 
 ### Testing & Environment
 - Env vars: `MD_WORD_PREVIEW_DATA_DIR`, `MD_WORD_PREVIEW_PYTHON`, `MD_WORD_PREVIEW_RENDER_BACKEND` (`auto`/`word`/`libreoffice`), `MD_WORD_PREVIEW_SOFFICE`, `MD_WORD_PREVIEW_TEX_ENGINE` (`auto`/`xelatex`/`pdflatex`/`pandoc`).
 - Tests: `npm run test:check` · `npm run build:vsix` · `npm run test:composite` · `python tests/e2e_cdp.py`.
 
 ### License
-Licensed under **[MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE)** (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`). Free for everyone except Anthropic, PBC, its affiliates, and Claude models/crawlers. See [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for bundled offline Temml & KaTeX notices.
+Licensed under the **[MIT License](./LICENSE)**. Free for personal, academic, and commercial use. See [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for bundled offline Temml & KaTeX notices.
