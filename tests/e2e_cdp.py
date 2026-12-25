@@ -941,6 +941,55 @@ def verify_rendered_proposal_and_tag_math(cdp, work_dir: Path, base_url: str):
     raw_txt = cdp.eval("document.querySelector('.prop-review-card .prop-diff-box').textContent")
     assert "$X(\\omega, t)$" in raw_txt and "$X^{**}$" in raw_txt, raw_txt
 
+    # 2b. Stage N: inline tweak-before-accept with live preview + Alt+J keyboard stepping
+    cdp.eval("document.querySelector('.prop-review-card .prop-btn-tweak').click()")
+    wait_for(cdp, "Boolean(document.querySelector('.prop-review-card .prop-tweak-ta')) && document.querySelectorAll('.prop-review-card .prop-tweak-preview math').length >= 4")
+    tweaked_p = "频谱函数 $X(\\omega, t)$ 经作者微调后与核函数 $h(t)$ 共同决定**滤波响应**。"
+    cdp.eval(f"""(() => {{
+      const ta = document.querySelector('.prop-review-card .prop-tweak-ta');
+      ta.value = {json.dumps(tweaked_p)};
+      ta.dispatchEvent(new Event('input', {{ bubbles: true }}));
+    }})()""")
+    wait_for(cdp, "document.querySelector('.prop-review-card .prop-tweak-preview-body').textContent.includes('经作者微调后')")
+    cdp.shot(SHOT_DIR / "13_proposal_tweak_preview.png")
+    cdp.eval("document.querySelector('.prop-review-card .prop-tweak-box .prop-btn-accept').click()")
+    wait_for(cdp, "document.querySelectorAll('.prop-review-card').length === 0 && document.getElementById('paperSheet').textContent.includes('经作者微调后')")
+    assert "经作者微调后" in md_file.read_text(encoding="utf-8"), "Disk .md missing tweaked text"
+
+    # Keyboard stepping Alt+J jumps across pending proposals cleanly
+    md_step = work_dir / "kbd_step_test.md"
+    md_step.write_text("# 键盘批审\n\n第一段待审内容。\n\n第二段待审内容。\n", encoding="utf-8")
+    cdp.eval(f"""(() => {{
+      const bar = document.getElementById('pathInputBar');
+      if (bar.classList.contains('hidden')) document.getElementById('btnTogglePathEdit').click();
+      document.getElementById('filePathInput').value = {json.dumps(str(md_step))};
+      document.getElementById('btnOpenPath').click();
+    }})()""")
+    wait_for(cdp, "document.getElementById('fileNameLabel').textContent === 'kbd_step_test.md'")
+    for bt, pt in [("第一段待审内容。", "第一段改后内容。"), ("第二段待审内容。", "第二段改后内容。")]:
+        req = urllib.request.Request(
+            f"{base_url}/api/proposals/submit",
+            data=json.dumps({"mdPath": str(md_step), "targetKind": "block", "baseText": bt, "proposedText": pt, "workerLabel": "主对话"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"}, method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            assert json.loads(resp.read().decode("utf-8"))["ok"]
+    wait_for(cdp, "document.querySelectorAll('.prop-review-card').length === 2 && document.getElementById('reviewStepper').textContent.includes('1/2')")
+    # Negative check: Alt+J inside .prop-tweak-ta MUST NOT step away
+    cdp.eval("""(() => {
+      document.querySelector('.prop-review-card .prop-btn-tweak').click();
+      const ta = document.querySelector('.prop-review-card .prop-tweak-ta');
+      ta.focus();
+      ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', code: 'KeyJ', altKey: true, bubbles: true }));
+    })()""")
+    assert cdp.eval("document.getElementById('reviewStepper').textContent.includes('1/2')"), "Alt+J must not fire inside tweak textarea"
+    cdp.eval("document.querySelector('.prop-review-card .prop-tweak-box .prop-btn:not(.prop-btn-accept)').click()")
+    # Positive check: Alt+J -> 2/2, Alt+K -> 1/2
+    cdp.eval("document.activeElement && document.activeElement.blur(); document.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', code: 'KeyJ', altKey: true, bubbles: true }))")
+    wait_for(cdp, "document.getElementById('reviewStepper').textContent.includes('2/2')")
+    cdp.eval("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', code: 'KeyK', altKey: true, bubbles: true }))")
+    wait_for(cdp, "document.getElementById('reviewStepper').textContent.includes('1/2')")
+
     # 3. Blocker 1 regression: .tex preview blocks \url{javascript\label{x}:alert(1)}
     tex_file = work_dir / "render_prop_sec.tex"
     tex_base = "Baseline Fourier signal $f(t)$ analysis."

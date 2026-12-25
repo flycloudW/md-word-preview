@@ -1732,6 +1732,54 @@ async function testProposalSupersedeDismissAndClearStale(root) {
     assert.equal(dcI4.clearedCount === 0 && dcI4.remainingPending === 1, true, `I4 failed: ${JSON.stringify(dcI4)}`);
     const figsAfterI4 = await (await fetch(`${srv.url}/api/figure-tags?file=${encodeURIComponent(texFig)}`, { headers: hdr })).json();
     assert.equal(figsAfterI4.items.some((x) => x.status === 'review'), true, 'I4: search-dir figure review tag must survive clear_orphan_tags=true');
+
+    // 6. Stage N: accept with overrideText (tweak-before-accept) + validation guards (.md & .docx)
+    const badEmpty = await fetch(`${srv.url}/api/proposals/accept`, {
+      method: 'POST', headers: hdr, body: JSON.stringify({ id: pFigNew.proposal.id, overrideText: 'bad on fig' }),
+    });
+    assert.equal(badEmpty.status, 400, 'overrideText on figure proposal must be rejected');
+
+    const pTwkMd = await callMcp('submit_revision_proposal', {
+      file_path: mdPath, target_kind: 'block', base_text: '段落B保持原文不变。',
+      proposed_text: '段落B人工智能建议稿。', rationale: '待微调', worker_label: '主对话',
+    });
+    for (const badOv of ['', '   ', 'bad\0nul', 12345, null]) {
+      const br = await fetch(`${srv.url}/api/proposals/accept`, {
+        method: 'POST', headers: hdr, body: JSON.stringify({ id: pTwkMd.proposal.id, overrideText: badOv }),
+      });
+      assert.equal(br.status, 400, `Invalid overrideText ${JSON.stringify(badOv)} must return 400`);
+    }
+    const bigRes = await fetch(`${srv.url}/api/proposals/accept`, {
+      method: 'POST', headers: hdr, body: JSON.stringify({ id: pTwkMd.proposal.id, overrideText: '字'.repeat(70000) }),
+    });
+    assert.equal(bigRes.status, 413, 'Oversized UTF-8 overrideText (>200KB) must return 413');
+    const okTwkMd = await (await fetch(`${srv.url}/api/proposals/accept`, {
+      method: 'POST', headers: hdr, body: JSON.stringify({ id: pTwkMd.proposal.id, overrideText: '段落B作者微调定稿。\r\n' }),
+    })).json();
+    assert.equal(okTwkMd.ok && okTwkMd.proposal.tweaked === true && okTwkMd.proposal.acceptedText === '段落B作者微调定稿。\n', true, JSON.stringify(okTwkMd));
+    assert.equal(readFileSync(mdPath, 'utf8').includes('段落B作者微调定稿。'), true, 'Disk .md must reflect tweaked text');
+
+    const okTwkTex = await (await fetch(`${srv.url}/api/proposals/accept`, {
+      method: 'POST', headers: hdr, body: JSON.stringify({ id: pTexFrag.proposal.id, overrideText: 'Author tweaked TeX fragment.' }),
+    })).json();
+    assert.equal(okTwkTex.ok && okTwkTex.proposal.tweaked === true, true, JSON.stringify(okTwkTex));
+    assert.equal(readFileSync(texFrag, 'utf8').includes('Author tweaked TeX fragment.'), true, 'Disk .tex must reflect tweaked text');
+
+    if (py.ok) {
+      const docxPath = join(workDir, 'stale_doc.docx');
+      const dBefore = await callMcp('read_docx_blocks', { file_path: docxPath });
+      const b0Cur = dBefore.blocks[0];
+      const pTwkDocx = await callMcp('submit_revision_proposal', {
+        file_path: docxPath, target_kind: 'block', body_index: b0Cur.bodyIndex,
+        base_text: b0Cur.raw, proposed_text: '甲段建议版 ⟦公式1⟧', rationale: '待微调Word', worker_label: '主对话',
+      });
+      const okTwkDocx = await (await fetch(`${srv.url}/api/proposals/accept`, {
+        method: 'POST', headers: hdr, body: JSON.stringify({ id: pTwkDocx.proposal.id, overrideText: '甲段手动微调版 ⟦公式1⟧' }),
+      })).json();
+      assert.equal(okTwkDocx.ok && okTwkDocx.proposal.tweaked === true, true, JSON.stringify(okTwkDocx));
+      const dAfter = await callMcp('read_docx_blocks', { file_path: docxPath });
+      assert.equal(dAfter.blocks[0].raw.includes('甲段手动微调版 ⟦公式1⟧'), true, JSON.stringify(dAfter.blocks[0]));
+    }
   } finally {
     await srv.close();
   }

@@ -290,7 +290,7 @@
       btnPrev.type = 'button';
       btnPrev.className = 'prop-step-btn';
       btnPrev.dataset.step = '-1';
-      btnPrev.title = '上一条待验收提案';
+      btnPrev.title = '上一条待验收提案 (Alt+K)';
       btnPrev.textContent = '↑';
       btnPrev.onclick = (e) => {
         e.stopPropagation();
@@ -300,7 +300,7 @@
       btnNext.type = 'button';
       btnNext.className = 'prop-step-btn';
       btnNext.dataset.step = '1';
-      btnNext.title = '下一条待验收提案';
+      btnNext.title = '下一条待验收提案 (Alt+J)';
       btnNext.textContent = '↓';
       btnNext.onclick = (e) => {
         e.stopPropagation();
@@ -389,69 +389,211 @@
     const acts = document.createElement('div');
     acts.className = 'prop-acts';
     let rejectBox = null;
+    let tweakBox = null;
+    let cardBusy = false;
+    let tweakTaEl = null;
+    let btnSaveTweakEl = null;
+    let btnTweakEl = null;
+    let rejectSendAutoEl = null;
+    let rejectSendOnlyEl = null;
+    let rejectTaEl = null;
+    let btnAccEl = null;
+    let btnDisEl = null;
+    let btnRejEl = null;
+
+    const setCardBusy = (busy) => {
+      cardBusy = Boolean(busy);
+      if (btnAccEl) btnAccEl.disabled = cardBusy;
+      if (btnTweakEl) btnTweakEl.disabled = cardBusy;
+      if (btnDisEl) btnDisEl.disabled = cardBusy;
+      if (btnRejEl) btnRejEl.disabled = cardBusy;
+      if (btnSaveTweakEl) btnSaveTweakEl.disabled = cardBusy || !tweakTaEl || !tweakTaEl.value.trim();
+      if (tweakTaEl) tweakTaEl.readOnly = cardBusy;
+      if (rejectSendAutoEl) rejectSendAutoEl.disabled = cardBusy;
+      if (rejectSendOnlyEl) rejectSendOnlyEl.disabled = cardBusy;
+      if (rejectTaEl) rejectTaEl.readOnly = cardBusy;
+    };
 
     if (prop.status === 'pending_review') {
       const btnAcc = document.createElement('button');
+      btnAccEl = btnAcc;
       btnAcc.type = 'button';
       btnAcc.className = 'prop-btn prop-btn-accept';
       btnAcc.textContent = '✓ 采纳修改';
       btnAcc.onclick = async () => {
-        btnAcc.disabled = true;
+        if (cardBusy) return;
+        setCardBusy(true);
         btnAcc.textContent = '采纳中…';
-        try { if (opts.onAccept) await opts.onAccept(prop); } finally { btnAcc.disabled = false; btnAcc.textContent = '✓ 采纳修改'; }
+        try { if (opts.onAccept) await opts.onAccept(prop); }
+        finally { btnAcc.textContent = '✓ 采纳修改'; setCardBusy(false); }
       };
       acts.appendChild(btnAcc);
 
+      if (prop.targetKind !== 'figure') {
+        const btnTweak = document.createElement('button');
+        btnTweakEl = btnTweak;
+        btnTweak.type = 'button';
+        btnTweak.className = 'prop-btn prop-btn-tweak';
+        btnTweak.textContent = '微调';
+        btnTweak.title = '先手动微调几字再直接采纳落盘（不重新调用 AI）';
+        btnTweak.onclick = () => {
+          if (cardBusy) return;
+          if (rejectBox) rejectBox.classList.add('hidden');
+          if (tweakBox) {
+            const willOpen = tweakBox.classList.contains('hidden');
+            tweakBox.classList.toggle('hidden');
+            if (willOpen && tweakTaEl) tweakTaEl.focus();
+            if (typeof opts.onViewChange === 'function') opts.onViewChange(willOpen ? 'tweak' : activeViewMode);
+            return;
+          }
+          tweakBox = document.createElement('div');
+          tweakBox.className = 'prop-tweak-box';
+          const ta = document.createElement('textarea');
+          tweakTaEl = ta;
+          ta.className = 'prop-tweak-ta';
+          ta.spellcheck = false;
+          ta.value = prop.proposedText || '';
+          ta.placeholder = '在此直接微调拟落盘文本（Ctrl+Enter 采纳，Esc 取消）…';
+          const pvWrap = document.createElement('div');
+          pvWrap.className = 'prop-tweak-preview hidden';
+          const pvLbl = document.createElement('div');
+          pvLbl.className = 'prop-tweak-preview-label';
+          pvLbl.textContent = '微调实时预览 · Ctrl+Enter 直接采纳';
+          const pvBody = document.createElement('div');
+          pvBody.className = 'prop-tweak-preview-body';
+          pvWrap.appendChild(pvLbl);
+          pvWrap.appendChild(pvBody);
+          const row = document.createElement('div');
+          row.className = 'prop-acts';
+          const btnSaveTweak = document.createElement('button');
+          btnSaveTweakEl = btnSaveTweak;
+          btnSaveTweak.type = 'button';
+          btnSaveTweak.className = 'prop-btn prop-btn-accept';
+          btnSaveTweak.textContent = '✓ 采纳微调版';
+          const syncTweakUi = () => {
+            ta.style.height = 'auto';
+            ta.style.height = `${Math.max(54, Math.min(240, ta.scrollHeight + 4))}px`;
+            const val = ta.value;
+            btnSaveTweak.disabled = cardBusy || !val.trim();
+            if (renderPreviewFn || renderDiffSeg) {
+              pvWrap.classList.remove('hidden');
+              pvBody.innerHTML = renderPreviewFn ? renderPreviewFn(val) : renderDiffSeg(val);
+            }
+          };
+          ta.addEventListener('input', syncTweakUi);
+          ta.addEventListener('keydown', (ev) => {
+            if (ev.isComposing || ev.keyCode === 229) return;
+            if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && ev.key === 'Enter') {
+              ev.preventDefault();
+              ev.stopPropagation();
+              if (!cardBusy && !btnSaveTweak.disabled) btnSaveTweak.click();
+            } else if (ev.key === 'Escape') {
+              ev.preventDefault();
+              ev.stopPropagation();
+              if (!cardBusy) {
+                tweakBox.classList.add('hidden');
+                if (typeof opts.onViewChange === 'function') opts.onViewChange(activeViewMode);
+              }
+            }
+          });
+          btnSaveTweak.onclick = async () => {
+            const val = ta.value;
+            if (cardBusy || !val.trim()) return;
+            setCardBusy(true);
+            btnSaveTweak.textContent = '采纳中…';
+            try {
+              const normVal = val.replace(/\r\n?/g, '\n');
+              const normProp = String(prop.proposedText || '').replace(/\r\n?/g, '\n');
+              const overrideVal = normVal === normProp ? undefined : val;
+              if (opts.onAccept) await opts.onAccept(prop, overrideVal);
+            } finally {
+              btnSaveTweak.textContent = '✓ 采纳微调版';
+              setCardBusy(false);
+            }
+          };
+          const btnCancelTweak = document.createElement('button');
+          btnCancelTweak.type = 'button';
+          btnCancelTweak.className = 'prop-btn';
+          btnCancelTweak.textContent = '取消';
+          btnCancelTweak.onclick = () => {
+            if (cardBusy) return;
+            tweakBox.classList.add('hidden');
+            if (typeof opts.onViewChange === 'function') opts.onViewChange(activeViewMode);
+          };
+          row.appendChild(btnSaveTweak);
+          row.appendChild(btnCancelTweak);
+          tweakBox.appendChild(ta);
+          tweakBox.appendChild(pvWrap);
+          tweakBox.appendChild(row);
+          card.appendChild(tweakBox);
+          syncTweakUi();
+          ta.focus();
+          if (typeof opts.onViewChange === 'function') opts.onViewChange('tweak');
+        };
+        acts.appendChild(btnTweak);
+      }
+
       const btnDis = document.createElement('button');
+      btnDisEl = btnDis;
       btnDis.type = 'button';
       btnDis.className = 'prop-btn prop-btn-dismiss';
       btnDis.textContent = '不修改';
       btnDis.title = '放弃这条提案，保持原文不变';
       btnDis.onclick = async () => {
-        btnDis.disabled = true;
+        if (cardBusy) return;
+        setCardBusy(true);
         btnDis.textContent = '处理中…';
         try { if (opts.onDismiss) await opts.onDismiss(prop); }
-        finally { btnDis.disabled = false; btnDis.textContent = '不修改'; }
+        finally { btnDis.textContent = '不修改'; setCardBusy(false); }
       };
       acts.appendChild(btnDis);
 
       const btnRej = document.createElement('button');
+      btnRejEl = btnRej;
       btnRej.type = 'button';
       btnRej.className = 'prop-btn prop-btn-reject';
       btnRej.textContent = '打回重改';
       btnRej.onclick = () => {
+        if (cardBusy) return;
+        if (tweakBox && !tweakBox.classList.contains('hidden')) {
+          tweakBox.classList.add('hidden');
+          if (typeof opts.onViewChange === 'function') opts.onViewChange(activeViewMode);
+        }
         if (rejectBox) { rejectBox.classList.toggle('hidden'); return; }
         rejectBox = document.createElement('div');
         rejectBox.className = 'prop-reject-box';
         const ta = document.createElement('textarea');
+        rejectTaEl = ta;
         ta.placeholder = '写下具体退回意见（如：保留原公式符号，只精简后半句表达）…';
         const row = document.createElement('div');
         row.className = 'prop-acts';
         const sendAuto = document.createElement('button');
+        rejectSendAutoEl = sendAuto;
         sendAuto.type = 'button';
         sendAuto.className = 'prop-btn prop-btn-accept';
         sendAuto.textContent = '⚡ 打回并自动重派';
         sendAuto.onclick = async () => {
-          sendAuto.disabled = true;
-          sendOnly.disabled = true;
+          if (cardBusy) return;
+          setCardBusy(true);
           try { if (opts.onReject) await opts.onReject(prop, ta.value.trim(), true); }
-          finally { sendAuto.disabled = false; sendOnly.disabled = false; }
+          finally { setCardBusy(false); }
         };
         const sendOnly = document.createElement('button');
+        rejectSendOnlyEl = sendOnly;
         sendOnly.type = 'button';
         sendOnly.className = 'prop-btn prop-btn-reject';
         sendOnly.textContent = '仅记录打回';
         sendOnly.onclick = async () => {
-          sendAuto.disabled = true;
-          sendOnly.disabled = true;
+          if (cardBusy) return;
+          setCardBusy(true);
           try { if (opts.onReject) await opts.onReject(prop, ta.value.trim(), false); }
-          finally { sendAuto.disabled = false; sendOnly.disabled = false; }
+          finally { setCardBusy(false); }
         };
         const cancel = document.createElement('button');
         cancel.type = 'button';
         cancel.className = 'prop-btn';
         cancel.textContent = '取消';
-        cancel.onclick = () => rejectBox.classList.add('hidden');
+        cancel.onclick = () => { if (!cardBusy) rejectBox.classList.add('hidden'); };
         row.appendChild(sendAuto);
         row.appendChild(sendOnly);
         row.appendChild(cancel);
@@ -990,8 +1132,8 @@
       if (!stepperEl.querySelector('.rr-step-label')) {
         stepperEl.innerHTML = `
           <button type="button" class="rr-step-label" title="定位当前待验收提案">${cur + 1}/${n}</button>
-          <button type="button" class="rr-step-btn" data-step="-1" title="上一条待验收提案 (↑)">↑</button>
-          <button type="button" class="rr-step-btn" data-step="1" title="下一条待验收提案 (↓)">↓</button>`;
+          <button type="button" class="rr-step-btn" data-step="-1" title="上一条待验收提案 (Alt+K)">↑</button>
+          <button type="button" class="rr-step-btn" data-step="1" title="下一条待验收提案 (Alt+J)">↓</button>`;
         stepperEl.onclick = (e) => {
           e.stopPropagation();
           const btn = e.target.closest('.rr-step-btn');
@@ -1348,8 +1490,46 @@
       if (tEl && tEl.closest && tEl.closest('#btnReviewQueue, .pb-review-pill')) return;
       closePopover();
     };
+    const isEditableTarget = (el) => {
+      const t = toTargetEl(el);
+      if (!t) return false;
+      const tag = String(t.tagName || '').toUpperCase();
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+      if (t.isContentEditable) return true;
+      return Boolean(t.closest && t.closest('.block-editor-box, .prop-tweak-box, .prop-reject-box, .fig-tag-editor, .bm-note-editor'));
+    };
+    const hasOpenModalOverlay = () => Boolean(
+      document.querySelector && document.querySelector(
+        '.modal:not(.hidden), .onb-modal:not(.hidden), #outlineCrumbMenu:not(.hidden), #agentModelPopover:not(.hidden), #moreMenuPopover:not(.hidden), #dropOverlay:not(.hidden)',
+      ),
+    );
     const onDocKeydown = (e) => {
-      if (e.key === 'Escape' && (popoverPinned || hoverOpen)) closePopover();
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape' && (popoverPinned || hoverOpen)) {
+        closePopover();
+        return;
+      }
+      if (!cachedPending.length || isEditableTarget(e.target) || hasOpenModalOverlay() || !isPaperSheetActiveAndMounted()) return;
+      const k = String(e.key || '');
+      const kLow = k.toLowerCase();
+      const code = String(e.code || '');
+      if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+        if (kLow === 'j' || code === 'KeyJ') {
+          if (jumpRelative(1)) e.preventDefault();
+          return;
+        }
+        if (kLow === 'k' || code === 'KeyK') {
+          if (jumpRelative(-1)) e.preventDefault();
+          return;
+        }
+      }
+      if ((popoverPinned || hoverOpen) && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+        if (kLow === 'j') {
+          if (jumpRelative(1)) e.preventDefault();
+        } else if (kLow === 'k') {
+          if (jumpRelative(-1)) e.preventDefault();
+        }
+      }
     };
     const onProposalStep = (e) => {
       const det = (e && e.detail) || {};

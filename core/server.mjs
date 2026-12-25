@@ -349,10 +349,30 @@ export async function startServer(options = {}) {
     bridge.paths.bookmarksPath,
   );
 
-  async function applySingleProposal(proposalId) {
+  async function applySingleProposal(proposalId, { overrideText } = {}) {
     const initialProp = getProposalById(bridge.paths.proposalsPath, proposalId);
     if (initialProp.status !== 'pending_review') {
       throw Object.assign(new Error(`该提案状态为 ${initialProp.status}，不可重复采纳`), { statusCode: 400 });
+    }
+    const hasOverride = overrideText !== undefined;
+    let effectiveOverride = '';
+    if (hasOverride) {
+      if (typeof overrideText !== 'string') {
+        throw Object.assign(new Error('overrideText 必须为字符串'), { statusCode: 400 });
+      }
+      if (initialProp.targetKind === 'figure') {
+        throw Object.assign(new Error('图片提案不支持文本微调覆写'), { statusCode: 400 });
+      }
+      if (overrideText.includes('\0')) {
+        throw Object.assign(new Error('微调文本不可包含空字节'), { statusCode: 400 });
+      }
+      if (!overrideText.trim()) {
+        throw Object.assign(new Error('微调文本不能为空'), { statusCode: 400 });
+      }
+      if (Buffer.byteLength(overrideText, 'utf8') > 200 * 1024) {
+        throw Object.assign(new Error('微调文本长度超出 200KB 上限'), { statusCode: 413 });
+      }
+      effectiveOverride = overrideText.replace(/\r\n?/g, '\n');
     }
     const abs = assertUserDocPath(initialProp.mdPath);
     if (!existsSync(abs)) throw Object.assign(new Error(`目标文档不存在: ${abs}`), { statusCode: 404 });
@@ -362,6 +382,10 @@ export async function startServer(options = {}) {
       if (prop.status !== 'pending_review') {
         throw Object.assign(new Error(`该提案状态已变更为 ${prop.status}，不可重复采纳`), { statusCode: 409, conflict: true });
       }
+      const nextBodyText = hasOverride ? effectiveOverride : prop.proposedText;
+      const acceptExtra = hasOverride
+        ? { acceptedAt: new Date().toISOString(), acceptedText: nextBodyText, tweaked: true }
+        : { acceptedAt: new Date().toISOString() };
       if (prop.targetKind === 'figure') {
         if (isDocxPath(abs)) {
           throw Object.assign(new Error('Word 内嵌图暂不支持直接二进制替换，请先保存候选图并在 Word 中替换'), { statusCode: 400 });
@@ -429,13 +453,13 @@ export async function startServer(options = {}) {
         const prevBuf = readFileSync(abs);
         const prevHash = sha1Hex(prevBuf);
         history.createSnapshot(abs, {
-          source: 'pre_ai', note: `采纳提案 ${prop.id} 前自动备份`, rawBuffer: prevBuf, textMirror: parsed.plainText || '',
+          source: 'pre_ai', note: `采纳提案 ${prop.id}${hasOverride ? '（微调版）' : ''} 前自动备份`, rawBuffer: prevBuf, textMirror: parsed.plainText || '',
         });
         const presets = bridge.listPresets();
         const preset = presets.find((x) => x.id === bridge.loadState().lastPresetId) || presets[0];
         const patched = await bridge.runPython('docx_bridge.py', ['patch', abs], JSON.stringify({
           expectedHash: prevHash, op: 'update', bodyIndex: targetBlk.bodyIndex,
-          text: prop.proposedText, role: prop.role || targetBlk.role || '', spec: preset, enforceSpec: Boolean(prop.role),
+          text: nextBodyText, role: prop.role || targetBlk.role || '', spec: preset, enforceSpec: Boolean(prop.role),
         }));
         if (patched && patched.conflict) throw Object.assign(new Error(patched.error || '并发冲突'), { statusCode: 409, conflict: true });
         const nextBuf = readFileSync(abs);
@@ -448,7 +472,7 @@ export async function startServer(options = {}) {
             });
           } catch {}
         }
-        const updated = markProposalStatus(bridge.paths.proposalsPath, bridge.paths.stagedAssetsDir, prop.id, 'accepted', { acceptedAt: new Date().toISOString() });
+        const updated = markProposalStatus(bridge.paths.proposalsPath, bridge.paths.stagedAssetsDir, prop.id, 'accepted', acceptExtra);
         const hc = history.getHistoryCount(abs);
         const hs = history.getHistoryStamp(abs);
         const ts = currentTagsStamp();
@@ -464,9 +488,9 @@ export async function startServer(options = {}) {
       }
 
       const prevText = readFileSync(abs, 'utf8');
-      const spliced = locateAndSpliceTextBlock(prevText, { anchor: prop.anchor, baseText: prop.baseText, proposedText: prop.proposedText });
+      const spliced = locateAndSpliceTextBlock(prevText, { anchor: prop.anchor, baseText: prop.baseText, proposedText: nextBodyText });
       if (!spliced.ok) throw Object.assign(new Error(spliced.error), { statusCode: 409, conflict: true });
-      history.createSnapshot(abs, { source: 'pre_ai', note: `采纳提案 ${prop.id} 前自动备份` });
+      history.createSnapshot(abs, { source: 'pre_ai', note: `采纳提案 ${prop.id}${hasOverride ? '（微调版）' : ''} 前自动备份` });
       atomicWriteFileSync(abs, spliced.nextText, 'utf8');
       const nextHash = sha1Hex(spliced.nextText);
       history.onUserSave(abs, prevText, spliced.nextText, nextHash, { source: 'ai_edit' });
@@ -478,7 +502,7 @@ export async function startServer(options = {}) {
           });
         } catch {}
       }
-      const updated = markProposalStatus(bridge.paths.proposalsPath, bridge.paths.stagedAssetsDir, prop.id, 'accepted', { acceptedAt: new Date().toISOString() });
+      const updated = markProposalStatus(bridge.paths.proposalsPath, bridge.paths.stagedAssetsDir, prop.id, 'accepted', acceptExtra);
       const hc = history.getHistoryCount(abs);
       const hs = history.getHistoryStamp(abs);
       const ts = currentTagsStamp();
@@ -1187,7 +1211,9 @@ export async function startServer(options = {}) {
 
     if (method === 'POST' && p === '/api/proposals/accept') {
       const body = await readJson(req);
-      const out = await applySingleProposal(body && body.id);
+      const out = await applySingleProposal(body && body.id, {
+        overrideText: body && Object.prototype.hasOwnProperty.call(body, 'overrideText') ? body.overrideText : undefined,
+      });
       return sendJson(res, 200, out);
     }
 

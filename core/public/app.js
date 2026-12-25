@@ -2683,8 +2683,9 @@
     return job;
   }
 
-  async function acceptProposal(prop) {
+  async function acceptProposal(prop, overrideText) {
     if (!prop || !prop.id) return;
+    const hasOverride = typeof overrideText === 'string';
     return runSerializedProposalOp(async () => {
       const targetPath = state.filePath;
       const mySeq = fileSessionSeq;
@@ -2698,7 +2699,8 @@
           }
         }
         if (mySeq !== fileSessionSeq || !isSameFilePath(targetPath, state.filePath)) return;
-        const res = await api('/api/proposals/accept', { method: 'POST', body: { id: prop.id } });
+        const payload = hasOverride ? { id: prop.id, overrideText } : { id: prop.id };
+        const res = await api('/api/proposals/accept', { method: 'POST', body: payload });
         if (mySeq !== fileSessionSeq || !isSameFilePath(targetPath, state.filePath)) return;
         applyAcceptedDocumentResult(res, Boolean(res && res.refreshedImage));
         await Promise.all([
@@ -2706,7 +2708,7 @@
           loadBlockTagsForFile(targetPath, mySeq).catch(() => {}),
           loadProposalsForFile(targetPath, mySeq).catch(() => {}),
         ]);
-        toast(`已采纳提案 ${prop.ticketId || prop.id}（原版已自动备份至历史）`);
+        toast(`已采纳${hasOverride ? '微调版' : ''}提案 ${prop.ticketId || prop.id}（原版已自动备份至历史）`);
       } catch (err) {
         toast(`采纳失败: ${err.message}`, true);
       }
@@ -3404,7 +3406,7 @@
         onClearBookmark: (payload) => clearBookmarkForFile(payload && payload.mdPath ? payload.mdPath : state.filePath),
         onDocxPatch: (req) => handleDocxPatch(req),
         onReadOnlyNotice: (msg) => toast(msg || '该 Word 原生对象受保护（只读）'),
-        onAcceptProposal: (p) => acceptProposal(p),
+        onAcceptProposal: (p, overrideText) => acceptProposal(p, overrideText),
         onRejectProposal: (p, fb, auto) => rejectProposal(p, fb, auto),
         onDismissProposal: (p) => dismissProposal(p),
         onDiscussProposal: (p) => copySingleToMainChat(p),
@@ -3453,7 +3455,7 @@
           if (state.mode !== 'paper') setMode('paper');
           if (paperEditor && paperEditor.scrollToTag) paperEditor.scrollToTag(tag);
         },
-        onAccept: (p) => acceptProposal(p),
+        onAccept: (p, overrideText) => acceptProposal(p, overrideText),
         onAcceptAll: () => acceptAllProposals(),
         onReject: (p, fb, auto) => rejectProposal(p, fb, auto),
         onDismiss: (p) => dismissProposal(p),
