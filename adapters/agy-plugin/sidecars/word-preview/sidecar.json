@@ -13,7 +13,7 @@
   "description": "PaperPane 跨平台 Markdown / LaTeX (.tex) / Word (.docx) 论文编辑与 1-to-1 子代理审阅侧栏。",
   "has_web_ui": true,
   "agent_permissions": {
-    "allows_user_interactions": false
+    "allows_user_interactions": true
   },
   "ui_config": {
     "display_name": "PaperPane 论文侧栏",

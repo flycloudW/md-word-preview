@@ -1019,3 +1019,57 @@ html, body {
 }
 :root[data-theme="dark"] .drawer-prop-card .prop-fb-item.from-user,
 body.vscode-dark .drawer-prop-card .prop-fb-item.from-user { color: #fcd34d; }
+
+/* === 1-Click Direct Subagent Dispatch Buttons === */
+.be-btn.be-dispatch,
+.fig-mini-btn.fig-mini-dispatch {
+  background: #7c3aed; border-color: #7c3aed; color: #ffffff; font-weight: 600;
+}
+.be-btn.be-dispatch:hover,
+.fig-mini-btn.fig-mini-dispatch:hover {
+  background: #6d28d9; border-color: #6d28d9;
+}
+.pb-dispatch-btn {
+  margin-left: 3px; height: 20px; padding: 0 8px; border-radius: 99px;
+  border: 1px solid #7c3aed; background: #7c3aed; color: #ffffff;
+  font-size: 11px; font-weight: 600; cursor: pointer;
+}
+.pb-dispatch-btn:hover { background: #6d28d9; border-color: #6d28d9; }
+.prop-btn-dismiss { color: #dc2626; border-color: #fecaca; background: #fef2f2; }
+.prop-btn-dismiss:hover { background: #fee2e2; border-color: #dc2626; }
+.drawer-prop-card .prop-btn-dismiss {
+  color: var(--wp-danger);
+  background: var(--wp-danger-soft);
+  border-color: rgba(220, 38, 38, 0.35);
+}
+.drawer-prop-card .prop-btn-dismiss:hover {
+  background: rgba(220, 38, 38, 0.18);
+  border-color: var(--wp-danger);
+}
+.drawer-prop-card .prop-btn-reject {
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(217, 119, 6, 0.38);
+}
+.drawer-prop-card .prop-btn-reject:hover {
+  background: rgba(245, 158, 11, 0.22);
+  border-color: #d97706;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .drawer-prop-card .prop-btn-dismiss { border-color: rgba(248, 113, 113, 0.35); }
+  :root:not([data-theme="light"]) .drawer-prop-card .prop-btn-dismiss:hover { background: rgba(248, 113, 113, 0.24); border-color: var(--wp-danger); }
+  :root:not([data-theme="light"]) .drawer-prop-card .prop-btn-reject { color: #fcd34d; background: rgba(245, 158, 11, 0.16); border-color: rgba(251, 191, 36, 0.38); }
+  :root:not([data-theme="light"]) .drawer-prop-card .prop-btn-reject:hover { background: rgba(245, 158, 11, 0.26); border-color: #fbbf24; }
+}
+:root[data-theme="dark"] .drawer-prop-card .prop-btn-dismiss,
+body.vscode-dark .drawer-prop-card .prop-btn-dismiss,
+body.vscode-high-contrast .drawer-prop-card .prop-btn-dismiss { border-color: rgba(248, 113, 113, 0.35); }
+:root[data-theme="dark"] .drawer-prop-card .prop-btn-dismiss:hover,
+body.vscode-dark .drawer-prop-card .prop-btn-dismiss:hover,
+body.vscode-high-contrast .drawer-prop-card .prop-btn-dismiss:hover { background: rgba(248, 113, 113, 0.24); border-color: var(--wp-danger); }
+:root[data-theme="dark"] .drawer-prop-card .prop-btn-reject,
+body.vscode-dark .drawer-prop-card .prop-btn-reject,
+body.vscode-high-contrast .drawer-prop-card .prop-btn-reject { color: #fcd34d; background: rgba(245, 158, 11, 0.16); border-color: rgba(251, 191, 36, 0.38); }
+:root[data-theme="dark"] .drawer-prop-card .prop-btn-reject:hover,
+body.vscode-dark .drawer-prop-card .prop-btn-reject:hover,
+body.vscode-high-contrast .drawer-prop-card .prop-btn-reject:hover { background: rgba(245, 158, 11, 0.26); border-color: #fbbf24; }

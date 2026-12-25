@@ -53,9 +53,9 @@
       </div>
 
       <div id="docxFormatBar" class="docx-format-bar hidden">
-        <label class="docx-lock-pill" title="开启后，改字、切换标题/正文角色或插入新段落时将严格按上方所选学校/期刊格式规范写入 Word">
+        <label class="docx-lock-pill" title="开启后，在纸面改字、切换标题/正文角色或插入新段落时，自动按上方所选学校/期刊格式规范排版（不影响手动编辑文字）">
           <input type="checkbox" id="chkDocxLockSpec" checked />
-          <span>🔒 按当前规范锁定写入格式</span>
+          <span>📐 改字时自动套用上方规范</span>
         </label>
         <div class="docx-format-acts">
           <button id="btnDocxApplySpec" class="btn btn-primary btn-sm" type="button" title="按当前选中的格式预设无损排版整份 Word（执行前自动拍二进制备份进历史）">一键套用当前规范</button>
@@ -87,9 +87,9 @@
           <button id="btnSave" class="icon-btn" title="保存原文件 (Ctrl+S)">
             <svg class="ic" viewBox="0 0 24 24"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
           </button>
-          <button id="btnReviewQueue" class="btn btn-soft btn-sm review-trigger" title="打开并发子代理修改提案审阅队列（逐条对比 Diff / 新旧图、采纳或打回）">
+          <button id="btnReviewQueue" class="btn btn-soft btn-sm review-trigger" title="逐条/批量派发待改标注给子代理，并在这里或纸面原地选择「采纳修改 / 不修改 / 打回重改」">
             <svg class="ic ic-sm" viewBox="0 0 24 24"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
-            <span>审阅</span>
+            <span>⚡ 子代理审阅</span>
             <span id="reviewBadge" class="review-badge hidden">0</span>
           </button>
           <button id="btnHistory" class="btn btn-soft btn-sm hist-trigger" title="版本历史与 AI 修改前自动备份（查看差异并一键回退）">
@@ -369,7 +369,14 @@
         <button type="button" class="tab-btn" data-review-tab="rejected">已打回</button>
       </div>
       <div class="review-drawer-acts">
-        <button id="btnCopyDispatch" class="btn btn-soft btn-sm" type="button" title="复制 1-to-1 子代理并发派单指令到剪贴板，发给主对话即可并发执行">🚀 复制派单</button>
+        <select id="dispatchModeSelect" class="be-role-select" title="选择派发给 AI / 子代理的方式">
+          <option value="main">⚡ 发主对话开子代理</option>
+          <option value="new_conv">🧵 新开独立子对话</option>
+          <option value="comment">📎 挂入输入框</option>
+          <option value="copy">📋 仅复制指令</option>
+        </select>
+        <button id="btnDispatchAll" class="btn btn-primary btn-sm" type="button" title="自动将本章所有待改标注派发给子代理并发修改（完成后原地弹 Diff 供采纳或拒绝）">⚡ 一键派发</button>
+        <button id="btnCopyDispatch" class="btn btn-soft btn-sm" type="button" title="仅复制 1-to-1 并发派单指令到剪贴板">📋</button>
         <button id="btnAcceptAllProposals" class="btn btn-primary btn-sm hidden" type="button" title="两步确认后按稳定锚点顺序原子采纳全部待验收提案">✓ 全部采纳</button>
       </div>
     </div>

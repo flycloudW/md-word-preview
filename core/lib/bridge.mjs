@@ -598,8 +598,14 @@ export function createBridge({ dataDir = '', pythonOverride = '', renderBackend 
   const ALLOWED_DROP_EXTS = new Set(['.md', '.markdown', '.tex', '.docx', '.cls', '.sty', '.zip', '.txt', '.json']);
   const dataDirAbs = resolve(paths.dataDir);
   const isInsideDataDir = (p) => {
-    const rel = relative(dataDirAbs, resolve(p));
-    return !rel || (!rel.startsWith('..') && !isAbsolute(rel));
+    const raw = String(p ?? '');
+    const trimmed = raw.trim();
+    if (raw.includes('\0') || /^[\\/]{2}[?.][\\/]/.test(trimmed)) return true;
+    const baseCmp = process.platform === 'win32' ? dataDirAbs.toLowerCase() : dataDirAbs;
+    const targetCmp = process.platform === 'win32' ? resolve(trimmed).toLowerCase() : resolve(trimmed);
+    const rel = relative(baseCmp, targetCmp);
+    const isOutside = /^\.\.(?:[\\/]|$)/.test(rel) || isAbsolute(rel);
+    return !rel || !isOutside;
   };
   const isAllowedDropFile = (p) => {
     try {
@@ -737,9 +743,9 @@ export function createBridge({ dataDir = '', pythonOverride = '', renderBackend 
       }
     }
 
-    bfsSearch(tier1, 2, 300, 6000);
-    if (!matches.length) bfsSearch([...tier1, ...tier2], 6, 1200, 25000);
-    if (!matches.length) bfsSearch(tier3, 3, 600, 8000);
+    bfsSearch(tier1, 2, 220, 6000);
+    if (!matches.length) bfsSearch([...tier1, ...tier2], 6, 850, 28000);
+    if (!matches.length) bfsSearch(tier3, 3, 220, 6000);
     if (matches.length > 0) {
       matches.sort((a, b) => a.sizeDiff - b.sizeDiff || a.timeDiff - b.timeDiff || b.mtimeMs - a.mtimeMs);
       return { ok: true, path: matches[0].path, matchType: targetLower.endsWith('.docx') ? 'name-docx' : 'name' };

@@ -20,8 +20,18 @@ function getDataPaths() {
   return resolveDataPaths(resolveDataDir(process.env.MD_WORD_PREVIEW_DATA_DIR || ''));
 }
 
+function assertNoUnsafePath(rawPath) {
+  const raw = String(rawPath ?? '');
+  const trimmed = raw.trim();
+  if (raw.includes('\0') || /^[\\/]{2}[?.][\\/]/.test(trimmed)) {
+    throw new Error('禁止使用扩展设备路径或空字节路径');
+  }
+  return trimmed;
+}
+
 function resolveRealWithParent(rawPath) {
-  let cur = resolve(String(rawPath || '').trim());
+  const trimmed = assertNoUnsafePath(rawPath);
+  let cur = resolve(trimmed);
   const tail = [];
   while (!existsSync(cur)) {
     const parent = dirname(cur);
@@ -31,14 +41,19 @@ function resolveRealWithParent(rawPath) {
   }
   let realBase = cur;
   try { realBase = realpathSync(cur); } catch {}
-  return tail.length ? resolve(realBase, ...tail) : realBase;
+  const out = tail.length ? resolve(realBase, ...tail) : realBase;
+  assertNoUnsafePath(out);
+  return out;
 }
 
 function assertOutsideDataDir(rawPath, dataDir) {
-  const abs = resolve(String(rawPath || '').trim());
+  const trimmed = assertNoUnsafePath(rawPath);
+  const abs = resolve(trimmed);
   const dataDirReal = resolveRealWithParent(dataDir);
   const cmp = resolveRealWithParent(abs);
-  const rel = relative(dataDirReal, cmp);
+  const baseCmp = process.platform === 'win32' ? dataDirReal.toLowerCase() : dataDirReal;
+  const targetCmp = process.platform === 'win32' ? cmp.toLowerCase() : cmp;
+  const rel = relative(baseCmp, targetCmp);
   const isOutside = rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel);
   if (!rel || !isOutside) {
     throw new Error('禁止通过 MCP 文档接口访问插件内部数据目录');
@@ -47,7 +62,7 @@ function assertOutsideDataDir(rawPath, dataDir) {
 }
 
 function assertSafeDocPath(rawPath, dataDir) {
-  return assertOutsideDataDir(assertDocPath(rawPath), dataDir);
+  return assertOutsideDataDir(assertDocPath(assertNoUnsafePath(rawPath)), dataDir);
 }
 
 export const TOOLS = [
@@ -613,6 +628,7 @@ async function handleSubmitRevisionProposal(args = {}) {
     imgPath = assertOutsideDataDir(args.proposed_image_path, paths.dataDir);
   }
   if (kind === 'figure' && args.rel_src) {
+    assertNoUnsafePath(args.rel_src);
     assertOutsideDataDir(resolveFigureAbs(abs, args.rel_src).absPath, paths.dataDir);
   }
   const payload = {

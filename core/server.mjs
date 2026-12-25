@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -5,7 +6,7 @@ import { homedir } from 'node:os';
 import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { computeBlockAnchor, listBlockTags, normalizeBlockRaw, upsertBlockTag } from './lib/block-tags.mjs';
 import { createBridge, extractMarkdownImageRefs, resolveResourceCandidate } from './lib/bridge.mjs';
-import { PUBLIC_DIR, atomicWriteFileSync, isEntrypoint, normalizeConnectHost } from './lib/env.mjs';
+import { CORE_DIR, PUBLIC_DIR, atomicWriteFileSync, isEntrypoint, normalizeConnectHost } from './lib/env.mjs';
 import { assertDocPath, assertTextPath, cleanAssetRelPath, isDocxPath, listFigureTags, resolveFigureAbs, upsertFigureTag } from './lib/figure-tags.mjs';
 import { createHistoryStore } from './lib/history.mjs';
 import {
@@ -266,8 +267,18 @@ export async function startServer(options = {}) {
   await bridge.ensureInit();
   const history = createHistoryStore(bridge.paths.historyDir);
   const dataDirReal = (() => { try { return realpathSync(bridge.paths.dataDir); } catch { return resolve(bridge.paths.dataDir); } })();
+  const isAgyAgentReady = () => mode === 'agy' && Boolean(uiToken) && Boolean(process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN);
+  function assertNoUnsafePath(rawPath) {
+    const raw = String(rawPath ?? '');
+    const trimmed = raw.trim();
+    if (raw.includes('\0') || /^[\\/]{2}[?.][\\/]/.test(trimmed)) {
+      throw Object.assign(new Error('禁止使用扩展设备路径或空字节路径'), { statusCode: 400 });
+    }
+    return trimmed;
+  }
   function resolveRealWithParent(absPath) {
-    let cur = resolve(String(absPath));
+    const trimmed = assertNoUnsafePath(absPath);
+    let cur = resolve(trimmed);
     const tail = [];
     while (!existsSync(cur)) {
       const parent = dirname(cur);
@@ -277,22 +288,27 @@ export async function startServer(options = {}) {
     }
     let realBase = cur;
     try { realBase = realpathSync(cur); } catch {}
-    return tail.length ? resolve(realBase, ...tail) : realBase;
+    const out = tail.length ? resolve(realBase, ...tail) : realBase;
+    assertNoUnsafePath(out);
+    return out;
   }
   function assertOutsideDataDir(absPath) {
-    const cmp = resolveRealWithParent(absPath);
-    const rel = relative(dataDirReal, cmp);
+    const trimmed = assertNoUnsafePath(absPath);
+    const cmp = resolveRealWithParent(trimmed);
+    const baseCmp = process.platform === 'win32' ? dataDirReal.toLowerCase() : dataDirReal;
+    const targetCmp = process.platform === 'win32' ? cmp.toLowerCase() : cmp;
+    const rel = relative(baseCmp, targetCmp);
     const isOutside = rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel);
     if (!rel || !isOutside) {
       throw Object.assign(new Error('禁止通过文档接口访问插件内部数据目录'), { statusCode: 403 });
     }
-    return resolve(absPath);
+    return resolve(trimmed);
   }
   function assertUserTextPath(p) {
-    return assertOutsideDataDir(assertTextPath(p));
+    return assertOutsideDataDir(assertTextPath(assertNoUnsafePath(p)));
   }
   function assertUserDocPath(p) {
-    return assertOutsideDataDir(assertDocPath(p));
+    return assertOutsideDataDir(assertDocPath(assertNoUnsafePath(p)));
   }
   if (initialFile && existsSync(initialFile)) {
     bridge.saveState({ lastFile: initialFile });
@@ -475,9 +491,14 @@ export async function startServer(options = {}) {
     if (method === 'GET' && p === '/api/bootstrap') {
       const state = bridge.loadState();
       const presets = bridge.listPresets();
+      const agyAgentReady = isAgyAgentReady();
       return sendJson(res, 200, {
         ok: true, state, presets,
         capabilities: bridge.getCapabilities(),
+        agentDispatch: {
+          agyAgentApi: agyAgentReady,
+          proposalCliPath: join(CORE_DIR, 'lib', 'proposal-cli.mjs'),
+        },
         initialFile, mode, bootId,
         assetVersion: computeUiAssetVersion(),
         dataDir: bridge.paths.dataDir,
@@ -1110,6 +1131,125 @@ export async function startServer(options = {}) {
     return sendJson(res, 404, { ok: false, error: `Unknown API: ${p}` });
   }
 
+  function sanitizeAgentApiStderr(stderr) {
+    const raw = String(stderr || '').replace(/\r/g, '').trim();
+    if (!raw) return 'agentapi 调用失败';
+    const cleaned = raw
+      .split('\n')
+      .map((ln) => ln.trim())
+      .filter((ln) => ln && !/^command failed:/i.test(ln))
+      .join(' | ')
+      .replace(/[A-Za-z]:\\[^\s"'`]+/g, '<path>')
+      .replace(/\/(?:Users|home|tmp|var|opt|etc)\/[^\s"'`]+/g, '<path>')
+      .replace(/\s+/g, ' ')
+      .trim();
+    return (cleaned || 'agentapi 调用失败').slice(0, 240);
+  }
+
+  function checkAgyAgentHost() {
+    if (mode === 'agy' && !uiToken) {
+      return { statusCode: 403, error: 'Antigravity sidecar 缺少有效 UI Token，拒绝调用宿主 Agent API' };
+    }
+    if (!isAgyAgentReady()) {
+      return { statusCode: 501, error: '当前非 Antigravity 宿主环境，无法直接调用 agentapi' };
+    }
+    return null;
+  }
+
+  function runAgyAgentApi(args, { projectId = '' } = {}) {
+    const gateErr = checkAgyAgentHost();
+    if (gateErr) {
+      return Promise.reject(Object.assign(new Error(gateErr.error), { statusCode: gateErr.statusCode }));
+    }
+    const exe = String(process.env.ANTIGRAVITY_AGENTAPI_EXE || '').trim();
+    if (exe && (exe.includes('\0') || /\.(?:cmd|bat)$/i.test(exe))) {
+      return Promise.reject(Object.assign(new Error('拒绝通过 .cmd / .bat 批处理脚本执行 agentapi'), { statusCode: 502 }));
+    }
+    const env = { ...process.env };
+    if (projectId && typeof projectId === 'string') env.ANTIGRAVITY_PROJECT_ID = projectId.slice(0, 200);
+    const file = exe || 'agentapi';
+    const execArgs = exe ? ['agentapi', ...args] : args;
+    return new Promise((resolveP, rejectP) => {
+      execFile(file, execArgs, { encoding: 'utf8', env, timeout: 30000, maxBuffer: 4 * 1024 * 1024, windowsHide: true }, (err, stdout, stderr) => {
+        if (err) {
+          if (err.killed || err.signal === 'SIGTERM') {
+            return rejectP(Object.assign(new Error('调用宿主 Agent 超时（30 秒）'), { statusCode: 504 }));
+          }
+          if (!String(stderr || '').trim() && err.code === 'ENOENT') {
+            return rejectP(Object.assign(new Error('找不到宿主 agentapi 可执行文件'), { statusCode: 502 }));
+          }
+          return rejectP(Object.assign(new Error(sanitizeAgentApiStderr(stderr)), { statusCode: 502 }));
+        }
+        const txt = String(stdout || '').trim();
+        if (!txt) return resolveP({ ok: true });
+        try { resolveP(JSON.parse(txt)); } catch { resolveP({ ok: true, raw: txt }); }
+      });
+    });
+  }
+
+  const CONV_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+  const MODEL_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,39}$/i;
+  const MAX_AGENT_MESSAGE_CHARS = 24000;
+
+  async function handleSidecarAgentApi(req, res, url, method) {
+    if (method !== 'POST') return sendJson(res, 405, { ok: false, error: 'Method Not Allowed' });
+    const body = await readJson(req, 512 * 1024);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return sendJson(res, 400, { ok: false, error: '请求体必须为 JSON 对象' });
+    }
+    const rawProjectId = body.projectId === undefined || body.projectId === null ? '' : String(body.projectId);
+    if (rawProjectId.includes('\0')) return sendJson(res, 400, { ok: false, error: '非法 projectId 参数' });
+    const projectId = rawProjectId.trim().slice(0, 200);
+    const rawModel = body.model === undefined || body.model === null ? '' : String(body.model);
+    if (rawModel.includes('\0')) return sendJson(res, 400, { ok: false, error: '非法 model 参数' });
+    const trimmedModel = rawModel.trim();
+    if (trimmedModel && !MODEL_NAME_RE.test(trimmedModel)) {
+      return sendJson(res, 400, { ok: false, error: '非法 model 参数' });
+    }
+    const model = trimmedModel || 'flash';
+
+    if (url.pathname === '/_sidecar/get-conversation-metadata') {
+      const rawConvId = String(body.conversationId || process.env.ANTIGRAVITY_CONVERSATION_ID || '');
+      const convId = rawConvId.trim();
+      if (rawConvId.includes('\0') || !CONV_ID_RE.test(convId)) return sendJson(res, 400, { ok: false, error: '缺少有效 conversationId' });
+      const gateErr = checkAgyAgentHost();
+      if (gateErr) return sendJson(res, gateErr.statusCode, { ok: false, error: gateErr.error });
+      return sendJson(res, 200, await runAgyAgentApi(['get-conversation-metadata', convId], { projectId }));
+    }
+    if (url.pathname === '/_sidecar/send-message') {
+      const rawConvId = String(body.conversationId || process.env.ANTIGRAVITY_CONVERSATION_ID || '');
+      const convId = rawConvId.trim();
+      const rawMessage = body.message === undefined || body.message === null ? '' : String(body.message);
+      const message = rawMessage.trim();
+      const rawTitle = body.title === undefined || body.title === null ? '' : String(body.title);
+      if (rawTitle.includes('\0')) return sendJson(res, 400, { ok: false, error: '非法 title 参数' });
+      const title = rawTitle.trim().slice(0, 120);
+      if (rawConvId.includes('\0') || !CONV_ID_RE.test(convId)) return sendJson(res, 400, { ok: false, error: '缺少当前会话 ID，请先在主对话发一条消息后再直发' });
+      if (rawMessage.includes('\0') || !message || message.length > MAX_AGENT_MESSAGE_CHARS) {
+        return sendJson(res, 400, { ok: false, error: `消息内容为空、含非法字符或超出 ${MAX_AGENT_MESSAGE_CHARS} 字符限制` });
+      }
+      const gateErr = checkAgyAgentHost();
+      if (gateErr) return sendJson(res, gateErr.statusCode, { ok: false, error: gateErr.error });
+      const safeMessage = message.startsWith('-') ? ` ${message}` : message;
+      const args = ['send-message'];
+      if (title && !title.startsWith('-')) args.push('--title', title);
+      args.push(convId, safeMessage);
+      return sendJson(res, 200, await runAgyAgentApi(args, { projectId }));
+    }
+    if (url.pathname === '/_sidecar/new-conversation') {
+      const rawMessage = body.message === undefined || body.message === null ? '' : String(body.message);
+      const message = rawMessage.trim();
+      if (rawMessage.includes('\0') || !message || message.length > MAX_AGENT_MESSAGE_CHARS) {
+        return sendJson(res, 400, { ok: false, error: `消息内容为空、含非法字符或超出 ${MAX_AGENT_MESSAGE_CHARS} 字符限制` });
+      }
+      const gateErr = checkAgyAgentHost();
+      if (gateErr) return sendJson(res, gateErr.statusCode, { ok: false, error: gateErr.error });
+      const safeMessage = message.startsWith('-') ? ` ${message}` : message;
+      return sendJson(res, 200, await runAgyAgentApi(['new-conversation', '--model', model, safeMessage], { projectId }));
+    }
+    return sendJson(res, 404, { ok: false, error: 'Not Found' });
+  }
+
   const server = createServer(async (req, res) => {
     try {
       const url = new URL(req.url || '/', 'http://127.0.0.1');
@@ -1131,7 +1271,13 @@ export async function startServer(options = {}) {
         const entry = STATIC_FILES[url.pathname];
         const hdrs = { 'Content-Type': entry.type, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
         if (entry.file === 'index.html') {
-          hdrs['Content-Security-Policy'] = "default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; object-src 'none'; base-uri 'none'";
+          let csp = "default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; object-src 'none'; base-uri 'none'";
+          if (mode === 'standalone') {
+            csp += "; frame-ancestors 'self' http://127.0.0.1:* http://localhost:*";
+          } else if (mode === 'vscode') {
+            csp += "; frame-ancestors 'self' vscode-webview: http://127.0.0.1:* http://localhost:*";
+          }
+          hdrs['Content-Security-Policy'] = csp;
         }
         res.writeHead(200, hdrs);
         return res.end(readFileSync(join(PUBLIC_DIR, entry.file), 'utf8'));
@@ -1161,6 +1307,11 @@ export async function startServer(options = {}) {
           'X-Content-Type-Options': 'nosniff',
         });
         return res.end(readFileSync(targetReal));
+      }
+      if (url.pathname.startsWith('/_sidecar/')) {
+        if (!isAllowedOrigin(req, Boolean(uiToken))) return sendJson(res, 403, { ok: false, error: 'Forbidden Origin' });
+        if (!verifyToken(req, url, uiToken)) return sendJson(res, 401, { ok: false, error: 'Unauthorized' });
+        return await handleSidecarAgentApi(req, res, url, method);
       }
       if (url.pathname.startsWith('/api/')) {
         if (!isAllowedOrigin(req, Boolean(uiToken))) return sendJson(res, 403, { ok: false, error: 'Forbidden Origin' });

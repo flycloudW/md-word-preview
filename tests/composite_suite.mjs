@@ -246,7 +246,10 @@ const mockVscode = {
       };
     },
   },
-  env: { async asExternalUri(uri) { return uri; } },
+  env: {
+    async asExternalUri(uri) { return uri; },
+    clipboard: { async writeText(t) { copiedTexts.push(t); } },
+  },
   ViewColumn: { Beside: 2 },
   ConfigurationTarget: { Global: 1 },
   workspace: {
@@ -265,19 +268,31 @@ const mockVscode = {
     registerWebviewViewProvider(id, prov) { registeredProvider = prov; return { dispose(){} }; },
     onDidChangeActiveTextEditor() { return { dispose(){} }; },
     showInformationMessage() {},
-    createWebviewPanel() { return { webview: { html: '', postMessage(){} }, reveal(){}, onDidDispose(){} }; },
+    createWebviewPanel() { return { webview: { html: '', postMessage(){}, onDidReceiveMessage(){ return { dispose(){} }; } }, reveal(){}, onDidDispose(){} }; },
   },
   commands: {
     registerCommand(id, fn) { commands[id] = fn; return { dispose(){} }; },
-    async executeCommand() {},
+    async executeCommand(id, arg) { executedCmds.push({ id, arg }); },
   },
 };
+const copiedTexts = [];
+const executedCmds = [];
 Module._load = (req, parent, isMain) => req === 'vscode' ? mockVscode : origLoad(req, parent, isMain);
 const ext = require(${JSON.stringify(join(unpackDir, 'extension', 'src', 'extension.js'))});
 (async () => {
   ext.activate({ extensionPath: ${JSON.stringify(join(unpackDir, 'extension'))}, subscriptions: [] });
-  const fakeView = { webview: { options: {}, html: '', postMessage(){} }, onDidDispose(){} };
+  let msgHandler = null;
+  const fakeView = {
+    webview: {
+      options: {}, html: '', postMessage(){},
+      onDidReceiveMessage(fn) { msgHandler = fn; return { dispose(){} }; },
+    },
+    onDidDispose(){},
+  };
   await registeredProvider.resolveWebviewView(fakeView);
+  if (typeof msgHandler === 'function') {
+    await msgHandler({ type: 'mdwp:dispatch-agent', prompt: 'VSIX_DISPATCH_TEST_PROMPT' });
+  }
   const m = fakeView.webview.html.match(/src="([^"]+)"/);
   if (!m) throw new Error('Missing iframe src');
   const decodedAttr = m[1].replace(/&amp;/g, '&').replace(/&quot;/g, '"');
@@ -287,6 +302,8 @@ const ext = require(${JSON.stringify(join(unpackDir, 'extension', 'src', 'extens
     host: parsed.searchParams.get('host'),
     file: parsed.searchParams.get('file'),
     origin: parsed.origin,
+    copied: copiedTexts[0] || '',
+    chatOpened: executedCmds.some((c) => c.id === 'workbench.action.chat.open'),
   }));
   ext.deactivate();
 })().catch((e) => { console.error(e); process.exit(1); });
@@ -297,6 +314,8 @@ const ext = require(${JSON.stringify(join(unpackDir, 'extension', 'src', 'extens
   assert.ok(out.token && out.token.length >= 16, `Mangled token: ${JSON.stringify(out)}`);
   assert.equal(out.host, 'vscode');
   assert.equal(out.file, trickyMd, `Mangled file param: ${out.file}`);
+  assert.equal(out.copied, 'VSIX_DISPATCH_TEST_PROMPT', `VSIX dispatch relay failed: ${JSON.stringify(out)}`);
+  assert.equal(out.chatOpened, true, `VSIX chat open not triggered: ${JSON.stringify(out)}`);
   assert.ok(!existsSync(join(dataDir, 'runtime.json')), 'runtime.json leaked after deactivate()');
   console.log('PASS [4] Standalone unpacked VSIX + mock VSCode host + #/&/+ iframe URL + clean deactivate');
 }
@@ -1005,6 +1024,105 @@ async function testWordCompatAndFormatParserRegressions(root) {
   console.log('PASS [11] Word compat (styleId=a / multi-header / 1x3 eq-table / 式中 zero-indent / H2 exact) + mm margins + Windows-safe sync');
 }
 
+async function testInlineMathDocxAndDirectDispatchBridge(root) {
+  const py = detectPython();
+  const dataDir = join(root, 'disp_data');
+  const workDir = join(root, 'disp_work');
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(workDir, { recursive: true });
+
+  const srv = await startServer({ port: 0, dataDir, token: 'disp_tok_456', registerRuntime: true });
+  const hdr = { 'X-Sidecar-Token': srv.token, 'Content-Type': 'application/json' };
+  try {
+    // 1. /_sidecar/* endpoints enforce token auth + flag-injection guard + 501 outside AGY host
+    const rNoTok = await fetch(`${srv.url}/_sidecar/send-message`, { method: 'POST', body: JSON.stringify({ conversationId: 'c1', message: 'hi' }) });
+    assert.equal(rNoTok.status, 401, '/_sidecar/send-message must reject missing token');
+    const rBadId = await fetch(`${srv.url}/_sidecar/send-message`, { method: 'POST', headers: hdr, body: JSON.stringify({ conversationId: '--evil', message: 'hi' }) });
+    assert.equal(rBadId.status, 400, '/_sidecar/send-message must block flag-like conversationId');
+    const rBadModel = await fetch(`${srv.url}/_sidecar/new-conversation`, { method: 'POST', headers: hdr, body: JSON.stringify({ model: '--evil', message: 'hi' }) });
+    assert.equal(rBadModel.status, 400, '/_sidecar/new-conversation must reject flag-like model');
+    const rNoHost = await fetch(`${srv.url}/_sidecar/new-conversation`, { method: 'POST', headers: hdr, body: JSON.stringify({ message: 'hi' }) });
+    assert.equal(rNoHost.status, 501, 'Standalone mode must fail-closed with 501 on /_sidecar/new-conversation');
+
+    // 2. proposal-cli.mjs live roundtrip (BOM UTF-8 JSON -> queue -> submit -> live accept) + dataDir & \\?\ escape blocked
+    const mdPath = join(workDir, 'cli_ch.md');
+    writeFileSync(mdPath, '# CLI 测试\n\n原始待改段落文本。\n', 'utf8');
+    const tRes = await (await fetch(`${srv.url}/api/block-tags`, {
+      method: 'POST', headers: hdr,
+      body: JSON.stringify({ mdPath, rawText: '原始待改段落文本。', status: 'todo', note: '用CLI提交提案' }),
+    })).json();
+    const cliScript = join(REPO, 'core', 'lib', 'proposal-cli.mjs');
+    const runCliAsync = (args) => new Promise((resP) => {
+      const p = spawn(process.execPath, [cliScript, ...args], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+      let stdout = ''; let stderr = '';
+      p.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
+      p.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+      p.on('close', (status) => resP({ status, stdout, stderr }));
+    });
+    const qOut = await runCliAsync(['queue', mdPath, '--data-dir', dataDir]);
+    assert.equal(qOut.status, 0, qOut.stderr);
+    assert.equal(JSON.parse(qOut.stdout).blocks.length, 1);
+
+    const payloadFile = join(workDir, 'sub.json');
+    writeFileSync(payloadFile, '\uFEFF' + JSON.stringify({
+      mdPath, targetKind: 'block', anchor: tRes.tag.anchor,
+      baseText: '原始待改段落文本。', proposedText: '通过零依赖 proposal-cli 提交并采纳的段落。',
+      rationale: 'CLI 直连测试', workerLabel: 'Subagent-CLI', ticketId: 'B1',
+    }), 'utf8');
+    const sOut = await runCliAsync(['submit', '--json-file', payloadFile, '--data-dir', dataDir]);
+    assert.equal(sOut.status, 0, sOut.stderr);
+    const subJson = JSON.parse(sOut.stdout);
+    assert.equal(subJson.ok && subJson.syncedLive, true, sOut.stdout);
+
+    const accRes = await (await fetch(`${srv.url}/api/proposals/accept`, { method: 'POST', headers: hdr, body: JSON.stringify({ id: subJson.proposal.id }) })).json();
+    assert.equal(accRes.ok, true);
+    assert.ok(readFileSync(mdPath, 'utf8').includes('通过零依赖 proposal-cli 提交并采纳的段落。'));
+
+    const evilPayload = join(workDir, 'evil.json');
+    writeFileSync(evilPayload, JSON.stringify({ mdPath: join(dataDir, 'state.json'), targetKind: 'block', baseText: 'a', proposedText: 'b' }), 'utf8');
+    const eOut = await runCliAsync(['submit', '--json-file', evilPayload, '--data-dir', dataDir]);
+    assert.notEqual(eOut.status, 0, 'proposal-cli must reject dataDir targets');
+    const extPrefixPayload = join(workDir, 'evil_ext.json');
+    writeFileSync(extPrefixPayload, JSON.stringify({ mdPath: `\\\\?\\${join(dataDir, 'README.md')}`, targetKind: 'block', baseText: 'a', proposedText: 'b' }), 'utf8');
+    const eExt = await runCliAsync(['submit', '--json-file', extPrefixPayload, '--data-dir', dataDir]);
+    assert.notEqual(eExt.status, 0, 'proposal-cli must reject \\\\?\\ extended path bypass');
+
+    // 3. .docx paragraph with inline <m:oMath> + <sup> + <b> + literal 10~20 / 40*40 / 10^3 lossless round-trip (no bold bleed!)
+    if (py.ok) {
+      const richDocx = join(workDir, 'rich_inline.docx');
+      const mkPy = [
+        'import sys, zipfile',
+        'W="http://schemas.openxmlformats.org/wordprocessingml/2006/main"; M="http://schemas.openxmlformats.org/officeDocument/2006/math"',
+        'ct="""<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"""',
+        'rels="""<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"""',
+        'doc=f"""<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{W}" xmlns:m="{M}"><w:body><w:p><w:r><w:rPr><w:b/></w:rPr><w:t>核心结论：</w:t></w:r><w:r><w:t>尺寸 10~20 mm 与 30~40 mm，网格 40*40*84，范围 10^3 至 10^6，当 </w:t></w:r><m:oMath><m:sSub><m:e><m:r><m:t>ε</m:t></m:r></m:e><m:sub><m:r><m:t>r</m:t></m:r></m:sub></m:sSub></m:oMath><w:r><w:t> 时满足线性关系</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>[1-3]</w:t></w:r><w:r><w:t>。</w:t></w:r></w:p></w:body></w:document>"""',
+        'with zipfile.ZipFile(sys.argv[1], "w") as z: z.writestr("[Content_Types].xml", ct); z.writestr("_rels/.rels", rels); z.writestr("word/document.xml", doc)',
+      ].join('\n');
+      assert.equal(spawnSync(py.command, [...py.prefixArgs, '-c', mkPy, richDocx], { encoding: 'utf8', windowsHide: true }).status, 0);
+      const rOpen = await (await fetch(`${srv.url}/api/file?path=${encodeURIComponent(richDocx)}`, { headers: hdr })).json();
+      const blk = rOpen.docx.blocks[0];
+      assert.equal(blk.editable, true, `Inline math + superscript paragraph must be editable: ${JSON.stringify(blk)}`);
+      assert.ok(blk.raw.includes('⟦公式1⟧') && blk.raw.includes('<sup>[1-3]</sup>') && blk.raw.includes('<b>核心结论：</b>'), blk.raw);
+      assert.ok(blk.raw.includes('10~20 mm 与 30~40 mm') && blk.raw.includes('40*40*84') && blk.raw.includes('10^3 至 10^6'), blk.raw);
+
+      const editedText = blk.raw.replace('满足线性关系', '满足精确正演线性关系');
+      const rPatch = await (await fetch(`${srv.url}/api/docx/patch`, {
+        method: 'POST', headers: hdr,
+        body: JSON.stringify({ path: richDocx, baseHash: rOpen.contentHash, op: 'update', bodyIndex: blk.bodyIndex, text: editedText, role: 'paragraph', presetId: 'cn-thesis-20pt', enforceSpec: true }),
+      })).json();
+      assert.equal(rPatch.ok, true, JSON.stringify(rPatch));
+      const chkXml = spawnSync(py.command, [...py.prefixArgs, '-c',
+        'import sys, zipfile; from lxml import etree; W="{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"; raw=zipfile.ZipFile(sys.argv[1]).read("word/document.xml"); s=raw.decode("utf-8"); assert "<m:oMath>" in s and "<m:sSub>" in s and "满足精确正演线性关系" in s and "10~20 mm 与 30~40 mm，网格 40*40*84，范围 10^3 至 10^6" in s; r=etree.fromstring(raw); runs=[( "".join(x.text or "" for x in run.findall(f"{W}t")), run.find(f"{W}rPr/{W}b") is not None, (run.find(f"{W}rPr/{W}vertAlign").get(f"{W}val") if run.find(f"{W}rPr/{W}vertAlign") is not None else "") ) for run in r.findall(f".//{W}p/{W}r")]; assert any(t=="核心结论：" and b for t,b,v in runs), runs; assert any("满足精确正演线性关系" in t and not b for t,b,v in runs), runs; assert any(t=="[1-3]" and v=="superscript" for t,b,v in runs), runs; assert all(list(run).index(run.find(f"{W}rPr"))==0 for run in r.findall(f".//{W}r") if run.find(f"{W}rPr") is not None)',
+        richDocx,
+      ], { encoding: 'utf8', windowsHide: true });
+      assert.equal(chkXml.status, 0, chkXml.stderr || chkXml.stdout);
+    }
+  } finally {
+    await srv.close();
+  }
+  console.log('PASS [12] .docx inline-math/bold/superscript lossless edit + proposal-cli live roundtrip + /_sidecar auth');
+}
+
 async function main() {
   const root = mkdtempSync(join(tmpdir(), 'mdwp-composite-'));
   try {
@@ -1019,6 +1137,7 @@ async function main() {
     await testLatexTemplateImportAndExport(root);
     await testSubagentProposalQueueAndDropResolution(root);
     await testWordCompatAndFormatParserRegressions(root);
+    await testInlineMathDocxAndDirectDispatchBridge(root);
     console.log('ALL_COMPOSITE_SUITE_PASSED!');
   } finally {
     rmSync(root, { recursive: true, force: true });

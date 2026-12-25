@@ -519,10 +519,11 @@ def verify_docx_support(cdp: CDP, work_dir: Path, base_url: str):
         tables: document.querySelectorAll('.paper-table').length,
         imgW: document.querySelector('.paper-img') ? document.querySelector('.paper-img').naturalWidth : 0,
         lockChecked: Boolean(document.getElementById('chkDocxLockSpec') && document.getElementById('chkDocxLockSpec').checked),
+        lockLabel: (document.querySelector('#docxFormatBar .docx-lock-pill') || {}).textContent || '',
       };
     })()""")
     print("DOCX_AUDIT:", json.dumps(docx_audit, ensure_ascii=False))
-    assert docx_audit["mathMml"] >= 1 and "Cambria Math" in docx_audit["mathFont"] and docx_audit["protectedChips"] >= 1 and docx_audit["tables"] == 1 and docx_audit["imgW"] > 0 and docx_audit["lockChecked"], docx_audit
+    assert docx_audit["mathMml"] >= 1 and "Cambria Math" in docx_audit["mathFont"] and docx_audit["protectedChips"] >= 1 and docx_audit["tables"] == 1 and docx_audit["imgW"] > 0 and docx_audit["lockChecked"] and "自动套用上方规范" in docx_audit["lockLabel"], docx_audit
 
     # Tag embedded Word figure -> verify zero .docx mutation!
     cdp.eval("document.querySelector('.fig-add-btn').click()")
@@ -642,6 +643,15 @@ def verify_close_dark_drop_and_review(cdp: CDP, work_dir: Path, base_url: str):
     }})()""")
     wait_for(cdp, "document.getElementById('fileNameLabel').textContent === 'scratch_ch.md' && document.querySelectorAll('.paper-block').length >= 3")
 
+    # Verify Stage A 1-click subagent dispatch UI controls on tag editor, tag banner, page badge & review drawer
+    cdp.eval("document.querySelector('.paper-block.paper-type-paragraph .blk-tag-btn').click()")
+    wait_for(cdp, "Boolean(document.querySelector('[data-blk-ui=\"1\"] [data-act=\"save-dispatch\"]'))")
+    cdp.eval("""(() => {
+      document.querySelector('[data-blk-ui="1"] .fig-te-ta').value = '请帮我润色此段学术表达';
+      document.querySelector('[data-blk-ui="1"] [data-act="save"]').click();
+    })()""")
+    wait_for(cdp, "Boolean(document.querySelector('.blk-tag-banner .fig-mini-dispatch')) && Boolean(document.querySelector('#paperPageBadge .pb-dispatch-btn'))")
+
     req = urllib.request.Request(
         f"{base_url}/api/proposals/submit",
         data=json.dumps({
@@ -655,9 +665,9 @@ def verify_close_dark_drop_and_review(cdp: CDP, work_dir: Path, base_url: str):
     with urllib.request.urlopen(req, timeout=15) as resp:
         sub = json.loads(resp.read().decode("utf-8"))
     assert sub["ok"], sub
-    wait_for(cdp, "Boolean(document.querySelector('#paperSheet .prop-review-card .prop-diff-add')) && document.getElementById('reviewBadge').textContent === '1'")
+    wait_for(cdp, "Boolean(document.querySelector('#paperSheet .prop-review-card .prop-diff-add')) && Boolean(document.querySelector('#paperSheet .prop-review-card .prop-btn-dismiss')) && document.getElementById('reviewBadge').textContent === '1'")
     cdp.eval("document.getElementById('btnReviewQueue').click()")
-    wait_for(cdp, "!document.getElementById('reviewDrawer').classList.contains('hidden') && document.querySelectorAll('#reviewDrawerList .drawer-prop-card').length === 1")
+    wait_for(cdp, "!document.getElementById('reviewDrawer').classList.contains('hidden') && document.querySelectorAll('#reviewDrawerList .drawer-prop-card').length === 1 && Boolean(document.getElementById('dispatchModeSelect')) && Boolean(document.getElementById('btnDispatchAll'))")
     time.sleep(0.25)
     cdp.shot(SHOT_DIR / "09_review_queue.png")
 

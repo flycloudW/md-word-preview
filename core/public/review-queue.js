@@ -163,18 +163,31 @@
       const btnAcc = document.createElement('button');
       btnAcc.type = 'button';
       btnAcc.className = 'prop-btn prop-btn-accept';
-      btnAcc.textContent = '✓ 采纳落盘';
+      btnAcc.textContent = '✓ 采纳修改';
       btnAcc.onclick = async () => {
         btnAcc.disabled = true;
         btnAcc.textContent = '采纳中…';
-        try { if (opts.onAccept) await opts.onAccept(prop); } finally { btnAcc.disabled = false; btnAcc.textContent = '✓ 采纳落盘'; }
+        try { if (opts.onAccept) await opts.onAccept(prop); } finally { btnAcc.disabled = false; btnAcc.textContent = '✓ 采纳修改'; }
       };
       acts.appendChild(btnAcc);
+
+      const btnDis = document.createElement('button');
+      btnDis.type = 'button';
+      btnDis.className = 'prop-btn prop-btn-dismiss';
+      btnDis.textContent = '✕ 不修改';
+      btnDis.title = '放弃这条提案，保持原文不变';
+      btnDis.onclick = async () => {
+        btnDis.disabled = true;
+        btnDis.textContent = '处理中…';
+        try { if (opts.onDismiss) await opts.onDismiss(prop); }
+        finally { btnDis.disabled = false; btnDis.textContent = '✕ 不修改'; }
+      };
+      acts.appendChild(btnDis);
 
       const btnRej = document.createElement('button');
       btnRej.type = 'button';
       btnRej.className = 'prop-btn prop-btn-reject';
-      btnRej.textContent = '↩ 打回补意见';
+      btnRej.textContent = '↩ 打回重改';
       btnRej.onclick = () => {
         if (rejectBox) { rejectBox.classList.toggle('hidden'); return; }
         rejectBox = document.createElement('div');
@@ -183,20 +196,33 @@
         ta.placeholder = '写下具体退回意见（如：保留原公式符号，只精简后半句表达）…';
         const row = document.createElement('div');
         row.className = 'prop-acts';
-        const send = document.createElement('button');
-        send.type = 'button';
-        send.className = 'prop-btn prop-btn-reject';
-        send.textContent = '确认打回';
-        send.onclick = async () => {
-          send.disabled = true;
-          try { if (opts.onReject) await opts.onReject(prop, ta.value.trim()); } finally { send.disabled = false; }
+        const sendAuto = document.createElement('button');
+        sendAuto.type = 'button';
+        sendAuto.className = 'prop-btn prop-btn-accept';
+        sendAuto.textContent = '⚡ 打回并自动重派';
+        sendAuto.onclick = async () => {
+          sendAuto.disabled = true;
+          sendOnly.disabled = true;
+          try { if (opts.onReject) await opts.onReject(prop, ta.value.trim(), true); }
+          finally { sendAuto.disabled = false; sendOnly.disabled = false; }
+        };
+        const sendOnly = document.createElement('button');
+        sendOnly.type = 'button';
+        sendOnly.className = 'prop-btn prop-btn-reject';
+        sendOnly.textContent = '仅记录打回';
+        sendOnly.onclick = async () => {
+          sendAuto.disabled = true;
+          sendOnly.disabled = true;
+          try { if (opts.onReject) await opts.onReject(prop, ta.value.trim(), false); }
+          finally { sendAuto.disabled = false; sendOnly.disabled = false; }
         };
         const cancel = document.createElement('button');
         cancel.type = 'button';
         cancel.className = 'prop-btn';
         cancel.textContent = '取消';
         cancel.onclick = () => rejectBox.classList.add('hidden');
-        row.appendChild(send);
+        row.appendChild(sendAuto);
+        row.appendChild(sendOnly);
         row.appendChild(cancel);
         rejectBox.appendChild(ta);
         rejectBox.appendChild(row);
@@ -213,29 +239,82 @@
     btnDiscuss.onclick = () => { if (opts.onDiscuss) opts.onDiscuss(prop); };
     acts.appendChild(btnDiscuss);
 
-    if (prop.status === 'pending_review') {
-      const btnDis = document.createElement('button');
-      btnDis.type = 'button';
-      btnDis.className = 'prop-btn';
-      btnDis.textContent = '✕ 忽略';
-      btnDis.onclick = () => { if (opts.onDismiss) opts.onDismiss(prop); };
-      acts.appendChild(btnDis);
-    }
-
     card.appendChild(acts);
     return card;
   }
 
-  function buildDispatchPromptText(filePath, openBlocks = [], openFigs = [], rejectedProps = []) {
+  function computeBacktickFence(text) {
+    const runs = String(text || '').match(/`+/g) || [];
+    let maxLen = 2;
+    for (const r of runs) {
+      if (r.length > maxLen) maxLen = r.length;
+    }
+    return '`'.repeat(maxLen + 1);
+  }
+
+  function buildSubmitInstruction(proposalCliPath, { isDocxBlock = false } = {}) {
+    const fields = isDocxBlock
+      ? '`mdPath`, `targetKind`, `anchor`, `bodyIndex`, `baseText`, `proposedText`, `rationale`, `workerLabel`, `ticketId`'
+      : '`mdPath`, `targetKind`, `anchor`/`relSrc`, `baseText`, `proposedText`/`proposedImagePath`, `rationale`, `workerLabel`, `ticketId`';
+    const cli = proposalCliPath
+      ? `；若当前环境未挂载 PaperPane MCP，请将 JSON 写入临时文件后直接运行：\`node "${proposalCliPath}" submit --json-file <tmp.json>\`（字段：${fields}）`
+      : '';
+    return `**严禁直接修改或覆盖原文档/原图！** 改完后统一调用 MCP \`submit_revision_proposal(...)\` 暂存提案${cli}。提交后侧栏将自动弹出原地红绿 Diff / 新旧图对比卡片，由我点击「✓ 采纳修改」或「✕ 不修改」决定是否落盘。`;
+  }
+
+  function buildSingleTicketPrompt(item, { proposalCliPath = '', extraFeedback = '' } = {}) {
+    const isFig = item.targetKind === 'figure';
+    const isDocxBlock = !isFig && (/\.docx$/i.test(String(item.mdPath || '')) || (Number.isInteger(item.bodyIndex) && item.bodyIndex >= 0));
+    const lines = [
+      `请开启一个**独立子代理**针对以下 1 处 PaperPane 论文标注进行修改（1-to-1 暂存提案模式）：`,
+      `- 目标文档：\`${item.mdPath || ''}\``,
+    ];
+    if (isFig) {
+      lines.push(`- 目标插图：\`${item.relSrc || ''}\`（本机路径：\`${item.absPath || ''}\`）`);
+      if (item.alt) lines.push(`- 图题说明：${item.alt}`);
+      lines.push(`- 修改要求：${item.note || '（请结合图题优化版式与清晰度）'}`);
+      if (item.prevRationale) lines.push(`- 上一轮修改说明（仅供参考）：${item.prevRationale}`);
+      if (extraFeedback) lines.push(`- 本轮打回补充意见：${extraFeedback}`);
+      lines.push('- 生成新图时请输出到临时路径（如原目录旁 `*_cand.png`），并通过 `proposedImagePath` 提交暂存提案，**不要覆盖原图**。');
+    } else {
+      const loc = item.startLine ? `第 ${item.startLine}${item.endLine && item.endLine !== item.startLine ? `-${item.endLine}` : ''} 行` : '';
+      lines.push(`- 目标段落：anchor=\`${item.anchor || ''}\`${Number.isInteger(item.bodyIndex) && item.bodyIndex >= 0 ? ` · bodyIndex=${item.bodyIndex}` : ''}${loc ? ` · ${loc}` : ''}`);
+      lines.push(`- 修改要求：${item.note || '（请优化学术表达并保持原意准确）'}`);
+      if (item.prevRationale) lines.push(`- 上一轮修改说明（仅供参考）：${item.prevRationale}`);
+      if (extraFeedback) lines.push(`- 本轮打回补充意见：${extraFeedback}`);
+      const rawBody = item.rawText || item.baseText || '';
+      if (rawBody) {
+        const fence = computeBacktickFence(rawBody);
+        lines.push(`- 当前原文（\`baseText\` 请原样回传以便精准 Diff 与防冲突）：\n${fence}\n${rawBody}\n${fence}`);
+      }
+      if (isDocxBlock) {
+        const tmpl = {
+          mdPath: item.mdPath || '',
+          targetKind: 'block',
+          anchor: item.anchor || '',
+          bodyIndex: Number.isInteger(item.bodyIndex) && item.bodyIndex >= 0 ? item.bodyIndex : 0,
+          baseText: '<原样原文>',
+          proposedText: '<修改后文本>',
+          rationale: '<修改说明>',
+          workerLabel: 'subagent',
+        };
+        lines.push(`- Word 提交 JSON 模板（请保留 \`bodyIndex\` 以精确回写原段落）：\`${JSON.stringify(tmpl)}\``);
+      }
+    }
+    lines.push('', buildSubmitInstruction(proposalCliPath, { isDocxBlock }));
+    return lines.join('\n');
+  }
+
+  function buildDispatchPromptText(filePath, openBlocks = [], openFigs = [], rejectedProps = [], { proposalCliPath = '' } = {}) {
+    const cliQueue = proposalCliPath ? `（若无 MCP 可运行 \`node "${proposalCliPath}" queue "${filePath || ''}"\` 获取）` : '';
     const lines = [
       `请针对文档 \`${filePath || '(当前文档)'}\` 启动 **1-to-1 子代理并发修改（暂存提案模式）**：`,
-      '1. 先调用 MCP `list_revision_queue(file_path=...)` 获取所有待修改工单及上一轮打回意见；',
-      '2. 为每一项待修改工单（段落 B* 或插图 F*）开启一个独立子代理并列处理，互不抢占上下文；',
-      '3. **严禁子代理直接覆盖原文档或原图！** 每个子代理改完后统一调用 `submit_revision_proposal(...)` 暂存提案（段落提交 `base_text` + `proposed_text`，插图生成新图后提交 `proposed_image_path`）；',
-      '4. 我将在侧栏纸面原地审阅 Diff / 新旧图对比后点击「采纳」原子落盘，或直接打回补充意见。',
+      `1. 读取全部待修改工单与打回意见：优先调用 MCP \`list_revision_queue(file_path=...)\`${cliQueue}；`,
+      '2. 为每一项待修改工单（段落 B* 或插图 F*）各派一个独立子代理并发处理；',
+      `3. ${buildSubmitInstruction(proposalCliPath)}`,
     ];
     if (openBlocks.length || openFigs.length || rejectedProps.length) {
-      lines.push('', `当前统计：待改段落 ${openBlocks.length} 处、待改插图 ${openFigs.length} 幅、已打回待二改 ${rejectedProps.length} 条。`);
+      lines.push('', `当前队列：待改段落 ${openBlocks.length} 处、待改插图 ${openFigs.length} 幅、已打回待重改 ${rejectedProps.length} 条。`);
     }
     return lines.join('\n');
   }
@@ -246,7 +325,9 @@
     const subEl = document.getElementById('reviewDrawerSub');
     const badgeEl = document.getElementById('reviewBadge');
     const btnAcceptAll = document.getElementById('btnAcceptAllProposals');
+    const btnDispatchAll = document.getElementById('btnDispatchAll');
     const btnCopyDispatch = document.getElementById('btnCopyDispatch');
+    const modeSel = document.getElementById('dispatchModeSelect');
     const btnClose = document.getElementById('btnCloseReviewDrawer');
     const tabBtns = Array.from(document.querySelectorAll('[data-review-tab]'));
 
@@ -316,7 +397,7 @@
           loadImage,
           onJump: (p) => { if (opts.onJump) opts.onJump(p); },
           onAccept: (p) => (opts.onAccept ? opts.onAccept(p) : null),
-          onReject: (p, fb) => (opts.onReject ? opts.onReject(p, fb) : null),
+          onReject: (p, fb, auto) => (opts.onReject ? opts.onReject(p, fb, auto) : null),
           onDiscuss: (p) => { if (opts.onDiscuss) opts.onDiscuss(p); },
           onDismiss: (p) => (opts.onDismiss ? opts.onDismiss(p) : null),
         }));
@@ -331,6 +412,13 @@
       };
     }
     if (btnClose) btnClose.onclick = () => close();
+    if (modeSel && opts.getDispatchMode && opts.setDispatchMode) {
+      modeSel.value = opts.getDispatchMode();
+      modeSel.onchange = () => opts.setDispatchMode(modeSel.value);
+    }
+    if (btnDispatchAll) {
+      btnDispatchAll.onclick = () => { if (opts.onDispatchAll) opts.onDispatchAll(items); };
+    }
     if (btnCopyDispatch) {
       btnCopyDispatch.onclick = () => { if (opts.onCopyDispatch) opts.onCopyDispatch(items); };
     }
@@ -362,5 +450,5 @@
     return { open, close, toggle, isOpen, setProposals, clear };
   }
 
-  window.ReviewQueue = { buildInlineDiffEl, buildProposalCardEl, buildDispatchPromptText, createReviewQueue };
+  window.ReviewQueue = { buildInlineDiffEl, buildProposalCardEl, buildSingleTicketPrompt, buildDispatchPromptText, createReviewQueue };
 })();

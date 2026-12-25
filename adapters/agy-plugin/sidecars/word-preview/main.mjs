@@ -30,12 +30,15 @@ if (!Number.isInteger(port) || port <= 0 || port > 65535) {
   process.exit(1);
 }
 
+const uiToken = String(process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || '').trim();
+const mode = uiToken ? 'agy' : 'standalone';
+
 const inst = await startServer({
   port,
-  mode: 'agy',
-  token: process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN || '',
+  mode,
+  token: uiToken,
 });
-console.log(`[md-word-preview-agy] listening on ${inst.url} (dataDir=${inst.bridge.paths.dataDir})`);
+console.log(`[md-word-preview-agy] listening on ${inst.url} (mode=${inst.mode}, dataDir=${inst.bridge.paths.dataDir})`);
 
 const watched = [
   __filename,
@@ -44,6 +47,7 @@ const watched = [
   join(coreDir, 'lib', 'figure-tags.mjs'),
   join(coreDir, 'lib', 'block-tags.mjs'),
   join(coreDir, 'lib', 'proposals.mjs'),
+  join(coreDir, 'lib', 'proposal-cli.mjs'),
   join(coreDir, 'lib', 'history.mjs'),
   join(coreDir, 'lib', 'env.mjs'),
   join(coreDir, 'lib', 'runtime-registry.mjs'),

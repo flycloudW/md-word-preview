@@ -60,6 +60,10 @@ async function ensureCoreRunning(extensionPath) {
     const env = { ...process.env, ...rt.extraEnv };
     delete env.ANTIGRAVITY_SIDECAR_WEB_PORT;
     delete env.ANTIGRAVITY_SIDECAR_UI_TOKEN;
+    delete env.ANTIGRAVITY_LS_ADDRESS;
+    delete env.ANTIGRAVITY_CSRF_TOKEN;
+    delete env.ANTIGRAVITY_AGENTAPI_EXE;
+    delete env.ANTIGRAVITY_CONVERSATION_ID;
     if (!env.MD_WORD_PREVIEW_SCAN_ROOTS && Array.isArray(vscode.workspace.workspaceFolders) && vscode.workspace.workspaceFolders.length) {
       env.MD_WORD_PREVIEW_SCAN_ROOTS = vscode.workspace.workspaceFolders
         .map((f) => f && f.uri && f.uri.fsPath)
@@ -182,11 +186,19 @@ async function buildWebviewHtml(info, initialFile = '') {
 <body>
   <iframe id="mdwpFrame" src="${escHtmlAttr(frameSrc)}" allow="clipboard-read; clipboard-write"></iframe>
   <script nonce="${nonce}">
+    const vscodeApi = typeof acquireVsCodeApi === 'function' ? acquireVsCodeApi() : null;
     const frame = document.getElementById('mdwpFrame');
     const targetOrigin = ${JSON.stringify(frameOrigin)};
     window.addEventListener('message', (ev) => {
+      if (ev.origin === targetOrigin && frame && ev.source === frame.contentWindow && ev.data && ev.data.type === 'mdwp:dispatch-agent' && vscodeApi) {
+        vscodeApi.postMessage({
+          type: 'mdwp:dispatch-agent',
+          prompt: String(ev.data.prompt || '').slice(0, 65536),
+        });
+        return;
+      }
       if (ev.data && ev.data.type === 'mdwp:open-file' && frame && frame.contentWindow) {
-        frame.contentWindow.postMessage(ev.data, targetOrigin);
+        frame.contentWindow.postMessage({ type: 'mdwp:open-file', path: String(ev.data.path || '') }, targetOrigin);
       }
     });
   </script>
@@ -194,18 +206,41 @@ async function buildWebviewHtml(info, initialFile = '') {
 </html>`;
 }
 
+async function handleWebviewDispatchMessage(msg) {
+  if (!msg || msg.type !== 'mdwp:dispatch-agent' || typeof msg.prompt !== 'string') return;
+  const prompt = msg.prompt.trim().slice(0, 65536);
+  if (!prompt) return;
+  try { await vscode.env.clipboard.writeText(prompt); } catch {}
+  try {
+    await vscode.commands.executeCommand('workbench.action.chat.open', { query: prompt });
+    return;
+  } catch {}
+  vscode.window.showInformationMessage('PaperPane：已将子代理修改指令复制到剪贴板，可直接粘贴到对话窗口执行。');
+}
+
 class MdWordPreviewViewProvider {
   constructor(extensionPath) {
     this.extensionPath = extensionPath;
     this.view = null;
     this.attachedToken = '';
+    this.msgSubscription = null;
   }
 
   async resolveWebviewView(webviewView) {
+    if (this.msgSubscription) { try { this.msgSubscription.dispose(); } catch {} this.msgSubscription = null; }
     this.view = webviewView;
     webviewView.webview.options = { enableScripts: true };
+    const msgSub = webviewView.webview.onDidReceiveMessage((msg) => { handleWebviewDispatchMessage(msg).catch(() => {}); });
+    this.msgSubscription = msgSub;
+    webviewView.onDidDispose(() => {
+      try { msgSub.dispose(); } catch {}
+      if (this.msgSubscription === msgSub) this.msgSubscription = null;
+      if (this.view === webviewView) {
+        this.view = null;
+        this.attachedToken = '';
+      }
+    });
     await this.renderCurrent();
-    webviewView.onDidDispose(() => { this.view = null; this.attachedToken = ''; });
   }
 
   async renderCurrent(explicitFile = '') {
@@ -283,15 +318,24 @@ function activate(context) {
         }
         return;
       }
-      splitPanel = vscode.window.createWebviewPanel(
+      const panel = vscode.window.createWebviewPanel(
         'mdWordPreviewPanel',
         'PaperPane 论文侧栏',
         { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true },
         { enableScripts: true, retainContextWhenHidden: true },
       );
+      splitPanel = panel;
       splitPanelToken = info.token;
-      splitPanel.webview.html = await buildWebviewHtml(info, mdPath);
-      splitPanel.onDidDispose(() => { splitPanel = null; splitPanelToken = ''; });
+      const panelMsgSub = panel.webview.onDidReceiveMessage((msg) => { handleWebviewDispatchMessage(msg).catch(() => {}); });
+      panel.onDidDispose(() => {
+        try { panelMsgSub.dispose(); } catch {}
+        if (splitPanel === panel) {
+          splitPanel = null;
+          splitPanelToken = '';
+        }
+      });
+      const html = await buildWebviewHtml(info, mdPath);
+      if (splitPanel === panel) panel.webview.html = html;
     }),
   );
 

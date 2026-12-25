@@ -19,6 +19,7 @@ M_NS = "http://schemas.openxmlformats.org/officeDocument/2006/math"
 R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
 WP_NS = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
 REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
 XML_NS = "http://www.w3.org/XML/1998/namespace"
 
@@ -27,6 +28,7 @@ M = f"{{{M_NS}}}"
 R = f"{{{R_NS}}}"
 A = f"{{{A_NS}}}"
 WP = f"{{{WP_NS}}}"
+MC = f"{{{MC_NS}}}"
 
 IMAGE_MIME = {
     ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
@@ -271,19 +273,59 @@ def _p_text(p) -> str:
     return "".join(parts)
 
 
-def _p_inline_html(p) -> str:
+def _run_flags(r):
+    rpr = r.find(f"{W}rPr")
+    if rpr is None:
+        return (False, False, "")
+    b_el = rpr.find(f"{W}b")
+    i_el = rpr.find(f"{W}i")
+    va_el = rpr.find(f"{W}vertAlign")
+    b = b_el is not None and (b_el.get(f"{W}val", "1") not in ("0", "false"))
+    it = i_el is not None and (i_el.get(f"{W}val", "1") not in ("0", "false"))
+    va = va_el.get(f"{W}val", "") if va_el is not None else ""
+    return (b, it, va)
+
+
+def _run_plain_text(r) -> str:
+    parts = []
+    for sub in r:
+        sl = _local(sub.tag)
+        if sl == "t" and sub.text:
+            parts.append(sub.text)
+        elif sl == "tab":
+            parts.append("\t")
+        elif sl in ("br", "cr"):
+            parts.append("\n")
+    return "".join(parts)
+
+
+def _p_inline_html(p, is_heading: bool = False) -> str:
     chunks = []
     for ch in p:
         loc = _local(ch.tag)
         if loc == "r":
+            b, it, va = _run_flags(ch)
+            inner = []
             for sub in ch:
                 sl = _local(sub.tag)
                 if sl == "t" and sub.text:
-                    chunks.append(html.escape(sub.text))
+                    inner.append(html.escape(sub.text))
                 elif sl == "tab":
-                    chunks.append("&emsp;")
+                    inner.append("&emsp;")
                 elif sl in ("br", "cr"):
-                    chunks.append("<br/>")
+                    inner.append("<br/>")
+            seg = "".join(inner)
+            if not seg:
+                continue
+            if va == "superscript":
+                seg = f'<sup class="paper-cite">{seg}</sup>'
+            elif va == "subscript":
+                seg = f"<sub>{seg}</sub>"
+            if it:
+                seg = f"<em>{seg}</em>"
+            if b and not is_heading:
+                seg = f"<strong>{seg}</strong>"
+            chunks.append(seg)
         elif loc == "oMath":
             chunks.append(f'<span class="paper-math-inline">{omml_to_mathml(ch, False)}</span>')
         elif loc == "hyperlink":
@@ -291,32 +333,71 @@ def _p_inline_html(p) -> str:
     return "".join(chunks)
 
 
+def _serialize_p_editable(p, is_heading: bool = False):
+    items = []
+    inline_maths = []
+    non_empty_flags = []
+    for ch in p:
+        loc = _local(ch.tag)
+        if loc == "oMath":
+            idx = len(inline_maths) + 1
+            tok = f"⟦公式{idx}⟧"
+            inline_maths.append({"idx": idx, "token": tok, "mathml": omml_to_mathml(ch, False)})
+            items.append(("math", tok))
+        elif loc == "r":
+            txt = _run_plain_text(ch)
+            if not txt:
+                continue
+            fl = _run_flags(ch)
+            if txt.strip():
+                non_empty_flags.append(fl)
+            if items and items[-1][0] == "r" and items[-1][1] == fl:
+                items[-1] = ("r", fl, items[-1][2] + txt)
+            else:
+                items.append(("r", fl, txt))
+    all_bold = bool(non_empty_flags) and all(f[0] for f in non_empty_flags)
+    out = []
+    has_rich = bool(inline_maths)
+    for it in items:
+        if it[0] == "math":
+            out.append(it[1])
+            continue
+        (b, itl, va), txt = it[1], it[2]
+        if not txt.strip():
+            out.append(txt)
+            continue
+        lead = txt[: len(txt) - len(txt.lstrip(" "))]
+        trail = txt[len(txt.rstrip(" ")) :]
+        core = txt.strip(" ")
+        if va == "superscript":
+            core = f"<sup>{core}</sup>"
+            has_rich = True
+        elif va == "subscript":
+            core = f"<sub>{core}</sub>"
+            has_rich = True
+        if itl:
+            core = f"<i>{core}</i>"
+            has_rich = True
+        if b and not (is_heading and all_bold):
+            core = f"<b>{core}</b>"
+            has_rich = True
+        out.append(f"{lead}{core}{trail}")
+    return "".join(out), inline_maths, has_rich
+
+
 def _has_mixed_run_formatting(p) -> bool:
     sigs = set()
     for r in p.findall(f"{W}r"):
-        txt = "".join(t.text or "" for t in r.findall(f"{W}t"))
-        if not txt.strip():
+        if not _run_plain_text(r).strip():
             continue
-        rpr = r.find(f"{W}rPr")
-        if rpr is None:
-            sigs.add((False, False, "", ""))
-            continue
-        b_el = rpr.find(f"{W}b")
-        i_el = rpr.find(f"{W}i")
-        va_el = rpr.find(f"{W}vertAlign")
-        u_el = rpr.find(f"{W}u")
-        b = b_el is not None and (b_el.get(f"{W}val", "1") not in ("0", "false"))
-        it = i_el is not None and (i_el.get(f"{W}val", "1") not in ("0", "false"))
-        va = va_el.get(f"{W}val", "") if va_el is not None else ""
-        u = u_el.get(f"{W}val", "") if (u_el is not None and u_el.get(f"{W}val", "") != "none") else ""
-        sigs.add((b, it, va, u))
+        sigs.add(_run_flags(r))
         if len(sigs) > 1:
             return True
     return False
 
 
-def _has_complex_inline(el) -> str:
-    if el.find(f".//{W}fldChar") is not None or el.find(f".//{W}fldSimple") is not None:
+def _has_complex_inline(el, allow_inline_math: bool = False) -> str:
+    if el.find(f".//{W}fldChar") is not None or el.find(f".//{W}fldSimple") is not None or el.find(f".//{W}instrText") is not None:
         return "含 Word 域代码 / 交叉引用 / 文献引用（保护只读，防破坏域代码）"
     if el.find(f".//{W}commentRangeStart") is not None or el.find(f".//{W}commentRangeEnd") is not None or el.find(f".//{W}commentReference") is not None:
         return "含 Word 审阅批注（保护只读，防丢失批注）"
@@ -330,12 +411,20 @@ def _has_complex_inline(el) -> str:
         return "含嵌入 OLE 对象 / 图表（保护只读）"
     if el.find(f".//{W}hyperlink") is not None:
         return "含超链接节点（保护只读）"
-    if el.find(f".//{M}oMath") is not None or el.find(f".//{M}oMathPara") is not None:
-        return "含 Word 原生公式（Phase 1 保护只读，防破坏 OMML）"
+    if el.find(f".//{W}sym") is not None:
+        return "含 Word 特殊符号节点 <w:sym>（保护只读，防丢失符号）"
+    if el.find(f".//{MC}AlternateContent") is not None:
+        return "含 Word 兼容性图形/公式对象 <mc:AlternateContent>（保护只读）"
+    if el.find(f".//{W}smartTag") is not None or el.find(f".//{W}customXml") is not None:
+        return "含 Word 智能标签 / 自定义 XML 节点（保护只读）"
+    if el.find(f".//{M}oMathPara") is not None:
+        return "含 Word 独立公式（保护只读，防破坏 OMML）"
+    if not allow_inline_math and el.find(f".//{M}oMath") is not None:
+        return "含 Word 原生公式（表格内保护只读，防破坏 OMML）"
     if el.find(f".//{W}drawing") is not None:
         return "含内嵌图形对象（保护只读）"
-    if _local(el.tag) == "p" and _has_mixed_run_formatting(el):
-        return "含段内多样式混排（上下标/局部加粗斜体，保护只读防扁平化）"
+    if not allow_inline_math and _local(el.tag) == "p" and _has_mixed_run_formatting(el):
+        return "含段内多样式混排（保护只读防扁平化）"
     return ""
 
 
@@ -530,8 +619,7 @@ def parse_docx(docx_path: str) -> dict:
             is_cap = bool(re.search(r"caption|题注", f"{style_id} {style_name}", re.I)) or bool(
                 re.match(r"^(?:图|表)\s*[0-9A-Za-z]+[-—.][0-9A-Za-z]+", txt.strip())
             )
-            complex_reason = _has_complex_inline(child)
-            has_inline_math = child.find(f".//{M}oMath") is not None
+            complex_reason = _has_complex_inline(child, allow_inline_math=True)
 
             if lvl > 0:
                 btype, role = "heading", f"h{min(3, lvl)}"
@@ -542,15 +630,20 @@ def parse_docx(docx_path: str) -> dict:
             else:
                 btype, role = "paragraph", "paragraph"
 
+            is_hd = lvl > 0
+            raw_edit, inline_maths, has_rich = _serialize_p_editable(child, is_heading=is_hd) if not complex_reason else (txt, [], False)
             blk = {
                 "bodyIndex": idx, "startLine": idx, "endLine": idx,
                 "type": btype, "role": role, "level": lvl, "styleId": style_id,
-                "raw": txt,
+                "raw": raw_edit or txt,
                 "editable": not bool(complex_reason),
                 "protectedReason": complex_reason,
+                "hasRich": bool(has_rich),
             }
-            if has_inline_math:
-                blk["htmlPreview"] = _p_inline_html(child)
+            if inline_maths:
+                blk["inlineMaths"] = inline_maths
+            if has_rich or child.find(f".//{M}oMath") is not None:
+                blk["htmlPreview"] = _p_inline_html(child, is_heading=is_hd)
             blocks.append(blk)
             plain_lines.append(txt)
 
@@ -877,7 +970,8 @@ def _apply_role_spec_to_p(p, role: str, spec: dict, style_ids: dict = None, pres
     for r in p.findall(f"{W}r"):
         if r.find(f"{W}drawing") is not None:
             continue
-        _set_rpr_from_spec(_ensure_first(r, "rPr"), fn_cn, fn_en, sz_pt, bold=bold)
+        run_bold = bold if role in ("h1", "h2", "h3") else _run_flags(r)[0]
+        _set_rpr_from_spec(_ensure_first(r, "rPr"), fn_cn, fn_en, sz_pt, bold=run_bold)
 
 
 def _apply_tbl_spec(tbl, spec: dict):
@@ -925,7 +1019,7 @@ def _resolve_style_ids(zin: zipfile.ZipFile) -> dict:
     meta = _load_style_meta(zin)
     for sid, info in meta.items():
         nm = (info.get("name") or "").lower()
-        if sid.lower() in ("normal", "a") or nm in ("normal", "正文"):
+        if nm in ("normal", "正文") or sid.lower() == "normal":
             ids["normal"] = sid
         elif re.search(r"caption|题注", f"{sid} {nm}", re.I):
             ids["caption"] = sid
@@ -959,29 +1053,126 @@ def _rewrite_docx_xml_atomic(docx_path: str, new_doc_root):
                 pass
 
 
-def _replace_p_runs_preserving_props(p, new_text: str):
-    ppr = p.find(f"{W}pPr")
-    dom_rpr = None
-    for r in p.findall(f"{W}r"):
-        rpr = r.find(f"{W}rPr")
-        if rpr is not None:
-            dom_rpr = copy.deepcopy(rpr)
-            break
-    if dom_rpr is None and ppr is not None and ppr.find(f"{W}rPr") is not None:
-        dom_rpr = copy.deepcopy(ppr.find(f"{W}rPr"))
+INLINE_TAG_TOKEN_RE = re.compile(r"(⟦公式(\d+)⟧|<(/)?(b|i|sup|sub)>)")
 
-    keep_bookmarks_start = [copy.deepcopy(el) for el in p if _local(el.tag) == "bookmarkStart"]
-    keep_bookmarks_end = [copy.deepcopy(el) for el in p if _local(el.tag) == "bookmarkEnd"]
-    for ch in list(p):
-        if _local(ch.tag) != "pPr":
-            p.remove(ch)
 
-    for bm in keep_bookmarks_start:
-        p.append(bm)
-    lines = str(new_text).replace("\r\n", "\n").split("\n")
+def _parse_inline_tokens(s: str):
+    tokens = []
+    pos = 0
+    for m in INLINE_TAG_TOKEN_RE.finditer(s):
+        if m.start() > pos:
+            tokens.append(("text", s[pos : m.start()]))
+        if m.group(2) is not None:
+            tokens.append(("math", int(m.group(2)), m.group(0)))
+        elif m.group(3):
+            tokens.append(("close", m.group(4), m.group(0)))
+        else:
+            tokens.append(("open", m.group(4), m.group(0)))
+        pos = m.end()
+    if pos < len(s):
+        tokens.append(("text", s[pos:]))
+
+    matched = set()
+    stack = []
+    for idx, tok in enumerate(tokens):
+        if tok[0] == "open":
+            stack.append((tok[1], idx))
+        elif tok[0] == "close":
+            tag = tok[1]
+            match_pos = -1
+            for si in range(len(stack) - 1, -1, -1):
+                if stack[si][0] == tag:
+                    match_pos = si
+                    break
+            if match_pos != -1:
+                matched.add(stack[match_pos][1])
+                matched.add(idx)
+                del stack[match_pos:]
+
+    events = []
+    b_depth = 0
+    i_depth = 0
+    va_stack = []
+
+    def cur_state():
+        return (b_depth > 0, i_depth > 0, va_stack[-1] if va_stack else "")
+
+    def push_text(chunk: str):
+        if not chunk:
+            return
+        st = cur_state()
+        if events and events[-1][0] == "text" and events[-1][2] == st:
+            events[-1] = ("text", events[-1][1] + chunk, st)
+        else:
+            events.append(("text", chunk, st))
+
+    for idx, tok in enumerate(tokens):
+        kind = tok[0]
+        if kind == "text":
+            push_text(tok[1])
+        elif kind == "math":
+            events.append(("math", tok[1], tok[2], cur_state()))
+        elif kind == "open":
+            if idx in matched:
+                tag = tok[1]
+                if tag == "b":
+                    b_depth += 1
+                elif tag == "i":
+                    i_depth += 1
+                elif tag == "sup":
+                    va_stack.append("superscript")
+                elif tag == "sub":
+                    va_stack.append("subscript")
+            else:
+                push_text(tok[2])
+        elif kind == "close":
+            if idx in matched:
+                tag = tok[1]
+                if tag == "b":
+                    b_depth = max(0, b_depth - 1)
+                elif tag == "i":
+                    i_depth = max(0, i_depth - 1)
+                elif tag in ("sup", "sub"):
+                    target_va = "superscript" if tag == "sup" else "subscript"
+                    for si in range(len(va_stack) - 1, -1, -1):
+                        if va_stack[si] == target_va:
+                            del va_stack[si]
+                            break
+            else:
+                push_text(tok[2])
+    return events
+
+
+def _strip_bookmarks(node):
+    for bm_tag in (f"{W}bookmarkStart", f"{W}bookmarkEnd"):
+        for bm_el in list(node.findall(f".//{bm_tag}")):
+            parent = bm_el.getparent()
+            if parent is not None:
+                parent.remove(bm_el)
+    return node
+
+
+def _append_text_run(p, text: str, base_rpr, *, bold: bool = False, italic: bool = False, vert_align: str = ""):
+    if not text:
+        return
     r = etree.SubElement(p, f"{W}r")
-    if dom_rpr is not None:
-        r.append(dom_rpr)
+    rpr = copy.deepcopy(base_rpr) if base_rpr is not None else None
+    if bold or italic or vert_align:
+        if rpr is None:
+            rpr = etree.Element(f"{W}rPr")
+        if bold:
+            for bt in ("b", "bCs"):
+                el = _ensure_ordered(rpr, bt, RPR_ORDER)
+                el.attrib.pop(f"{W}val", None)
+        if italic:
+            for it_t in ("i", "iCs"):
+                el = _ensure_ordered(rpr, it_t, RPR_ORDER)
+                el.attrib.pop(f"{W}val", None)
+        if vert_align:
+            _ensure_ordered(rpr, "vertAlign", RPR_ORDER).set(f"{W}val", vert_align)
+    if rpr is not None:
+        r.append(rpr)
+    lines = str(text).replace("\r\n", "\n").split("\n")
     for li, ln in enumerate(lines):
         if li > 0:
             etree.SubElement(r, f"{W}br")
@@ -993,6 +1184,104 @@ def _replace_p_runs_preserving_props(p, new_text: str):
             if seg.startswith(" ") or seg.endswith(" ") or "  " in seg:
                 t.set(f"{{{XML_NS}}}space", "preserve")
             t.text = seg
+
+
+def _select_dominant_rpr(p, *, parse_inline: bool = True, is_heading: bool = False):
+    runs = p.findall(f"{W}r")
+    non_empty_flags = []
+    best_plain_len = -1
+    best_plain_rpr = None
+    has_plain_run = False
+    for r in runs:
+        txt = _run_plain_text(r)
+        fl = _run_flags(r)
+        stripped = txt.strip()
+        if stripped:
+            non_empty_flags.append(fl)
+            if not fl[0] and not fl[1] and not fl[2]:
+                has_plain_run = True
+                if len(stripped) > best_plain_len:
+                    best_plain_len = len(stripped)
+                    best_plain_rpr = r.find(f"{W}rPr")
+
+    all_bold = bool(non_empty_flags) and all(f[0] for f in non_empty_flags)
+    all_italic = bool(non_empty_flags) and all(f[1] for f in non_empty_flags)
+
+    dom_rpr = None
+    if has_plain_run:
+        if best_plain_rpr is not None:
+            dom_rpr = copy.deepcopy(best_plain_rpr)
+    else:
+        for r in runs:
+            rpr = r.find(f"{W}rPr")
+            if rpr is not None and not _run_flags(r)[2]:
+                dom_rpr = copy.deepcopy(rpr)
+                break
+        if dom_rpr is None:
+            for r in runs:
+                rpr = r.find(f"{W}rPr")
+                if rpr is not None:
+                    dom_rpr = copy.deepcopy(rpr)
+                    break
+        if dom_rpr is None:
+            ppr = p.find(f"{W}pPr")
+            if ppr is not None and ppr.find(f"{W}rPr") is not None:
+                dom_rpr = copy.deepcopy(ppr.find(f"{W}rPr"))
+
+    keep_bold = (is_heading and all_bold) or (not parse_inline and all_bold)
+    keep_italic = (not parse_inline and all_italic)
+    if dom_rpr is not None:
+        strip_tags = ["vertAlign"]
+        if not keep_bold:
+            strip_tags.extend(["b", "bCs"])
+        if not keep_italic:
+            strip_tags.extend(["i", "iCs"])
+        for tag in strip_tags:
+            for el in list(dom_rpr.findall(f"{W}{tag}")):
+                dom_rpr.remove(el)
+        if len(dom_rpr) == 0:
+            dom_rpr = None
+    if keep_bold:
+        if dom_rpr is None:
+            dom_rpr = etree.Element(f"{W}rPr")
+        el = _ensure_ordered(dom_rpr, "b", RPR_ORDER)
+        el.attrib.pop(f"{W}val", None)
+    return dom_rpr
+
+
+def _replace_p_runs_preserving_props(p, new_text: str, parse_inline: bool = True, is_heading: bool = False):
+    dom_rpr = _select_dominant_rpr(p, parse_inline=parse_inline, is_heading=is_heading)
+
+    orig_maths = [copy.deepcopy(el) for el in p if _local(el.tag) == "oMath"]
+    keep_bookmarks_start = [copy.deepcopy(el) for el in p if _local(el.tag) == "bookmarkStart"]
+    keep_bookmarks_end = [copy.deepcopy(el) for el in p if _local(el.tag) == "bookmarkEnd"]
+    for ch in list(p):
+        if _local(ch.tag) != "pPr":
+            p.remove(ch)
+
+    for bm in keep_bookmarks_start:
+        p.append(bm)
+    s = str(new_text).replace("\r\n", "\n")
+    if not parse_inline:
+        if s:
+            _append_text_run(p, s, dom_rpr)
+    else:
+        used_maths = set()
+        for ev in _parse_inline_tokens(s):
+            if ev[0] == "text":
+                b, itl, va = ev[2]
+                _append_text_run(p, ev[1], dom_rpr, bold=b, italic=itl, vert_align=va)
+            elif ev[0] == "math":
+                mi, raw_tok, (b, itl, va) = ev[1], ev[2], ev[3]
+                if 1 <= mi <= len(orig_maths):
+                    node = copy.deepcopy(orig_maths[mi - 1])
+                    if mi in used_maths:
+                        _strip_bookmarks(node)
+                    else:
+                        used_maths.add(mi)
+                    p.append(node)
+                else:
+                    _append_text_run(p, raw_tok, dom_rpr, bold=b, italic=itl, vert_align=va)
     for bm in keep_bookmarks_end:
         p.append(bm)
 
@@ -1024,12 +1313,11 @@ def _make_new_paragraph(body, ref_idx: int, text: str, role: str, spec: dict, st
         for bad in ppr.findall(f"{W}sectPr"):
             ppr.remove(bad)
         new_p.append(ppr)
-        for r in ref_p.findall(f"{W}r"):
-            if r.find(f"{W}rPr") is not None:
-                r_el = etree.SubElement(new_p, f"{W}r")
-                r_el.append(copy.deepcopy(r.find(f"{W}rPr")))
-                break
-    _replace_p_runs_preserving_props(new_p, text)
+        dom_seed = _select_dominant_rpr(ref_p, parse_inline=True, is_heading=False)
+        if dom_seed is not None:
+            r_el = etree.SubElement(new_p, f"{W}r")
+            r_el.append(dom_seed)
+    _replace_p_runs_preserving_props(new_p, text, parse_inline=True, is_heading=role in ("h1", "h2", "h3"))
     if spec:
         _apply_role_spec_to_p(new_p, role or "paragraph", spec, style_ids)
     return new_p
@@ -1051,6 +1339,7 @@ def patch_docx(docx_path: str, payload: dict) -> dict:
     enforce_spec = bool(payload.get("enforceSpec", False))
 
     with zipfile.ZipFile(abs_path, "r") as zin:
+        style_meta = _load_style_meta(zin)
         style_ids = _resolve_style_ids(zin)
         doc_root = _parse_xml_safe(_read_zip_capped(zin, "word/document.xml"))
     body = doc_root.find(f"{W}body")
@@ -1071,15 +1360,16 @@ def patch_docx(docx_path: str, payload: dict) -> dict:
             raise ValueError("该段落包含页面分节符（控制页眉/页边距），为保护排版已禁止删除")
         if target.find(f".//{W}bookmarkStart") is not None or target.find(f".//{W}bookmarkEnd") is not None:
             raise ValueError("该块含交叉引用书签标记，为防止交叉引用失效已禁止删除")
-        if loc == "sdt" or _has_complex_inline(target) or (loc == "tbl" and _has_complex_table(target)):
+        if loc == "sdt" or _has_complex_inline(target, allow_inline_math=True) or (loc == "tbl" and _has_complex_table(target)):
             raise ValueError("该块含 Word 保护对象（公式/域代码/目录/图片/批注/合并表），Phase 1 禁止直接删除")
         body.remove(target)
     elif op == "update":
         if loc == "p":
-            reason = _has_complex_inline(target)
+            reason = _has_complex_inline(target, allow_inline_math=True)
             if reason:
                 raise ValueError(f"受保护节点不可直接文本改写: {reason}")
-            _replace_p_runs_preserving_props(target, str(payload.get("text") or ""))
+            is_hd = (role in ("h1", "h2", "h3")) if role else (_detect_heading_level(target, style_meta) > 0)
+            _replace_p_runs_preserving_props(target, str(payload.get("text") or ""), parse_inline=True, is_heading=is_hd)
             if spec and (enforce_spec or role):
                 _apply_role_spec_to_p(target, role or "paragraph", spec, style_ids)
         elif loc == "tbl":
@@ -1099,7 +1389,7 @@ def patch_docx(docx_path: str, payload: dict) -> dict:
                 for c_i, tc in enumerate(tcs):
                     ps = tc.findall(f"{W}p")
                     if ps:
-                        _replace_p_runs_preserving_props(ps[0], str(rows[r_i][c_i]))
+                        _replace_p_runs_preserving_props(ps[0], str(rows[r_i][c_i]), parse_inline=False)
             if spec and enforce_spec:
                 _apply_tbl_spec(target, spec)
         else:
@@ -1151,7 +1441,7 @@ def apply_spec_to_docx(docx_path: str, spec: dict, expected_hash: str = "") -> d
                 _ensure_ordered(ppr, "jc", PPR_ORDER).set(f"{W}val", "center")
                 continue
             txt = _p_text(child).strip()
-            if not txt or _has_complex_inline(child):
+            if not txt or _has_complex_inline(child, allow_inline_math=True):
                 continue
             lvl = _detect_heading_level(child, style_meta)
             has_num = child.find(f"{W}pPr/{W}numPr") is not None

@@ -17,6 +17,12 @@
     presets: [],
     presetId: 'cn-thesis',
     capabilities: null,
+    hostMode: window.__WORD_PREVIEW_HOST__ || 'standalone',
+    agentDispatch: { agyAgentApi: false, proposalCliPath: '' },
+    figureTags: {},
+    blockTags: {},
+    proposals: [],
+    dispatchBusy: false,
     autoRefresh: true,
     rendering: false,
     zoomMode: 'fit',
@@ -54,6 +60,45 @@
     if (!sa || !sb) return false;
     const isCaseSensitive = state.capabilities && state.capabilities.platform === 'linux';
     return isCaseSensitive ? sa === sb : sa.toLowerCase() === sb.toLowerCase();
+  }
+
+  function normRelKey(src) {
+    let s = String(src || '').trim();
+    const m = s.match(/^(.*?\.(?:png|jpe?g|gif|webp|svg|bmp))(?:[?#].*)?$/i);
+    s = m ? m[1] : s.split(/[?#]/)[0];
+    try { s = decodeURIComponent(s); } catch {}
+    return s.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+  }
+
+  function postToHostParent(payload) {
+    const mode = state.hostMode || window.__WORD_PREVIEW_HOST__ || '';
+    if (window.parent && window.parent !== window && (mode === 'vscode' || Boolean(window.sidecar))) {
+      try { window.parent.postMessage(payload, '*'); } catch {}
+    }
+  }
+
+  function formatDispatchError(err) {
+    const raw = (err && typeof err === 'object' && typeof err.message === 'string')
+      ? err.message
+      : String(err || '未知错误');
+    const trimmed = raw.trim();
+    const tryParse = (str) => {
+      try {
+        const obj = JSON.parse(str);
+        if (obj && typeof obj.error === 'string' && obj.error.trim()) return obj.error.trim();
+      } catch {}
+      return '';
+    };
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      const parsed = tryParse(trimmed);
+      if (parsed) return parsed;
+    }
+    const idx = trimmed.indexOf('{');
+    if (idx > 0 && trimmed.endsWith('}')) {
+      const parsed = tryParse(trimmed.slice(idx));
+      if (parsed) return parsed;
+    }
+    return trimmed || '未知错误';
   }
 
   function findUniqueLineSlice(haystack, needle) {
@@ -246,7 +291,7 @@
     if ($('mdEditor')) $('mdEditor').readOnly = isDocx;
     if ($('paperHintFoot')) {
       $('paperHintFoot').textContent = isDocx
-        ? '点击任意段落/标题/表格原地改写（按所选学校规范锁定格式） · 公式/目录/域代码自动保护 · 改前自动进历史时光机'
+        ? '点击任意段落/标题/表格原地改写（按所选规范自动排版） · 公式/目录/域代码自动保护 · 改前自动进历史时光机'
         : '点击任意段落/公式/表格原地编辑 · Ctrl+S 保存 · 改完实时同步原文件';
     }
   }
@@ -390,6 +435,9 @@
 
     state.filePath = data.path;
     state.docKind = isDocx ? 'docx' : (data.docKind || (/\.tex$/i.test(data.path) ? 'tex' : 'md'));
+    state.figureTags = {};
+    state.blockTags = {};
+    state.proposals = [];
     state.eol = content.includes('\r\n') ? '\r\n' : '\n';
     state.mtimeMs = data.mtimeMs;
     state.contentHash = data.contentHash || '';
@@ -424,9 +472,7 @@
       clearShadowDraft(data.path);
       toast('磁盘文件已被外部更新，已加载最新磁盘版本以防覆盖');
     }
-    if (window.parent && window.parent !== window) {
-      try { window.parent.postMessage({ type: 'mdwp:file-opened', path: data.path }, '*'); } catch {}
-    }
+    postToHostParent({ type: 'mdwp:file-opened', path: data.path });
     if (window.sidecar && window.sidecar.ui && typeof window.sidecar.ui.setTabTitle === 'function') {
       try { window.sidecar.ui.setTabTitle(`${baseName(data.path)} · PaperPane`); } catch {}
     }
@@ -459,6 +505,9 @@
     lastConflictDiskHash = '';
     state.filePath = '';
     state.docKind = 'md';
+    state.figureTags = {};
+    state.blockTags = {};
+    state.proposals = [];
     state.mtimeMs = 0;
     state.contentHash = '';
     state.assetsStamp = '';
@@ -1473,7 +1522,15 @@
         }
       } catch {}
     }
-    const file = dt && dt.files && dt.files[0] ? dt.files[0] : null;
+    let file = dt && dt.files && dt.files[0] ? dt.files[0] : null;
+    if (!file && dt && dt.items) {
+      for (const it of Array.from(dt.items)) {
+        if (it.kind === 'file') {
+          const f = it.getAsFile();
+          if (f) { file = f; break; }
+        }
+      }
+    }
     if (file && file.path) candidates.unshift(file.path);
     return { candidates, file };
   }
@@ -1538,50 +1595,74 @@
 
   function bindDragAndDrop() {
     let draggingInsideEditor = false;
+    let lastHoverZone = 'edit';
+    let hideTimer = null;
     const overlay = $('dropOverlay');
     const zoneEdit = $('dropZoneEdit');
     const zoneFormat = $('dropZoneFormat');
 
     function setZoneHighlight(zone) {
+      if (zone) lastHoverZone = zone;
       if (zoneEdit) zoneEdit.classList.toggle('is-over', zone === 'edit');
       if (zoneFormat) zoneFormat.classList.toggle('is-over', zone === 'format');
     }
+    function showOverlayFor(clientX, clientY) {
+      clearTimeout(hideTimer);
+      if (overlay && overlay.classList.contains('hidden')) overlay.classList.remove('hidden');
+      const formatOpen = Boolean($('formatModal') && !$('formatModal').classList.contains('hidden'));
+      const z = (clientX || clientY) ? zoneAtPoint(clientX, clientY) : (formatOpen ? 'format' : 'edit');
+      setZoneHighlight(z);
+    }
     function hideOverlay() {
+      clearTimeout(hideTimer);
+      lastHoverZone = 'edit';
       setZoneHighlight('');
       if (overlay) overlay.classList.add('hidden');
     }
+    function scheduleHideOverlay(ms = 180) {
+      clearTimeout(hideTimer);
+      hideTimer = setTimeout(hideOverlay, ms);
+    }
     function zoneAtPoint(clientX, clientY) {
-      if (zoneFormat) {
+      if (!clientX && !clientY) return lastHoverZone || 'edit';
+      if (zoneFormat && overlay && !overlay.classList.contains('hidden')) {
         const r = zoneFormat.getBoundingClientRect();
-        if (clientY >= r.top && clientY <= r.bottom && clientX >= r.left && clientX <= r.right) return 'format';
+        if (r.height > 0 && clientY >= r.top && clientY <= r.bottom && clientX >= r.left && clientX <= r.right) return 'format';
+        if (r.height > 0) return 'edit';
       }
-      return 'edit';
+      return lastHoverZone || 'edit';
     }
 
-    $('mdEditor').addEventListener('dragstart', () => { draggingInsideEditor = true; });
+    document.addEventListener('dragstart', (e) => {
+      const t = e && e.target;
+      const el = t && t.nodeType === 1 ? t : (t && t.parentElement);
+      if (el && typeof el.closest === 'function' && el.closest('textarea, input')) {
+        draggingInsideEditor = true;
+      }
+    }, true);
     document.addEventListener('dragend', () => { draggingInsideEditor = false; hideOverlay(); });
     window.addEventListener('blur', hideOverlay);
 
     window.addEventListener('dragenter', (e) => {
       if (draggingInsideEditor) return;
       e.preventDefault();
-      if (overlay) overlay.classList.remove('hidden');
-      const formatOpen = Boolean($('formatModal') && !$('formatModal').classList.contains('hidden'));
-      setZoneHighlight(formatOpen ? 'format' : zoneAtPoint(e.clientX, e.clientY));
+      showOverlayFor(e.clientX, e.clientY);
     }, true);
 
     window.addEventListener('dragover', (e) => {
       if (draggingInsideEditor) return;
       e.preventDefault();
       if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
-      if (overlay && overlay.classList.contains('hidden')) overlay.classList.remove('hidden');
-      setZoneHighlight(zoneAtPoint(e.clientX, e.clientY));
+      showOverlayFor(e.clientX, e.clientY);
     }, true);
 
     window.addEventListener('dragleave', (e) => {
       if (draggingInsideEditor) return;
-      if (e.clientX <= 0 || e.clientY <= 0 || e.clientX >= window.innerWidth || e.clientY >= window.innerHeight || !e.relatedTarget) {
-        hideOverlay();
+      if (e.relatedTarget && overlay && overlay.contains(e.relatedTarget)) return;
+      if (e.clientX <= 0 || e.clientY <= 0 || e.clientX >= window.innerWidth || e.clientY >= window.innerHeight) {
+        scheduleHideOverlay(80);
+      } else {
+        scheduleHideOverlay(220);
       }
     }, true);
 
@@ -1597,6 +1678,10 @@
       const dt = e.dataTransfer;
       if (!dt) return;
       const { candidates, file } = extractDropCandidates(dt);
+      if (!file && !candidates.length) {
+        toast('未在拖入内容中检测到文件或路径链接（若是外部窗口拖入被系统拦截，可点左上角「选择文件」或粘贴路径打开）', true);
+        return;
+      }
       dropBusy = true;
 
       try {
@@ -1625,6 +1710,9 @@
             ++fileSessionSeq;
             state.filePath = '';
             state.docKind = /\.tex$/i.test(file.name) ? 'tex' : 'md';
+            state.figureTags = {};
+            state.blockTags = {};
+            state.proposals = [];
             state.contentHash = '';
             state.mtimeMs = 0;
             state.dirty = true;
@@ -1668,13 +1756,18 @@
     if (!mdPath || !paperEditor) return;
     const res = await api(`/api/figure-tags?file=${encodeURIComponent(mdPath)}`);
     if (expectedSeq !== fileSessionSeq || !isSameFilePath(mdPath, state.filePath)) return;
-    paperEditor.setFigureTags(res.byRel || {});
+    state.figureTags = res.byRel || {};
+    paperEditor.setFigureTags(state.figureTags);
   }
 
   async function saveFigureTagItem(payload) {
+    const seq = fileSessionSeq;
     try {
       const res = await api('/api/figure-tags', { method: 'POST', body: payload });
-      if (res && res.tagsStamp) state.tagsStamp = res.tagsStamp;
+      if (seq === fileSessionSeq && isSameFilePath(payload && payload.mdPath, state.filePath)) {
+        if (res && res.tagsStamp) state.tagsStamp = res.tagsStamp;
+        state.figureTags = res.byRel || {};
+      }
       toast(payload.status === 'none' ? '已清除图片标签' : '已保存图片修改标签（不改 .md）');
       return res.byRel || {};
     } catch (err) {
@@ -1687,13 +1780,18 @@
     if (!mdPath || !paperEditor) return;
     const res = await api(`/api/block-tags?file=${encodeURIComponent(mdPath)}`);
     if (expectedSeq !== fileSessionSeq || !isSameFilePath(mdPath, state.filePath)) return;
-    paperEditor.setBlockTags(res.byAnchor || {});
+    state.blockTags = res.byAnchor || {};
+    paperEditor.setBlockTags(state.blockTags);
   }
 
   async function saveBlockTagItem(payload) {
+    const seq = fileSessionSeq;
     try {
       const res = await api('/api/block-tags', { method: 'POST', body: payload });
-      if (res && res.tagsStamp) state.tagsStamp = res.tagsStamp;
+      if (seq === fileSessionSeq && isSameFilePath(payload && payload.mdPath, state.filePath)) {
+        if (res && res.tagsStamp) state.tagsStamp = res.tagsStamp;
+        state.blockTags = res.byAnchor || {};
+      }
       toast(payload.status === 'none' ? '已清除段落标签' : '已保存段落修改标签（不改 .md）');
       return res.byAnchor || {};
     } catch (err) {
@@ -1707,6 +1805,7 @@
     const res = await api(`/api/proposals?file=${encodeURIComponent(mdPath)}`);
     if (expectedSeq !== fileSessionSeq || !isSameFilePath(mdPath, state.filePath)) return;
     const items = res.items || [];
+    state.proposals = items;
     if (paperEditor && paperEditor.setProposals) paperEditor.setProposals(items);
     if (reviewQueue) reviewQueue.setProposals(items);
   }
@@ -1808,38 +1907,268 @@
     });
   }
 
-  async function rejectProposal(prop, feedback) {
-    if (!prop || !prop.id) return;
+  function getDispatchMode() {
     try {
-      await api('/api/proposals/reject', { method: 'POST', body: { id: prop.id, feedback: feedback || '' } });
-      if (state.filePath) {
-        await Promise.all([
-          loadFigureTagsForFile(state.filePath).catch(() => {}),
-          loadBlockTagsForFile(state.filePath).catch(() => {}),
-          loadProposalsForFile(state.filePath).catch(() => {}),
-        ]);
+      const saved = localStorage.getItem('wp_dispatch_mode');
+      if (saved && ['main', 'new_conv', 'comment', 'copy'].includes(saved)) return saved;
+    } catch {}
+    return 'main';
+  }
+
+  function setDispatchMode(m) {
+    const valid = ['main', 'new_conv', 'comment', 'copy'].includes(m) ? m : 'main';
+    try { localStorage.setItem('wp_dispatch_mode', valid); } catch {}
+  }
+
+  async function dispatchPromptToAgent(prompt, { title = 'PaperPane 论文修改', selection = '', mode = getDispatchMode() } = {}) {
+    const sc = window.sidecar || null;
+    const canAgyAgent = Boolean(state.agentDispatch && state.agentDispatch.agyAgentApi && sc && sc.agent);
+    const canComment = Boolean(sc && sc.ui && typeof sc.ui.addArtifactComment === 'function');
+    const isVscode = (state.hostMode === 'vscode' || window.__WORD_PREVIEW_HOST__ === 'vscode') && window.parent && window.parent !== window;
+    let fallbackReason = '';
+
+    if (mode === 'comment' && canComment) {
+      sc.ui.addArtifactComment({
+        id: `pp_${Date.now().toString(36)}`,
+        uri: state.filePath ? `file:///${state.filePath.replace(/\\/g, '/')}` : 'paperpane://current',
+        comment: prompt,
+        selection: String(selection || '').slice(0, 240),
+        pageTitle: baseName(state.filePath),
+      });
+      toast('已挂入主对话输入框，点发送即可让主对话派发子代理修改');
+      return { ok: true, channel: 'comment' };
+    }
+    if (mode === 'new_conv' && canAgyAgent && typeof sc.agent.startConversation === 'function') {
+      try {
+        await sc.agent.startConversation(prompt, title);
+        toast('已自动开启独立子对话修改（不占主对话），完成后将原地弹 Diff 供采纳或拒绝');
+        return { ok: true, channel: 'agy_new_conv' };
+      } catch (err) {
+        fallbackReason = `新开子对话失败: ${formatDispatchError(err)}`;
       }
-      toast('已打回提案并记录退回意见，主对话/子代理可直接读取二改');
+    }
+    if (mode === 'main' && canAgyAgent && typeof sc.agent.sendMessage === 'function') {
+      try {
+        await sc.agent.sendMessage(prompt);
+        toast('已自动发给主对话开启独立子代理修改，完成后将原地弹 Diff 供你选择采纳或拒绝');
+        return { ok: true, channel: 'agy_main' };
+      } catch (err) {
+        if (canComment) {
+          sc.ui.addArtifactComment({
+            id: `pp_${Date.now().toString(36)}`,
+            uri: state.filePath ? `file:///${state.filePath.replace(/\\/g, '/')}` : 'paperpane://current',
+            comment: prompt,
+            selection: String(selection || '').slice(0, 240),
+            pageTitle: baseName(state.filePath),
+          });
+          toast('主对话直发受限，已自动挂入主对话输入框（点发送即可触发子代理）');
+          return { ok: true, channel: 'comment_fallback' };
+        }
+        fallbackReason = `直发主对话失败: ${formatDispatchError(err)}`;
+      }
+    }
+    if (mode !== 'copy' && isVscode) {
+      postToHostParent({ type: 'mdwp:dispatch-agent', prompt });
+      await copyTextSafe(prompt);
+      toast('已向 IDE 对话区转发派单并同步复制剪贴板，改完后原地弹 Diff 供采纳或拒绝');
+      return { ok: true, channel: 'vscode' };
+    }
+    const ok = await copyTextSafe(prompt);
+    if (fallbackReason) {
+      toast(ok ? `${fallbackReason}（已自动复制指令到剪贴板）` : `${fallbackReason}，且剪贴板复制失败`, true);
+    } else {
+      toast(ok ? '已复制子代理派单指令，粘贴给主对话即可并发修改并原地弹 Diff' : '复制失败，请检查剪贴板权限', !ok);
+    }
+    return { ok, channel: 'clipboard' };
+  }
+
+  async function dispatchSingleTag(item, extraFeedback = '') {
+    if (!item || !state.filePath) return;
+    if (!window.ReviewQueue || typeof window.ReviewQueue.buildSingleTicketPrompt !== 'function') {
+      toast('审阅模块尚未就绪，请稍后重试', true);
+      return;
+    }
+    if (state.dispatchBusy) {
+      toast('正在派发中，请稍候…');
+      return;
+    }
+    const seq = fileSessionSeq;
+    const targetPath = item.mdPath || state.filePath;
+    state.dispatchBusy = true;
+    try {
+      const prompt = window.ReviewQueue.buildSingleTicketPrompt(item, {
+        proposalCliPath: state.agentDispatch.proposalCliPath || '',
+        extraFeedback,
+      });
+      const label = item.targetKind === 'figure' ? `改图: ${item.alt || item.relSrc}` : `改段: ${(item.snippet || '').slice(0, 24)}`;
+      const res = await dispatchPromptToAgent(prompt, { title: `PaperPane ${label}`, selection: item.snippet || item.alt || '' });
+      if (seq !== fileSessionSeq || !isSameFilePath(targetPath, state.filePath)) return;
+      if (!res || !res.ok) return;
+
+      const skipStatuses = new Set(['doing', 'review', 'done']);
+      if (item.targetKind === 'figure' && item.relSrc) {
+        const curTag = (state.figureTags && state.figureTags[normRelKey(item.relSrc)]) || null;
+        const curSt = String((curTag && curTag.status) || item.status || '').toLowerCase();
+        if (!skipStatuses.has(curSt)) {
+          await api('/api/figure-tags', { method: 'POST', body: { mdPath: targetPath, relSrc: item.relSrc, status: 'doing' } }).catch(() => {});
+          if (seq !== fileSessionSeq || !isSameFilePath(targetPath, state.filePath)) return;
+          await loadFigureTagsForFile(targetPath, seq).catch(() => {});
+        }
+      } else if (item.anchor) {
+        const curTag = (state.blockTags && state.blockTags[item.anchor]) || null;
+        const curSt = String((curTag && curTag.status) || item.status || '').toLowerCase();
+        if (!skipStatuses.has(curSt)) {
+          await api('/api/block-tags', { method: 'POST', body: { mdPath: targetPath, anchor: item.anchor, status: 'doing' } }).catch(() => {});
+          if (seq !== fileSessionSeq || !isSameFilePath(targetPath, state.filePath)) return;
+          await loadBlockTagsForFile(targetPath, seq).catch(() => {});
+        }
+      }
+    } finally {
+      state.dispatchBusy = false;
+    }
+  }
+
+  async function dispatchAllPendingTags(allProposals = [], forceCopy = false) {
+    if (!state.filePath) return toast('请先打开一个论文文档', true);
+    if (!window.ReviewQueue || typeof window.ReviewQueue.buildDispatchPromptText !== 'function') {
+      return toast('审阅模块尚未就绪，请稍后重试', true);
+    }
+    if (state.dispatchBusy) {
+      return toast('正在派发中，请稍候…');
+    }
+    const seq = fileSessionSeq;
+    const targetPath = state.filePath;
+    state.dispatchBusy = true;
+    try {
+      const [figs, blks] = await Promise.all([
+        api(`/api/figure-tags?file=${encodeURIComponent(targetPath)}`).catch(() => ({ items: [] })),
+        api(`/api/block-tags?file=${encodeURIComponent(targetPath)}`).catch(() => ({ items: [] })),
+      ]);
+      if (seq !== fileSessionSeq || !isSameFilePath(targetPath, state.filePath)) return;
+      const openFigs = (figs.items || []).filter((x) => x.status !== 'done');
+      const openBlks = (blks.items || []).filter((x) => x.status !== 'done');
+      const propsSource = (Array.isArray(allProposals) && allProposals.length) ? allProposals : (state.proposals || []);
+      const rej = propsSource.filter((x) => x && x.status === 'rejected');
+      if (!forceCopy && !openFigs.length && !openBlks.length && !rej.length) {
+        return toast('当前文档还没有待改标注，请先点击段落或插图上的「标记待改」');
+      }
+      const txt = window.ReviewQueue.buildDispatchPromptText(targetPath, openBlks, openFigs, rej, {
+        proposalCliPath: state.agentDispatch.proposalCliPath || '',
+      });
+      const res = await dispatchPromptToAgent(txt, {
+        title: `PaperPane 批量修改 · ${baseName(targetPath)}`,
+        mode: forceCopy ? 'copy' : getDispatchMode(),
+      });
+      if (seq !== fileSessionSeq || !isSameFilePath(targetPath, state.filePath)) return;
+      if (!forceCopy && res && res.ok) {
+        const skipStatuses = new Set(['doing', 'review', 'done']);
+        const figUpdates = openFigs.filter((f) => !skipStatuses.has(String(f.status || '').toLowerCase()));
+        const blkUpdates = openBlks.filter((b) => !skipStatuses.has(String(b.status || '').toLowerCase()));
+        if (figUpdates.length || blkUpdates.length) {
+          await Promise.all([
+            ...figUpdates.map((f) => api('/api/figure-tags', { method: 'POST', body: { mdPath: targetPath, relSrc: f.relSrc, status: 'doing' } }).catch(() => {})),
+            ...blkUpdates.map((b) => api('/api/block-tags', { method: 'POST', body: { mdPath: targetPath, anchor: b.anchor, status: 'doing' } }).catch(() => {})),
+          ]);
+          if (seq !== fileSessionSeq || !isSameFilePath(targetPath, state.filePath)) return;
+          await Promise.all([
+            loadFigureTagsForFile(targetPath, seq).catch(() => {}),
+            loadBlockTagsForFile(targetPath, seq).catch(() => {}),
+          ]);
+        }
+      }
     } catch (err) {
-      toast(`打回失败: ${err.message}`, true);
+      toast(`派发失败: ${err.message}`, true);
+    } finally {
+      state.dispatchBusy = false;
+    }
+  }
+
+  async function rejectProposal(prop, feedback, autoRedispatch = false) {
+    if (!prop || !prop.id) return;
+    const seq = fileSessionSeq;
+    const targetPath = state.filePath;
+    let redispatchItem = null;
+    await runSerializedProposalOp(async () => {
+      if (seq !== fileSessionSeq) return;
+      try {
+        await api('/api/proposals/reject', { method: 'POST', body: { id: prop.id, feedback: feedback || '' } });
+        if (seq !== fileSessionSeq || (targetPath && !isSameFilePath(targetPath, state.filePath))) return;
+        if (targetPath) {
+          await Promise.all([
+            loadFigureTagsForFile(targetPath, seq).catch(() => {}),
+            loadBlockTagsForFile(targetPath, seq).catch(() => {}),
+            loadProposalsForFile(targetPath, seq).catch(() => {}),
+          ]);
+        }
+        if (seq !== fileSessionSeq || (targetPath && !isSameFilePath(targetPath, state.filePath))) return;
+        if (autoRedispatch) {
+          let origTag = null;
+          if (prop.targetKind === 'figure') {
+            const relKey = normRelKey(prop.relSrc);
+            origTag = (relKey && state.figureTags && state.figureTags[relKey])
+              || Object.values(state.figureTags || {}).find((t) => t && (
+                (relKey && normRelKey(t.relSrc) === relKey)
+                || (prop.targetAbsPath && isSameFilePath(t.absPath, prop.targetAbsPath))
+              ))
+              || null;
+          } else {
+            origTag = (prop.anchor && state.blockTags && state.blockTags[prop.anchor])
+              || Object.values(state.blockTags || {}).find((t) => t && (
+                (prop.anchor && t.anchor === prop.anchor)
+                || (prop.key && t.key === prop.key)
+              ))
+              || null;
+          }
+          redispatchItem = {
+            targetKind: prop.targetKind,
+            mdPath: prop.mdPath || targetPath,
+            anchor: prop.anchor,
+            bodyIndex: prop.bodyIndex,
+            relSrc: prop.relSrc,
+            absPath: (origTag && origTag.absPath) || prop.targetAbsPath || prop.relSrc,
+            alt: (origTag && origTag.alt) || prop.alt || '',
+            startLine: (origTag && origTag.startLine) || prop.startLine || 0,
+            endLine: (origTag && origTag.endLine) || prop.endLine || 0,
+            rawText: prop.baseText || '',
+            snippet: (origTag && origTag.snippet) || (prop.baseText || '').slice(0, 80),
+            note: (origTag && origTag.note) ? origTag.note : '',
+            prevRationale: prop.rationale || '',
+            status: (origTag && origTag.status) || '',
+          };
+        } else {
+          toast('已打回提案并记录退回意见，主对话/子代理可直接读取二改');
+        }
+      } catch (err) {
+        toast(`打回失败: ${err.message}`, true);
+      }
+    });
+    if (redispatchItem && seq === fileSessionSeq && (!targetPath || isSameFilePath(targetPath, state.filePath))) {
+      await dispatchSingleTag(redispatchItem, feedback || '请按上一版问题重新优化');
     }
   }
 
   async function dismissProposal(prop) {
     if (!prop || !prop.id) return;
-    try {
-      await api('/api/proposals/dismiss', { method: 'POST', body: { id: prop.id } });
-      if (state.filePath) {
-        await Promise.all([
-          loadFigureTagsForFile(state.filePath).catch(() => {}),
-          loadBlockTagsForFile(state.filePath).catch(() => {}),
-          loadProposalsForFile(state.filePath).catch(() => {}),
-        ]);
+    const seq = fileSessionSeq;
+    const targetPath = state.filePath;
+    return runSerializedProposalOp(async () => {
+      if (seq !== fileSessionSeq) return;
+      try {
+        await api('/api/proposals/dismiss', { method: 'POST', body: { id: prop.id } });
+        if (seq !== fileSessionSeq || (targetPath && !isSameFilePath(targetPath, state.filePath))) return;
+        if (targetPath) {
+          await Promise.all([
+            loadFigureTagsForFile(targetPath, seq).catch(() => {}),
+            loadBlockTagsForFile(targetPath, seq).catch(() => {}),
+            loadProposalsForFile(targetPath, seq).catch(() => {}),
+          ]);
+        }
+        if (seq !== fileSessionSeq || (targetPath && !isSameFilePath(targetPath, state.filePath))) return;
+        toast('已选择不修改，原文档保持不变');
+      } catch (err) {
+        toast(`操作失败: ${err.message}`, true);
       }
-      toast('已忽略该提案');
-    } catch (err) {
-      toast(`忽略失败: ${err.message}`, true);
-    }
+    });
   }
 
   async function copySingleToMainChat(prop) {
@@ -1857,21 +2186,7 @@
   }
 
   async function copyDispatchPrompt(allProposals = []) {
-    if (!state.filePath) return toast('请先打开一个论文文档', true);
-    try {
-      const [figs, blks] = await Promise.all([
-        api(`/api/figure-tags?file=${encodeURIComponent(state.filePath)}`).catch(() => ({ items: [] })),
-        api(`/api/block-tags?file=${encodeURIComponent(state.filePath)}`).catch(() => ({ items: [] })),
-      ]);
-      const openFigs = (figs.items || []).filter((x) => x.status !== 'done');
-      const openBlks = (blks.items || []).filter((x) => x.status !== 'done');
-      const rej = (allProposals || []).filter((x) => x.status === 'rejected');
-      const txt = window.ReviewQueue.buildDispatchPromptText(state.filePath, openBlks, openFigs, rej);
-      const ok = await copyTextSafe(txt);
-      toast(ok ? '已复制 1-to-1 子代理并发派单指令，粘贴给主对话即可并发修改' : '复制失败', !ok);
-    } catch (err) {
-      toast(`生成派单指令失败: ${err.message}`, true);
-    }
+    return dispatchAllPendingTags(allProposals, true);
   }
 
   async function copyTextSafe(text) {
@@ -1966,6 +2281,7 @@
 
   function bindHostMessages() {
     window.addEventListener('message', (e) => {
+      if (e.source !== window && e.source !== window.parent) return;
       const msg = e && e.data;
       if (!msg || typeof msg !== 'object') return;
       if (msg.type === 'theme-change' && msg.payload && msg.payload.cssVariables) {
@@ -2022,10 +2338,12 @@
         onDocxPatch: (req) => handleDocxPatch(req),
         onReadOnlyNotice: (msg) => toast(msg || '该 Word 原生对象受保护（只读）'),
         onAcceptProposal: (p) => acceptProposal(p),
-        onRejectProposal: (p, fb) => rejectProposal(p, fb),
+        onRejectProposal: (p, fb, auto) => rejectProposal(p, fb, auto),
         onDismissProposal: (p) => dismissProposal(p),
         onDiscussProposal: (p) => copySingleToMainChat(p),
         onOpenReviewDrawer: () => { if (reviewQueue) reviewQueue.open(); },
+        onDispatchItem: (item) => dispatchSingleTag(item),
+        onDispatchAll: () => dispatchAllPendingTags(state.proposals || [], false),
         onCopyPrompt: async (promptTxt, count) => {
           const ok = await copyTextSafe(promptTxt);
           toast(ok ? `已复制 ${count} 处待改标注清单，可直接粘贴到 AI 对话` : '复制失败，请检查剪贴板权限', !ok);
@@ -2035,6 +2353,8 @@
     if (window.ReviewQueue) {
       reviewQueue = window.ReviewQueue.createReviewQueue({
         fetchBlobUrl: fetchPaperAssetUrl,
+        getDispatchMode,
+        setDispatchMode,
         onJump: (p) => {
           if (state.mode !== 'paper') setMode('paper');
           if (paperEditor && paperEditor.scrollToProposal) {
@@ -2043,9 +2363,10 @@
         },
         onAccept: (p) => acceptProposal(p),
         onAcceptAll: () => acceptAllProposals(),
-        onReject: (p, fb) => rejectProposal(p, fb),
+        onReject: (p, fb, auto) => rejectProposal(p, fb, auto),
         onDismiss: (p) => dismissProposal(p),
         onDiscuss: (p) => copySingleToMainChat(p),
+        onDispatchAll: (items) => dispatchAllPendingTags(items, false),
         onCopyDispatch: (items) => copyDispatchPrompt(items),
       });
     }
@@ -2087,6 +2408,7 @@
       const boot = await api('/api/bootstrap');
       state.presets = boot.presets || [];
       state.capabilities = boot.capabilities || null;
+      state.agentDispatch = boot.agentDispatch || { agyAgentApi: false, proposalCliPath: '' };
       state.presetId = (boot.state && boot.state.lastPresetId) || (state.presets[0] && state.presets[0].id) || 'cn-thesis';
       state.autoRefresh = boot.state && typeof boot.state.autoRefresh === 'boolean' ? boot.state.autoRefresh : true;
       state.bootId = boot.bootId || '';
