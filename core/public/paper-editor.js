@@ -215,7 +215,7 @@
     if (blk.type === 'protected') {
       return `<div class="docx-protected-chip"><span class="docx-lock-badge">🔒 Word 原生保护</span><span>${escHtml(blk.raw || '')}</span></div>`;
     }
-    if (blk.type === 'table') return renderTableHtml(blk.raw || '', caretPos);
+    if (blk.type === 'table') return renderTableHtml(blk.raw || '', caretPos, { isDocx: true });
     const im = blk.inlineMaths || null;
     const hasInlineMaths = Array.isArray(im) && im.length > 0;
     const hasExtraMaths = Boolean(extraMathmls && Object.keys(extraMathmls).length > 0);
@@ -729,25 +729,202 @@
     return html.replace(restoreRe, (_, k) => tokens[Number(k)]);
   }
 
-  function splitTableRow(line) {
+  function findClosingInlineDollar(s, openIdx) {
+    if (openIdx + 1 >= s.length || /\s/.test(s[openIdx + 1])) return -1;
+    let j = openIdx + 1;
+    while (j < s.length && s[j] !== '\n') {
+      if (s[j] === '\\' && j + 1 < s.length && s[j + 1] !== '\n') { j += 2; continue; }
+      if (s[j] === '$') {
+        if (j > openIdx + 1 && !/\s/.test(s[j - 1]) && !/\d/.test(s[j + 1] || '')) return j;
+        return -1;
+      }
+      j++;
+    }
+    return -1;
+  }
+
+  function unescapeCellPipesOutsideMath(cell, { isDocx = false } = {}) {
+    const s = String(cell || '');
+    let out = '';
+    for (let i = 0; i < s.length; i++) {
+      if (s[i] === '\\' && i + 1 < s.length) {
+        if (s[i + 1] === '|') { out += '|'; i++; continue; }
+        out += s[i] + s[i + 1];
+        i++;
+        continue;
+      }
+      if (!isDocx && s[i] === '$' && s[i + 1] !== '$') {
+        const end = findClosingInlineDollar(s, i);
+        if (end > i + 1) { out += s.slice(i, end + 1); i = end; continue; }
+      }
+      out += s[i];
+    }
+    return out;
+  }
+
+  function splitTableRow(line, { unescapePipes = false, isDocx = false } = {}) {
     let s = String(line || '').trim();
     if (s.startsWith('|')) s = s.slice(1);
-    if (s.endsWith('|')) s = s.slice(0, -1);
+    if (s.endsWith('|')) {
+      let bs = 0;
+      for (let k = s.length - 2; k >= 0 && s[k] === '\\'; k--) bs++;
+      if (bs % 2 === 0) s = s.slice(0, -1);
+    }
     const cells = [];
     let cur = '';
-    let inMath = false;
     for (let i = 0; i < s.length; i++) {
       const ch = s[i];
       if (ch === '\\' && i + 1 < s.length) { cur += ch + s[i + 1]; i++; continue; }
-      if (ch === '$') inMath = !inMath;
-      if (ch === '|' && !inMath) { cells.push(cur.trim()); cur = ''; continue; }
+      if (!isDocx && ch === '$' && s[i + 1] !== '$') {
+        const end = findClosingInlineDollar(s, i);
+        if (end > i + 1) { cur += s.slice(i, end + 1); i = end; continue; }
+      }
+      if (ch === '|') {
+        const t = cur.trim();
+        cells.push(unescapePipes ? unescapeCellPipesOutsideMath(t, { isDocx }) : t);
+        cur = '';
+        continue;
+      }
       cur += ch;
     }
-    cells.push(cur.trim());
+    const last = cur.trim();
+    cells.push(unescapePipes ? unescapeCellPipesOutsideMath(last, { isDocx }) : last);
     return cells;
   }
 
-  function renderTableHtml(raw, caretPos = -1) {
+  const PIPE_SEP_ROW_RE = /^\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?$/;
+
+  function parsePipeTableModel(raw, { allowEmptyBody = false, isDocx = false } = {}) {
+    const lines = String(raw || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    if (lines.length < 2 || !PIPE_SEP_ROW_RE.test(lines[1])) return null;
+    const headers = splitTableRow(lines[0], { unescapePipes: true, isDocx });
+    if (headers.length < 2 || headers.length > 24) return null;
+    const rawAligns = splitTableRow(lines[1], { isDocx });
+    const aligns = headers.map((_, i) => {
+      const tok = (rawAligns[i] || '---').trim();
+      if (/^:-{2,}:$/.test(tok)) return ':---:';
+      if (/^-{2,}:$/.test(tok)) return '---:';
+      if (/^:-{2,}$/.test(tok)) return ':---';
+      return '---';
+    });
+    const rows = lines.slice(2).map((ln) => {
+      const cols = splitTableRow(ln, { unescapePipes: true, isDocx });
+      return headers.map((_, i) => cols[i] ?? '');
+    });
+    if (rows.length > 80) return null;
+    if (!rows.length && !allowEmptyBody) rows.push(headers.map(() => ''));
+    return { headers, aligns, rows };
+  }
+
+  function escapePipeCell(val, { isDocx = false } = {}) {
+    const s = String(val ?? '').replace(/\r?\n/g, ' ').trim();
+    let out = '';
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      if (ch === '\\' && i + 1 < s.length) { out += ch + s[i + 1]; i++; continue; }
+      if (!isDocx && ch === '$' && s[i + 1] !== '$') {
+        const end = findClosingInlineDollar(s, i);
+        if (end > i + 1) { out += s.slice(i, end + 1); i = end; continue; }
+      }
+      if (ch === '|') { out += '\\|'; continue; }
+      out += ch;
+    }
+    return out;
+  }
+
+  function serializePipeTableModel(model, { isDocx = false } = {}) {
+    if (!model || !Array.isArray(model.headers) || model.headers.length < 2) return '';
+    const colN = model.headers.length;
+    const fmtRow = (arr) => `| ${Array.from({ length: colN }, (_, i) => escapePipeCell(arr[i] ?? '', { isDocx })).join(' | ')} |`;
+    const sepRow = `| ${Array.from({ length: colN }, (_, i) => model.aligns[i] || '---').join(' | ')} |`;
+    return [fmtRow(model.headers), sepRow, ...model.rows.map((r) => fmtRow(r))].join('\n');
+  }
+
+  function clampWrapBounds(val, start, end, { isDocx = false, isTex = false, blockType = '' } = {}) {
+    let s = start;
+    let e = end;
+    let minPos = 0;
+    let maxPos = val.length;
+    if (!isDocx) {
+      if (isTex && blockType === 'heading') {
+        const tm = val.match(/^\\(?:chapter|section|subsection|subsubsection|paragraph)\*?(?:\s*\[[^\]]*\])?\s*\{/);
+        if (tm && val.trimEnd().endsWith('}')) {
+          minPos = tm[0].length;
+          maxPos = val.lastIndexOf('}');
+        }
+      } else if (!isTex) {
+        if (blockType === 'heading') {
+          const hm = val.match(/^#{1,6}\s+/);
+          if (hm) minPos = hm[0].length;
+        } else if (blockType === 'list') {
+          const lm = val.match(/^\s*(?:[-*+]|\d+\.)\s+/);
+          if (lm) minPos = lm[0].length;
+        } else if (blockType === 'blockquote') {
+          const bm = val.match(/^>\s*/);
+          if (bm) minPos = bm[0].length;
+        }
+      }
+      if (s < minPos) s = minPos;
+      if (e < s) e = s;
+      if (e > maxPos) e = maxPos;
+      if (s > maxPos) s = maxPos;
+    } else {
+      const tokRe = /⟦(?:公式|粘贴公式)\d+⟧|<\/?(?:b|i|sup|sub)>/gi;
+      let m;
+      while ((m = tokRe.exec(val)) !== null) {
+        const ts = m.index;
+        const te = ts + m[0].length;
+        if (s === e) {
+          if (ts < s && s < te) { s = te; e = te; break; }
+        } else {
+          if (ts < s && s < te) s = ts;
+          if (ts < e && e < te) e = te;
+        }
+      }
+    }
+    return { s, e };
+  }
+
+  function applyInlineWrap(ta, openTok, closeTok, placeholder = '文本', opts = {}) {
+    if (!ta) return;
+    const val = ta.value;
+    const rawStart = typeof ta.selectionStart === 'number' ? ta.selectionStart : val.length;
+    const rawEnd = typeof ta.selectionEnd === 'number' ? ta.selectionEnd : rawStart;
+    const { s: start, e: end } = clampWrapBounds(val, rawStart, rawEnd, opts);
+    const sel = val.slice(start, end);
+    const before = val.slice(Math.max(0, start - openTok.length), start);
+    const after = val.slice(end, end + closeTok.length);
+    let starsBefore = 0;
+    for (let k = start - 1; k >= 0 && val[k] === '*'; k--) starsBefore++;
+    let starsAfter = 0;
+    for (let k = end; k < val.length && val[k] === '*'; k++) starsAfter++;
+    const singleStarIntoBold = openTok === '*' && closeTok === '*'
+      && !(starsBefore % 2 === 1 && starsAfter % 2 === 1);
+    const canUnwrapAround = Boolean(sel && before === openTok && after === closeTok && !singleStarIntoBold);
+    const innerSel = sel.length >= openTok.length + closeTok.length
+      ? sel.slice(openTok.length, sel.length - closeTok.length)
+      : '';
+    const canUnwrapInside = Boolean(
+      sel && sel.startsWith(openTok) && sel.endsWith(closeTok)
+      && sel.length > openTok.length + closeTok.length
+      && !innerSel.includes(closeTok)
+      && !(openTok === '*' && closeTok === '*' && innerSel.startsWith('*') && innerSel.endsWith('*')),
+    );
+    if (canUnwrapAround) {
+      ta.value = val.slice(0, start - openTok.length) + sel + val.slice(end + closeTok.length);
+      ta.setSelectionRange(start - openTok.length, end - openTok.length);
+    } else if (canUnwrapInside) {
+      ta.value = val.slice(0, start) + innerSel + val.slice(end);
+      ta.setSelectionRange(start, start + innerSel.length);
+    } else {
+      const body = sel || placeholder;
+      ta.value = val.slice(0, start) + openTok + body + closeTok + val.slice(end);
+      ta.setSelectionRange(start + openTok.length, start + openTok.length + body.length);
+    }
+    ta.focus();
+  }
+
+  function renderTableHtml(raw, caretPos = -1, { isDocx = false } = {}) {
     const rawLines = raw.split(/\r?\n/);
     let caretRow = -1;
     let caretCol = -1;
@@ -758,7 +935,7 @@
         if (caretPos >= acc && caretPos <= acc + len) {
           caretRow = r;
           const prefix = rawLines[r].slice(0, caretPos - acc).replace(/^\s*\|/, '');
-          caretCol = splitTableRow(prefix).length - 1;
+          caretCol = splitTableRow(prefix, { isDocx }).length - 1;
           break;
         }
         acc += len + 1;
@@ -766,8 +943,8 @@
     }
     const lines = rawLines.filter((l) => l.trim());
     if (lines.length < 2) return `<p class="paper-p">${renderInline(raw, caretPos)}</p>`;
-    const headers = splitTableRow(lines[0]);
-    const aligns = splitTableRow(lines[1]).map((c) => {
+    const headers = splitTableRow(lines[0], { unescapePipes: true, isDocx });
+    const aligns = splitTableRow(lines[1], { isDocx }).map((c) => {
       if (c.startsWith(':') && c.endsWith(':')) return 'center';
       if (c.endsWith(':')) return 'right';
       return 'left';
@@ -777,7 +954,7 @@
       return `<th${act} style="text-align:${aligns[i] || 'center'}">${renderInline(h)}</th>`;
     }).join('');
     const rows = lines.slice(2).map((ln, rIdx) => {
-      const cols = splitTableRow(ln);
+      const cols = splitTableRow(ln, { unescapePipes: true, isDocx });
       const tds = headers.map((_, i) => {
         const act = caretRow === rIdx + 2 && caretCol === i ? ' class="caret-cell"' : '';
         return `<td${act} style="text-align:${aligns[i] || 'left'}">${renderInline(cols[i] || '')}</td>`;
@@ -1020,13 +1197,37 @@
       : '';
     const locLabel = isDocx ? `Word 块 #${(block.bodyIndex ?? block.startLine) + 1}` : `第 ${block.startLine + 1} 行`;
     const unlockBadge = forceUnlock ? '<span class="be-unlock-badge">🔓 已解锁</span>' : '';
+    const isRichTextBlock = ['paragraph', 'heading', 'caption', 'list', 'blockquote'].includes(block.type);
+    const initialTableModel = (block.type === 'table' && !isTex)
+      ? parsePipeTableModel(block.raw, { allowEmptyBody: isDocx, isDocx })
+      : null;
+    const fmtGroupHtml = isRichTextBlock
+      ? (isDocx
+        ? `<span class="be-fmt-group" role="group" aria-label="段落快捷格式">
+            <button type="button" class="be-fmt-btn" data-fmt="bold" title="加粗 (Ctrl+B)"><b>B</b></button>
+            <button type="button" class="be-fmt-btn" data-fmt="italic" title="斜体 (Ctrl+I)"><i>I</i></button>
+            <button type="button" class="be-fmt-btn" data-fmt="sup" title="上标 (&lt;sup&gt;)">x<sup>2</sup></button>
+            <button type="button" class="be-fmt-btn" data-fmt="sub" title="下标 (&lt;sub&gt;)">x<sub>2</sub></button>
+          </span>`
+        : `<span class="be-fmt-group" role="group" aria-label="段落快捷格式">
+            <button type="button" class="be-fmt-btn" data-fmt="bold" title="加粗 (Ctrl+B)"><b>B</b></button>
+            <button type="button" class="be-fmt-btn" data-fmt="italic" title="斜体 (Ctrl+I)"><i>I</i></button>
+            <button type="button" class="be-fmt-btn" data-fmt="code" title="行内代码">&lt;/&gt;</button>
+            <button type="button" class="be-fmt-btn" data-fmt="math" title="插入行内公式 ($...$)">∑</button>
+          </span>`)
+      : '';
+    const tblModeBtnHtml = initialTableModel
+      ? '<button type="button" class="be-btn be-tbl-mode-btn" data-act="toggle-tbl-mode" title="在可视化单元格与 Markdown 管道源码间切换">管道源码</button>'
+      : '';
 
     const bar = document.createElement('div');
     bar.className = 'block-editor-bar';
     bar.innerHTML = `
       <span class="block-editor-tag">${TYPE_LABELS[block.type] || '段落'} · ${locLabel}${unlockBadge}</span>
       ${roleSelectHtml}
+      ${fmtGroupHtml}
       <div class="block-editor-actions">
+        ${tblModeBtnHtml}
         <button type="button" class="be-btn be-primary" data-act="done" title="应用修改 (Ctrl+Enter)">完成</button>
         <button type="button" class="be-btn be-save" data-act="save" title="应用并保存到原文件 (Ctrl+S)">保存</button>
         <button type="button" class="be-btn" data-act="insert" title="在此块下方新增一个段落">+ 下方插段</button>
@@ -1049,6 +1250,15 @@
     const liveExtraOmmls = extraOmmls || {};
     const liveExtraMathmls = extraMathmls || {};
 
+    let tableVisualWrap = null;
+    let tableErrEl = null;
+    let tableVisualActive = Boolean(initialTableModel);
+    let tableModel = initialTableModel;
+
+    function clearTableErr() {
+      if (tableErrEl) { tableErrEl.textContent = ''; tableErrEl.classList.add('hidden'); }
+    }
+
     function updateLivePreview() {
       const val = ta.value;
       const hasExtra = Object.keys(liveExtraMathmls).length > 0;
@@ -1056,11 +1266,13 @@
         || (isDocx
           ? (Boolean(block.inlineMaths && block.inlineMaths.length) || hasExtra || DOCX_RICH_HINT_RE.test(val))
           : ((isTex && block.type !== 'texmeta' && block.type !== 'code')
-            || /\$[^$\n]+\$|\\\([^\n]+?\\\)|\*\*[^*]+\*\*|\[\d+(?:\s*[-–,，]\s*\d+)*\]/.test(val)));
+            || /\$[^$\n]+\$|\\\([^\n]+?\\\)|\*\*[^*\n]+\*\*|(?<!\*)\*[^*\n]+\*(?!\*)|`[^`\n]+`|\[\d+(?:\s*[-–,，]\s*\d+)*\]/.test(val)));
       if (!shouldShow) { livePreview.classList.add('hidden'); return; }
       livePreview.classList.remove('hidden');
-      const pos = typeof ta.selectionStart === 'number' ? ta.selectionStart : -1;
-      const fake = { ...block, raw: val };
+      const pos = (!tableVisualActive && typeof ta.selectionStart === 'number') ? ta.selectionStart : -1;
+      const fake = isDocx
+        ? { ...block, raw: val, htmlPreview: '', hasRich: Boolean(block.hasRich || DOCX_RICH_HINT_RE.test(val)) }
+        : { ...block, raw: val };
       const lineNo = pos >= 0 ? val.slice(0, pos).split('\n').length : 1;
       const posHint = pos >= 0
         ? (block.type === 'math' ? ` · 光标在第 ${lineNo} 行` : ` · 光标位置已蓝线标出`)
@@ -1069,10 +1281,174 @@
     }
 
     const triggerInputRefresh = () => {
+      clearTableErr();
       autoResize(ta);
       updateLivePreview();
       if (callbacks.onLiveInput) callbacks.onLiveInput(ta.value);
     };
+
+    const applyFmtKind = (kind) => {
+      if (!isRichTextBlock) return;
+      const wrapOpts = { isDocx, isTex, blockType: block.type };
+      if (isDocx) {
+        if (kind === 'bold') applyInlineWrap(ta, '<b>', '</b>', '加粗文字', wrapOpts);
+        else if (kind === 'italic') applyInlineWrap(ta, '<i>', '</i>', '斜体文字', wrapOpts);
+        else if (kind === 'sup') applyInlineWrap(ta, '<sup>', '</sup>', '2', wrapOpts);
+        else if (kind === 'sub') applyInlineWrap(ta, '<sub>', '</sub>', '1', wrapOpts);
+      } else if (isTex) {
+        if (kind === 'bold') applyInlineWrap(ta, '\\textbf{', '}', '加粗文字', wrapOpts);
+        else if (kind === 'italic') applyInlineWrap(ta, '\\textit{', '}', '斜体文字', wrapOpts);
+        else if (kind === 'code') applyInlineWrap(ta, '\\texttt{', '}', 'code', wrapOpts);
+        else if (kind === 'math') applyInlineWrap(ta, '$', '$', 'x', wrapOpts);
+      } else {
+        if (kind === 'bold') applyInlineWrap(ta, '**', '**', '加粗文字', wrapOpts);
+        else if (kind === 'italic') applyInlineWrap(ta, '*', '*', '斜体文字', wrapOpts);
+        else if (kind === 'code') applyInlineWrap(ta, '`', '`', 'code', wrapOpts);
+        else if (kind === 'math') applyInlineWrap(ta, '$', '$', 'x', wrapOpts);
+      }
+      triggerInputRefresh();
+    };
+
+    const syncTableToTextarea = () => {
+      if (!tableModel) return;
+      ta.value = serializePipeTableModel(tableModel, { isDocx });
+      triggerInputRefresh();
+    };
+
+    const focusTableCell = (r, c) => {
+      if (!tableVisualWrap) return;
+      const target = tableVisualWrap.querySelector(`.be-tbl-cell[data-row="${r}"][data-col="${c}"]`)
+        || tableVisualWrap.querySelector('.be-tbl-cell');
+      if (target) target.focus();
+    };
+
+    const renderTableVisualGrid = () => {
+      if (!tableVisualWrap || !tableModel) return;
+      tableVisualWrap.textContent = '';
+      const ctlBar = document.createElement('div');
+      ctlBar.className = 'be-tbl-bar';
+      const hint = document.createElement('span');
+      hint.className = 'be-tbl-hint';
+      hint.textContent = isDocx
+        ? `${tableModel.rows.length + 1} 行 × ${tableModel.headers.length} 列 · Word 表格原地编辑单元格，Tab 切换下一格`
+        : `${tableModel.rows.length} 数据行 × ${tableModel.headers.length} 列 · 点击单元格直接编辑，Tab 切换下一格`;
+      ctlBar.appendChild(hint);
+      if (!isDocx) {
+        const btns = document.createElement('div');
+        btns.className = 'be-tbl-btns';
+        const mkBtn = (label, disabled, fn) => {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'be-btn';
+          b.textContent = label;
+          b.disabled = Boolean(disabled);
+          b.onclick = (ev) => { ev.stopPropagation(); fn(); };
+          return b;
+        };
+        btns.appendChild(mkBtn('+ 加行', tableModel.rows.length >= 80, () => {
+          tableModel.rows.push(tableModel.headers.map(() => ''));
+          syncTableToTextarea();
+          renderTableVisualGrid();
+          focusTableCell(tableModel.rows.length, 0);
+        }));
+        btns.appendChild(mkBtn('删末行', tableModel.rows.length <= 1, () => {
+          if (tableModel.rows.length <= 1) return;
+          tableModel.rows.pop();
+          syncTableToTextarea();
+          renderTableVisualGrid();
+          focusTableCell(tableModel.rows.length, 0);
+        }));
+        btns.appendChild(mkBtn('+ 加列', tableModel.headers.length >= 24, () => {
+          tableModel.headers.push(`列${tableModel.headers.length + 1}`);
+          tableModel.aligns.push('---');
+          tableModel.rows.forEach((r) => r.push(''));
+          syncTableToTextarea();
+          renderTableVisualGrid();
+          focusTableCell(0, tableModel.headers.length - 1);
+        }));
+        btns.appendChild(mkBtn('删末列', tableModel.headers.length <= 2, () => {
+          if (tableModel.headers.length <= 2) return;
+          tableModel.headers.pop();
+          tableModel.aligns.pop();
+          tableModel.rows.forEach((r) => r.pop());
+          syncTableToTextarea();
+          renderTableVisualGrid();
+          focusTableCell(0, tableModel.headers.length - 1);
+        }));
+        ctlBar.appendChild(btns);
+      }
+      tableVisualWrap.appendChild(ctlBar);
+
+      const scrollWrap = document.createElement('div');
+      scrollWrap.className = 'be-tbl-scroll';
+      const tbl = document.createElement('table');
+      tbl.className = 'be-tbl-grid';
+      const bindCellKeys = (inp) => {
+        inp.addEventListener('keydown', (ev) => {
+          if (ev.isComposing || ev.keyCode === 229) return;
+          if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && ev.key === 'Enter') {
+            ev.preventDefault(); ev.stopPropagation(); callbacks.onCommit(ta.value, false, getRole());
+          } else if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && ev.key.toLowerCase() === 's') {
+            ev.preventDefault(); ev.stopPropagation(); callbacks.onCommit(ta.value, true, getRole());
+          } else if (ev.key === 'Escape') {
+            ev.preventDefault(); ev.stopPropagation(); callbacks.onCancel();
+          }
+        });
+      };
+
+      const thead = document.createElement('thead');
+      const htr = document.createElement('tr');
+      tableModel.headers.forEach((hv, cIdx) => {
+        const th = document.createElement('th');
+        const inp = document.createElement('input');
+        inp.type = 'text';
+        inp.className = 'be-tbl-cell be-tbl-head-cell';
+        inp.value = hv;
+        inp.dataset.row = '0';
+        inp.dataset.col = String(cIdx);
+        inp.setAttribute('aria-label', `表头第 ${cIdx + 1} 列`);
+        inp.addEventListener('input', () => { tableModel.headers[cIdx] = inp.value; syncTableToTextarea(); });
+        bindCellKeys(inp);
+        th.appendChild(inp);
+        htr.appendChild(th);
+      });
+      thead.appendChild(htr);
+      tbl.appendChild(thead);
+
+      const tbody = document.createElement('tbody');
+      tableModel.rows.forEach((rowArr, rIdx) => {
+        const tr = document.createElement('tr');
+        tableModel.headers.forEach((_, cIdx) => {
+          const td = document.createElement('td');
+          const inp = document.createElement('input');
+          inp.type = 'text';
+          inp.className = 'be-tbl-cell';
+          inp.value = rowArr[cIdx] ?? '';
+          inp.dataset.row = String(rIdx + 1);
+          inp.dataset.col = String(cIdx);
+          inp.setAttribute('aria-label', `第 ${rIdx + 1} 行第 ${cIdx + 1} 列`);
+          inp.addEventListener('input', () => { rowArr[cIdx] = inp.value; syncTableToTextarea(); });
+          bindCellKeys(inp);
+          td.appendChild(inp);
+          tr.appendChild(td);
+        });
+        tbody.appendChild(tr);
+      });
+      tbl.appendChild(tbody);
+      scrollWrap.appendChild(tbl);
+      tableVisualWrap.appendChild(scrollWrap);
+    };
+
+    if (initialTableModel) {
+      tableVisualWrap = document.createElement('div');
+      tableVisualWrap.className = 'be-table-visual';
+      tableErrEl = document.createElement('div');
+      tableErrEl.className = 'be-tbl-err hidden';
+      tableErrEl.setAttribute('role', 'alert');
+      ta.classList.add('hidden');
+      renderTableVisualGrid();
+    }
+
     ta.addEventListener('input', triggerInputRefresh);
     if (isDocx && block.type !== 'table') {
       ta.addEventListener('paste', (e) => {
@@ -1083,6 +1459,12 @@
       ta.addEventListener(ev, () => requestAnimationFrame(updateLivePreview));
     });
     ta.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && isRichTextBlock) {
+        const k = e.key.toLowerCase();
+        if (k === 'b') { e.preventDefault(); e.stopPropagation(); applyFmtKind('bold'); return; }
+        if (k === 'i') { e.preventDefault(); e.stopPropagation(); applyFmtKind('italic'); return; }
+      }
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key === 'Enter') {
         e.preventDefault(); e.stopPropagation(); callbacks.onCommit(ta.value, false, getRole());
       } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 's') {
@@ -1103,11 +1485,45 @@
 
     bar.addEventListener('mousedown', (e) => { if (!e.target.closest('select')) e.preventDefault(); });
     bar.addEventListener('click', (e) => {
+      const fmtBtn = e.target.closest('[data-fmt]');
+      if (fmtBtn) {
+        applyFmtKind(fmtBtn.dataset.fmt);
+        return;
+      }
       const btn = e.target.closest('[data-act]');
       if (!btn) return;
       const act = btn.dataset.act;
       if (act !== 'delete') disarmDelete();
-      if (act === 'done') callbacks.onCommit(ta.value, false, getRole());
+      if (act === 'toggle-tbl-mode' && tableVisualWrap) {
+        if (tableVisualActive) {
+          clearTableErr();
+          tableVisualActive = false;
+          tableVisualWrap.classList.add('hidden');
+          ta.classList.remove('hidden');
+          btn.textContent = '可视表格';
+          autoResize(ta);
+          ta.focus();
+        } else {
+          const reparsed = parsePipeTableModel(ta.value, { allowEmptyBody: isDocx, isDocx });
+          if (!reparsed) {
+            if (tableErrEl) {
+              tableErrEl.textContent = '当前管道源码不符合表格规范（需至少 2 列及合法分隔行 | --- | --- |，且不超过 24 列 / 80 行），请修正后再切回可视表格。';
+              tableErrEl.classList.remove('hidden');
+            }
+            ta.focus();
+            return;
+          }
+          clearTableErr();
+          tableModel = reparsed;
+          tableVisualActive = true;
+          renderTableVisualGrid();
+          ta.classList.add('hidden');
+          tableVisualWrap.classList.remove('hidden');
+          btn.textContent = '管道源码';
+          focusTableCell(0, 0);
+        }
+        updateLivePreview();
+      } else if (act === 'done') callbacks.onCommit(ta.value, false, getRole());
       else if (act === 'save') callbacks.onCommit(ta.value, true, getRole());
       else if (act === 'cancel') callbacks.onCancel();
       else if (act === 'insert') callbacks.onInsertAfter(ta.value, getRole());
@@ -1125,11 +1541,38 @@
       }
     });
 
+    const syncFromExternalDraft = () => {
+      if (!tableVisualWrap) return;
+      const reparsed = parsePipeTableModel(ta.value, { allowEmptyBody: isDocx, isDocx });
+      if (reparsed) {
+        clearTableErr();
+        tableModel = reparsed;
+        if (tableVisualActive) renderTableVisualGrid();
+      } else if (tableVisualActive) {
+        tableVisualActive = false;
+        tableVisualWrap.classList.add('hidden');
+        ta.classList.remove('hidden');
+        const modeBtn = bar.querySelector('[data-act="toggle-tbl-mode"]');
+        if (modeBtn) modeBtn.textContent = '可视表格';
+      }
+      updateLivePreview();
+    };
+
     wrap.appendChild(bar);
+    if (tableErrEl) wrap.appendChild(tableErrEl);
+    if (tableVisualWrap) wrap.appendChild(tableVisualWrap);
     wrap.appendChild(ta);
     wrap.appendChild(livePreview);
-    requestAnimationFrame(() => { autoResize(ta); updateLivePreview(); ta.focus(); });
-    return { wrap, ta, getRole, roleSel, updateLivePreview };
+    requestAnimationFrame(() => {
+      autoResize(ta);
+      updateLivePreview();
+      if (tableVisualActive && tableVisualWrap) {
+        focusTableCell(0, 0);
+      } else {
+        ta.focus();
+      }
+    });
+    return { wrap, ta, getRole, roleSel, updateLivePreview, syncFromExternalDraft };
   }
 
   const FIG_STATUS_META = {
@@ -1301,6 +1744,7 @@
     let activeRoleSel = null;
     let activeGetRole = null;
     let activeUpdateLivePreview = null;
+    let activeSyncFromDraft = null;
     let activeForceUnlock = false;
     let activeConflictOverride = false;
     let activeConflictBanner = '';
@@ -1630,6 +2074,7 @@
       activeRoleSel = null;
       activeGetRole = null;
       activeUpdateLivePreview = null;
+      activeSyncFromDraft = null;
       activeForceUnlock = false;
       activeConflictOverride = false;
       activeConflictBanner = '';
@@ -1734,7 +2179,7 @@
       node.innerHTML = '';
       const isTex = isTexPath(filePath);
       const isDocx = docKind === 'docx';
-      const { wrap, ta, getRole, roleSel, updateLivePreview } = buildEditorBox(blk, {
+      const { wrap, ta, getRole, roleSel, updateLivePreview, syncFromExternalDraft } = buildEditorBox(blk, {
         onLiveInput: () => {
           if (!isDocx && onLiveInput) onLiveInput(getLiveContent());
         },
@@ -1848,6 +2293,7 @@
       activeRoleSel = roleSel;
       activeGetRole = getRole;
       activeUpdateLivePreview = updateLivePreview;
+      activeSyncFromDraft = syncFromExternalDraft;
       node.appendChild(wrap);
     }
 
@@ -1957,7 +2403,10 @@
         }
       }
       const ta = activeTa;
-      if (hasDraft) ta.value = String(draftText);
+      if (hasDraft) {
+        ta.value = String(draftText);
+        if (activeSyncFromDraft) activeSyncFromDraft();
+      }
       if (role && activeRoleSel && Array.from(activeRoleSel.options || []).some((o) => o.value === role)) {
         activeRoleSel.value = role;
       }
@@ -2450,7 +2899,7 @@
           if (parsedBlocks.length) {
             let eqNo = 0;
             return parsedBlocks.map((b) => {
-              const autoNum = (isTexCur && b && b.type === 'math' && b.numbered) ? (++eqNo) : 0;
+              const autoNum = (isTexCur && b && b.type === 'math' && b.texEnv && !String(b.texEnv).endsWith('*')) ? (++eqNo) : 0;
               return renderDocBlockHtml(b, isTexCur, -1, autoNum, false);
             }).join('');
           }

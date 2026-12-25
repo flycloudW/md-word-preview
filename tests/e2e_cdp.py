@@ -1124,6 +1124,144 @@ def verify_format_checker(cdp, work_dir: Path, base_url: str):
     print("FORMAT_CHECKER_E2E_PASSED")
 
 
+def verify_table_editor_and_fmt_bar(cdp, work_dir: Path, base_url: str):
+    tbl_md = work_dir / "table_fmt_sample.md"
+    tbl_md.write_text(
+        "# 表格与格式栏测试\n\n"
+        "用于测试快捷格式栏的核心段落文本。\n\n"
+        "| 方法 | 精度 | 耗时 |\n"
+        "| :--- | :---: | ---: |\n"
+        "| 基线A | 91.2% | 12 ms |\n",
+        encoding="utf-8",
+    )
+    cdp.eval(f"""(() => {{
+      const bar = document.getElementById('pathInputBar');
+      if (bar.classList.contains('hidden')) document.getElementById('btnTogglePathEdit').click();
+      document.getElementById('filePathInput').value = {json.dumps(str(tbl_md))};
+      document.getElementById('btnOpenPath').click();
+    }})()""")
+    wait_for(cdp, "document.getElementById('fileNameLabel').textContent === 'table_fmt_sample.md' && document.querySelectorAll('.paper-block').length >= 3")
+
+    # 1. Double-click Markdown table -> visual grid editor opens, edit cell, add row, toggle source & back, commit
+    cdp.eval("document.querySelector('.paper-block.paper-type-table').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))")
+    wait_for(cdp, "Boolean(document.querySelector('.be-table-visual')) && document.querySelector('.block-editor-ta').classList.contains('hidden')")
+    cdp.eval("""(() => {
+      const c = document.querySelector('.be-tbl-cell[data-row="1"][data-col="1"]');
+      c.value = '98.6%';
+      c.dispatchEvent(new Event('input', { bubbles: true }));
+      const addRowBtn = Array.from(document.querySelectorAll('.be-tbl-btns .be-btn')).find(b => b.textContent.includes('加行'));
+      addRowBtn.click();
+      const c2 = document.querySelector('.be-tbl-cell[data-row="2"][data-col="0"]');
+      c2.value = '所提方法';
+      c2.dispatchEvent(new Event('input', { bubbles: true }));
+    })()""")
+    wait_for(cdp, "document.querySelector('.block-live-preview').textContent.includes('98.6%') && document.querySelector('.block-live-preview').textContent.includes('所提方法')")
+    cdp.shot(SHOT_DIR / "15_visual_table_editor.png")
+    cdp.eval("document.querySelector('[data-act=\"toggle-tbl-mode\"]').click()")
+    wait_for(cdp, "!document.querySelector('.block-editor-ta').classList.contains('hidden') && document.querySelector('.block-editor-ta').value.includes('所提方法')")
+    # I5 check: invalid separator row shows inline error instead of failing silently
+    cdp.eval("""(() => {
+      const ta = document.querySelector('.block-editor-ta');
+      window.__prevTblSrc = ta.value;
+      ta.value = '| broken only one row |';
+      document.querySelector('[data-act="toggle-tbl-mode"]').click();
+    })()""")
+    wait_for(cdp, "!document.querySelector('.be-tbl-err').classList.contains('hidden') && document.querySelector('.be-tbl-err').textContent.includes('规范')")
+    cdp.eval("""(() => {
+      const ta = document.querySelector('.block-editor-ta');
+      ta.value = window.__prevTblSrc;
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('[data-act="toggle-tbl-mode"]').click();
+    })()""")
+    wait_for(cdp, "!document.querySelector('.be-table-visual').classList.contains('hidden') && document.querySelector('.be-tbl-err').classList.contains('hidden')")
+    cdp.eval("document.querySelector('.block-editor-bar [data-act=\"save\"]').click()")
+    wait_for(
+        cdp,
+        "!document.querySelector('.block-editor-box') && document.getElementById('dirtyDot').classList.contains('hidden')"
+        " && document.querySelector('.paper-table').textContent.includes('98.6%') && document.querySelector('.paper-table').textContent.includes('所提方法')",
+    )
+    disk_tbl = tbl_md.read_text(encoding="utf-8")
+    assert "98.6%" in disk_tbl and "所提方法" in disk_tbl, disk_tbl
+
+    # 2. Double-click Markdown heading -> B keeps '# ' prefix intact (I6)
+    cdp.eval("document.querySelector('.paper-block.paper-type-heading').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))")
+    wait_for(cdp, "Boolean(document.querySelector('.be-fmt-btn[data-fmt=\"bold\"]'))")
+    cdp.eval("""(() => {
+      const ta = document.querySelector('.block-editor-ta');
+      ta.focus(); ta.setSelectionRange(0, ta.value.length);
+      document.querySelector('.be-fmt-btn[data-fmt="bold"]').click();
+    })()""")
+    wait_for(cdp, "document.querySelector('.block-editor-ta').value.startsWith('# **')")
+    cdp.eval("document.querySelector('.block-editor-bar [data-act=\"cancel\"]').click()")
+    wait_for(cdp, "!document.querySelector('.block-editor-box')")
+
+    # 2b. Double-click Markdown paragraph -> B + I combo (***核心段落***), I/code live preview (I8), ∑ math
+    cdp.eval("document.querySelector('.paper-block.paper-type-paragraph').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))")
+    wait_for(cdp, "Boolean(document.querySelector('.be-fmt-btn[data-fmt=\"bold\"]')) && Boolean(document.querySelector('.be-fmt-btn[data-fmt=\"math\"]'))")
+    cdp.eval("""(() => {
+      const ta = document.querySelector('.block-editor-ta');
+      const idx = ta.value.indexOf('核心段落');
+      ta.focus();
+      ta.setSelectionRange(idx, idx + 4);
+      document.querySelector('.be-fmt-btn[data-fmt="italic"]').click();
+    })()""")
+    wait_for(cdp, "document.querySelector('.block-editor-ta').value.includes('*核心段落*') && !document.querySelector('.block-live-preview').classList.contains('hidden') && document.querySelector('.block-live-preview em')?.textContent === '核心段落'")
+    cdp.eval("document.querySelector('.be-fmt-btn[data-fmt=\"bold\"]').click()")
+    wait_for(cdp, "document.querySelector('.block-editor-ta').value.includes('***核心段落***')")
+    cdp.eval("document.querySelector('.be-fmt-btn[data-fmt=\"math\"]').click()")
+    wait_for(cdp, "document.querySelectorAll('.block-live-preview math').length >= 1")
+    cdp.eval("document.querySelector('.block-editor-bar [data-act=\"cancel\"]').click()")
+    wait_for(cdp, "!document.querySelector('.block-editor-box')")
+
+    # 3. .docx paragraph with ⟦公式1⟧ protects placeholder from B split (B3) and .docx table hides add/del & saves $|x|$ (B1/B2)
+    docx_tbl = work_dir / "table_fmt_sample.docx"
+    W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    M = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+    with zipfile.ZipFile(docx_tbl, "w") as z:
+        z.writestr("[Content_Types].xml", '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>')
+        z.writestr("_rels/.rels", '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>')
+        z.writestr(
+            "word/document.xml",
+            f'<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{W}" xmlns:m="{M}"><w:body>'
+            f'<w:p><w:r><w:t>Word公式段 </w:t></w:r><m:oMath><m:r><m:t>x=1</m:t></m:r></m:oMath><w:r><w:t> 结束。</w:t></w:r></w:p>'
+            f'<w:tbl><w:tr><w:tc><w:p><w:r><w:t>项目</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>数值</w:t></w:r></w:p></w:tc></w:tr>'
+            f'<w:tr><w:tc><w:p><w:r><w:t>误差</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>0.12</w:t></w:r></w:p></w:tc></w:tr></w:tbl>'
+            f'</w:body></w:document>',
+        )
+    cdp.eval(f"""(() => {{
+      const bar = document.getElementById('pathInputBar');
+      if (bar.classList.contains('hidden')) document.getElementById('btnTogglePathEdit').click();
+      document.getElementById('filePathInput').value = {json.dumps(str(docx_tbl))};
+      document.getElementById('btnOpenPath').click();
+    }})()""")
+    wait_for(cdp, "document.getElementById('fileNameLabel').textContent === 'table_fmt_sample.docx' && document.querySelectorAll('.paper-block').length >= 2")
+    cdp.eval("document.querySelector('.paper-block.paper-type-paragraph').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))")
+    wait_for(cdp, "Boolean(document.querySelector('.be-fmt-btn[data-fmt=\"sup\"]')) && !document.querySelector('.be-fmt-btn[data-fmt=\"math\"]')")
+    cdp.eval("""(() => {
+      const ta = document.querySelector('.block-editor-ta');
+      const phPos = ta.value.indexOf('⟦公式1⟧');
+      ta.focus();
+      ta.setSelectionRange(phPos + 2, phPos + 2);
+      document.querySelector('.be-fmt-btn[data-fmt="bold"]').click();
+    })()""")
+    wait_for(cdp, "document.querySelector('.block-editor-ta').value.includes('⟦公式1⟧<b>')")
+    cdp.eval("document.querySelector('.be-fmt-btn[data-fmt=\"sup\"]').click()")
+    wait_for(cdp, "document.querySelector('.block-editor-ta').value.includes('<sup>') && document.querySelectorAll('.block-live-preview sup').length >= 1")
+    cdp.eval("document.querySelector('.block-editor-bar [data-act=\"cancel\"]').click()")
+    wait_for(cdp, "!document.querySelector('.block-editor-box')")
+
+    cdp.eval("document.querySelector('.paper-block.paper-type-table').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))")
+    wait_for(cdp, "Boolean(document.querySelector('.be-table-visual')) && !document.querySelector('.be-tbl-btns')")
+    cdp.eval("""(() => {
+      const c = document.querySelector('.be-tbl-cell[data-row="1"][data-col="1"]');
+      c.value = '$|x|=0.05$';
+      c.dispatchEvent(new Event('input', { bubbles: true }));
+    })()""")
+    cdp.eval("document.querySelector('.block-editor-bar [data-act=\"done\"]').click()")
+    wait_for(cdp, "!document.querySelector('.block-editor-box') && document.querySelector('.paper-table').textContent.includes('0.05')")
+    print("TABLE_EDITOR_AND_FMT_BAR_E2E_PASSED")
+
+
 def main():
     assert SAMPLE_MD.exists(), f"Missing sample fixture: {SAMPLE_MD}"
     assert EDGE_BIN.exists(), f"Missing browser binary: {EDGE_BIN}"
@@ -1151,6 +1289,7 @@ def main():
         verify_close_dark_drop_and_review(cdp, work_dir, base_url)
         verify_rendered_proposal_and_tag_math(cdp, work_dir, base_url)
         verify_format_checker(cdp, work_dir, base_url)
+        verify_table_editor_and_fmt_bar(cdp, work_dir, base_url)
         verify_real_word_render(base_url, work_dir)
 
         assert len(cdp.errors) == 0, f"Console/JS errors: {cdp.errors}"
