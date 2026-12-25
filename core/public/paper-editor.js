@@ -736,7 +736,7 @@
     wrap.appendChild(ta);
     wrap.appendChild(livePreview);
     requestAnimationFrame(() => { autoResize(ta); updateLivePreview(); ta.focus(); });
-    return { wrap, ta, getRole };
+    return { wrap, ta, getRole, roleSel, updateLivePreview };
   }
 
   const FIG_STATUS_META = {
@@ -818,7 +818,7 @@
     return lines.filter((x, i, a) => !(x === '' && a[i - 1] === '')).join('\n').trim();
   }
 
-  function buildFigureTagEditor(curTag, { onSave, onClose, kind = 'figure' }) {
+  function buildFigureTagEditor(curTag, { onSave, onClose, kind = 'figure', autoFocus = true }) {
     let chosen = (curTag && curTag.status) || 'todo';
     const isBlock = kind === 'block';
     const box = document.createElement('div');
@@ -880,7 +880,7 @@
         e.preventDefault(); e.stopPropagation(); onClose();
       }
     });
-    requestAnimationFrame(() => ta.focus());
+    if (autoFocus) requestAnimationFrame(() => ta.focus());
     return box;
   }
 
@@ -903,8 +903,13 @@
     let eqNums = [];
     let activeIdx = -1;
     let activeTa = null;
+    let activeWrap = null;
+    let activeRoleSel = null;
     let activeGetRole = null;
+    let activeUpdateLivePreview = null;
     let activeForceUnlock = false;
+    let activeConflictOverride = false;
+    let activeConflictBanner = '';
     let softUnlockIdx = -1;
     let pageTops = [0];
     let totalPages = 1;
@@ -1202,16 +1207,25 @@
       }).then((u) => { if (filePath === targetFile && u && typeof u === 'object') { blockTagsByAnchor = u; refreshAllBlockTags(); } }).catch(() => {});
     }
 
+    function clearActiveEditorState() {
+      activeIdx = -1;
+      activeTa = null;
+      activeWrap = null;
+      activeRoleSel = null;
+      activeGetRole = null;
+      activeUpdateLivePreview = null;
+      activeForceUnlock = false;
+      activeConflictOverride = false;
+      activeConflictBanner = '';
+    }
+
     function applyNewText(nextText, { saveNow = false, reopenIdx = -1, skipAutoSave = false } = {}) {
       const changed = nextText !== fullText;
       if (changed) {
         pushUndo(fullText);
         fullText = nextText;
       }
-      activeIdx = -1;
-      activeTa = null;
-      activeGetRole = null;
-      activeForceUnlock = false;
+      clearActiveEditorState();
       openTagIdx = -1;
       openBlockTagIdx = -1;
       softUnlockIdx = -1;
@@ -1221,23 +1235,39 @@
       if (saveNow && onSaveRequest) onSaveRequest();
     }
 
-    function commitActive(saveNow = false, { skipAutoSave = false } = {}) {
+    function buildDocxAnchorMeta(idx, blk) {
+      return {
+        origRaw: blk.raw ?? '',
+        origRole: blk.role || '',
+        origType: blk.type || '',
+        prevRaw: (idx > 0 && blocks[idx - 1] && typeof blocks[idx - 1].raw === 'string') ? blocks[idx - 1].raw : null,
+        nextRaw: (idx + 1 < blocks.length && blocks[idx + 1] && typeof blocks[idx + 1].raw === 'string') ? blocks[idx + 1].raw : null,
+      };
+    }
+
+    function commitActive(saveNow = false, { skipAutoSave = false, forceOverwrite = false, reopenOverride = false } = {}) {
       if (activeIdx < 0 || !activeTa || !blocks[activeIdx]) return false;
       const idx = activeIdx;
       const blk = blocks[idx];
       const val = activeTa.value;
       const role = activeGetRole ? activeGetRole() : (blk.role || '');
       const force = activeForceUnlock;
+      const conflictOverride = Boolean(activeConflictOverride || forceOverwrite || reopenOverride);
       if (docKind === 'docx') {
-        activeIdx = -1;
-        activeTa = null;
-        activeGetRole = null;
-        activeForceUnlock = false;
-        const changed = val !== blk.raw || (role && role !== blk.role);
+        const anchorMeta = buildDocxAnchorMeta(idx, blk);
+        clearActiveEditorState();
+        const changed = val !== blk.raw || (role && role !== blk.role) || conflictOverride;
         renderAll();
         if (changed && onDocxPatch) {
           const op = !val.trim() ? 'delete' : 'update';
-          onDocxPatch({ op, bodyIndex: blk.bodyIndex, text: val, role, ...(force ? { force: true } : {}) });
+          onDocxPatch({
+            op,
+            bodyIndex: blk.bodyIndex,
+            text: val,
+            role,
+            ...anchorMeta,
+            ...(force ? { force: true } : {}),
+          });
         }
         return changed;
       }
@@ -1269,29 +1299,41 @@
       clearSoftUnlockBar();
       const node = sheetEl.querySelector(`.paper-block[data-idx="${idx}"]`);
       if (!node) return;
+      if (openTagIdx === idx) openTagIdx = -1;
+      if (openBlockTagIdx === idx) openBlockTagIdx = -1;
       activeIdx = idx;
       activeForceUnlock = Boolean(forceUnlock);
+      activeConflictOverride = false;
+      activeConflictBanner = '';
       node.classList.add('editing');
       node.removeAttribute('title');
       node.innerHTML = '';
       const isTex = isTexPath(filePath);
       const isDocx = docKind === 'docx';
-      const { wrap, ta, getRole } = buildEditorBox(blk, {
+      const { wrap, ta, getRole, roleSel, updateLivePreview } = buildEditorBox(blk, {
         onLiveInput: () => {
           if (!isDocx && onLiveInput) onLiveInput(getLiveContent());
         },
-        onCommit: (val, saveNow, role) => {
+        onCommit: (val, saveNow, role, commitOpts = {}) => {
           const force = activeForceUnlock;
+          const conflictOverride = Boolean(
+            activeConflictOverride || (commitOpts && (commitOpts.forceOverwrite || commitOpts.reopenOverride)),
+          );
           if (isDocx) {
-            activeIdx = -1;
-            activeTa = null;
-            activeGetRole = null;
-            activeForceUnlock = false;
-            const changed = val !== blk.raw || (role && role !== blk.role);
+            const anchorMeta = buildDocxAnchorMeta(idx, blk);
+            clearActiveEditorState();
+            const changed = val !== blk.raw || (role && role !== blk.role) || conflictOverride;
             renderAll();
             if (changed && onDocxPatch) {
               const op = !val.trim() ? 'delete' : 'update';
-              onDocxPatch({ op, bodyIndex: blk.bodyIndex, text: val, role, ...(force ? { force: true } : {}) });
+              onDocxPatch({
+                op,
+                bodyIndex: blk.bodyIndex,
+                text: val,
+                role,
+                ...anchorMeta,
+                ...(force ? { force: true } : {}),
+              });
             }
             return;
           }
@@ -1305,26 +1347,30 @@
         },
         onCancel: () => {
           const hadLiveEdit = !isDocx && activeTa && activeTa.value !== blk.raw;
-          activeIdx = -1;
-          activeTa = null;
-          activeGetRole = null;
-          activeForceUnlock = false;
+          clearActiveEditorState();
           renderAll();
           if (hadLiveEdit && onTextChange) onTextChange(fullText, { immediateSave: true });
         },
         onInsertAfter: (val, role) => {
           const force = activeForceUnlock;
+          const conflictOverride = activeConflictOverride;
           if (isDocx) {
-            activeIdx = -1;
-            activeTa = null;
-            activeGetRole = null;
-            activeForceUnlock = false;
+            const anchorMeta = buildDocxAnchorMeta(idx, blk);
+            clearActiveEditorState();
             renderAll();
             if (onDocxPatch) {
-              const changed = val !== blk.raw || (role && role !== blk.role);
+              const changed = val !== blk.raw || (role && role !== blk.role) || conflictOverride;
               onDocxPatch({
-                op: 'insert_after', bodyIndex: blk.bodyIndex, text: '在此输入新段落…',
-                updateCurrent: changed ? { text: val, role, ...(force ? { force: true } : {}) } : null,
+                op: 'insert_after',
+                bodyIndex: blk.bodyIndex,
+                text: '在此输入新段落…',
+                ...anchorMeta,
+                updateCurrent: changed ? {
+                  text: val,
+                  role,
+                  ...anchorMeta,
+                  ...(force ? { force: true } : {}),
+                } : null,
                 reopenNext: true,
                 ...(force ? { force: true } : {}),
               });
@@ -1341,12 +1387,17 @@
         onDelete: () => {
           const force = activeForceUnlock;
           if (isDocx) {
-            activeIdx = -1;
-            activeTa = null;
-            activeGetRole = null;
-            activeForceUnlock = false;
+            const anchorMeta = buildDocxAnchorMeta(idx, blk);
+            clearActiveEditorState();
             renderAll();
-            if (onDocxPatch) onDocxPatch({ op: 'delete', bodyIndex: blk.bodyIndex, ...(force ? { force: true } : {}) });
+            if (onDocxPatch) {
+              onDocxPatch({
+                op: 'delete',
+                bodyIndex: blk.bodyIndex,
+                ...anchorMeta,
+                ...(force ? { force: true } : {}),
+              });
+            }
             return;
           }
           const next = deleteBlockText(fullText, blk);
@@ -1355,8 +1406,138 @@
         },
       }, { isTex, isDocx, autoEqNum: eqNums[idx] || 0, forceUnlock: activeForceUnlock });
       activeTa = ta;
+      activeWrap = wrap;
+      activeRoleSel = roleSel;
       activeGetRole = getRole;
+      activeUpdateLivePreview = updateLivePreview;
       node.appendChild(wrap);
+    }
+
+    function getActiveEditSnapshot() {
+      if (activeIdx < 0 || !activeTa || !blocks[activeIdx]) return null;
+      const blk = blocks[activeIdx];
+      return {
+        idx: activeIdx,
+        bodyIndex: blk.bodyIndex ?? -1,
+        origRaw: blk.raw || '',
+        draftText: activeTa.value,
+        role: activeGetRole ? activeGetRole() : (blk.role || ''),
+        forceUnlock: activeForceUnlock,
+        conflictOverride: activeConflictOverride,
+        conflictBanner: activeConflictBanner,
+        selStart: activeTa.selectionStart,
+        selEnd: activeTa.selectionEnd,
+      };
+    }
+
+    function pickClosestIdx(matches, refIdx) {
+      if (!matches.length) return -1;
+      if (!Number.isInteger(refIdx) || refIdx < 0) return matches[0];
+      if (matches.includes(refIdx)) return refIdx;
+      let best = matches[0];
+      let bestDist = Math.abs(best - refIdx);
+      for (let k = 1; k < matches.length; k++) {
+        const d = Math.abs(matches[k] - refIdx);
+        if (d < bestDist) {
+          best = matches[k];
+          bestDist = d;
+        }
+      }
+      return best;
+    }
+
+    function reopenBlockWithDraft(arg0 = {}, draftTextArg, optsArg) {
+      if (!blocks.length) return false;
+      const obj = (arg0 && typeof arg0 === 'object') ? arg0 : {};
+      const extra = (optsArg && typeof optsArg === 'object') ? optsArg : {};
+      let bodyIndex = typeof arg0 === 'number' && docKind === 'docx' ? arg0 : (obj.bodyIndex ?? -1);
+      let idx = typeof arg0 === 'number' && docKind !== 'docx' ? arg0 : (obj.idx ?? -1);
+      if (extra.bodyIndex !== undefined) bodyIndex = extra.bodyIndex;
+      if (extra.idx !== undefined) idx = extra.idx;
+      const hasDraft = typeof draftTextArg === 'string'
+        || (Object.prototype.hasOwnProperty.call(obj, 'draftText') && obj.draftText !== undefined);
+      const draftText = typeof draftTextArg === 'string' ? draftTextArg : (obj.draftText ?? '');
+      const origRaw = extra.origRaw !== undefined ? extra.origRaw : (obj.origRaw ?? '');
+      const rawMatchList = extra.matchRaws !== undefined ? extra.matchRaws : obj.matchRaws;
+      const hasMatchRawsParam = Array.isArray(rawMatchList);
+      const matchRaws = hasMatchRawsParam ? rawMatchList.filter((s) => typeof s === 'string' && s.length > 0) : [];
+      const useContentMatch = (typeof origRaw === 'string' && origRaw.length > 0) || hasMatchRawsParam;
+      const role = extra.role !== undefined ? extra.role : (obj.role || '');
+      const forceUnlock = extra.forceUnlock !== undefined ? extra.forceUnlock : Boolean(obj.forceUnlock);
+      const conflictBanner = extra.conflictBanner !== undefined ? extra.conflictBanner : (obj.conflictBanner || '');
+      const explicitOverride = extra.conflictOverride !== undefined
+        ? extra.conflictOverride
+        : (extra.forceOverwrite !== undefined
+          ? extra.forceOverwrite
+          : (obj.conflictOverride !== undefined ? obj.conflictOverride : obj.forceOverwrite));
+      const selStart = extra.selStart !== undefined ? extra.selStart : (obj.selStart ?? null);
+      const selEnd = extra.selEnd !== undefined ? extra.selEnd : (obj.selEnd ?? null);
+
+      let targetIdx = -1;
+      if (docKind === 'docx') {
+        if (Number.isInteger(bodyIndex) && bodyIndex >= 0) {
+          targetIdx = blocks.findIndex((b) => b && b.bodyIndex === bodyIndex);
+          if (targetIdx < 0) return false;
+        } else if (Number.isInteger(idx) && idx >= 0) {
+          targetIdx = Math.max(0, Math.min(blocks.length - 1, idx));
+        }
+      } else if (useContentMatch) {
+        const candidates = [];
+        if (hasDraft && typeof draftText === 'string' && draftText.length > 0) candidates.push(draftText);
+        for (const raw of matchRaws) {
+          if (!candidates.includes(raw)) candidates.push(raw);
+        }
+        if (typeof origRaw === 'string' && origRaw.length > 0 && !candidates.includes(origRaw)) candidates.push(origRaw);
+        for (const needle of candidates) {
+          const hits = [];
+          for (let i = 0; i < blocks.length; i++) {
+            if (blocks[i] && blocks[i].raw === needle) hits.push(i);
+          }
+          if (hits.length) {
+            targetIdx = pickClosestIdx(hits, idx);
+            break;
+          }
+        }
+        if (targetIdx < 0) return false;
+      } else if (Number.isInteger(idx) && idx >= 0) {
+        targetIdx = Math.max(0, Math.min(blocks.length - 1, idx));
+      }
+      if (targetIdx < 0) return false;
+
+      openBlockEditor(targetIdx, { forceUnlock: Boolean(forceUnlock) });
+      if (activeIdx !== targetIdx || !activeTa) return false;
+      const ta = activeTa;
+      if (hasDraft) ta.value = String(draftText);
+      if (role && activeRoleSel && Array.from(activeRoleSel.options || []).some((o) => o.value === role)) {
+        activeRoleSel.value = role;
+      }
+      const bannerText = String(conflictBanner || '').trim();
+      activeConflictBanner = bannerText;
+      activeConflictOverride = explicitOverride !== undefined ? Boolean(explicitOverride) : Boolean(bannerText);
+      if (activeWrap) {
+        activeWrap.querySelectorAll('.be-conflict-notice').forEach((n) => n.remove());
+        if (bannerText) {
+          const notice = document.createElement('div');
+          notice.className = 'be-conflict-notice';
+          notice.setAttribute('role', 'status');
+          notice.textContent = bannerText;
+          activeWrap.insertBefore(notice, activeWrap.firstChild);
+        }
+      }
+      const applyUi = () => {
+        if (activeTa !== ta) return;
+        autoResize(ta);
+        if (activeUpdateLivePreview) activeUpdateLivePreview();
+        if (Number.isInteger(selStart) && selStart >= 0) {
+          const len = ta.value.length;
+          const s0 = Math.min(selStart, len);
+          const s1 = Number.isInteger(selEnd) && selEnd >= s0 ? Math.min(selEnd, len) : s0;
+          try { if (typeof ta.setSelectionRange === 'function') ta.setSelectionRange(s0, s1); } catch {}
+        }
+      };
+      applyUi();
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(applyUi);
+      return true;
     }
 
     function getTagForImageBlock(blk) {
@@ -1377,22 +1558,31 @@
       };
     }
 
+    function isBlockActivelyEditing(el, idx) {
+      if (idx === activeIdx) return true;
+      if (!el) return false;
+      return el.classList.contains('editing') || Boolean(el.querySelector('.block-editor-box, .block-editor-ta'));
+    }
+
     function refreshAllFigureTags() {
       const openDraft = captureOpenTagDraft('data-fig-ui');
       pendingFigItems = [];
       sheetEl.querySelectorAll('.paper-block.paper-type-image').forEach((el) => {
         const idx = Number(el.dataset.idx);
         const blk = blocks[idx];
-        if (!blk || el.classList.contains('editing')) return;
-        el.querySelectorAll('[data-fig-ui="1"]').forEach((n) => n.remove());
+        if (!blk) return;
         const { alt, src } = parseDocImageMeta(blk.raw, isTexPath(filePath), blk);
         if (!src) return;
         const tag = figureTagsByRel[normRelKey(src)] || null;
-        const meta = tag && FIG_STATUS_META[tag.status];
-        el.classList.toggle('fig-has-todo', Boolean(tag && (tag.status === 'todo' || tag.status === 'doing')));
         if (tag && (tag.status === 'todo' || tag.status === 'doing')) {
           pendingFigItems.push({ el, idx, alt: tag.alt || alt, relSrc: src, absPath: tag.absPath || src, status: tag.status, note: tag.note || '' });
         }
+        if (isBlockActivelyEditing(el, idx)) return;
+        el.querySelectorAll('[data-fig-ui="1"]').forEach((n) => {
+          if (!n.closest('.block-editor-box')) n.remove();
+        });
+        const meta = tag && FIG_STATUS_META[tag.status];
+        el.classList.toggle('fig-has-todo', Boolean(tag && (tag.status === 'todo' || tag.status === 'doing')));
 
         const bar = document.createElement('div');
         bar.setAttribute('data-fig-ui', '1');
@@ -1466,6 +1656,7 @@
             ? { ...(tag || {}), status: openDraft.status || (tag && tag.status) || 'todo', note: openDraft.note }
             : tag;
           const editorEl = buildFigureTagEditor(seedTag, {
+            autoFocus: activeIdx < 0,
             onClose: () => { openTagIdx = -1; refreshAllFigureTags(); schedulePaginate(40); },
             onSave: async (status, note, shouldDispatch = false) => {
               const targetFile = filePath;
@@ -1537,18 +1728,11 @@
       sheetEl.querySelectorAll('.paper-block').forEach((el) => {
         const idx = Number(el.dataset.idx);
         const blk = blocks[idx];
-        if (!blk || blk.type === 'image' || el.classList.contains('editing')) return;
-        el.querySelectorAll('[data-blk-ui="1"]:not(.blk-tag-btn)').forEach((n) => n.remove());
+        if (!blk || blk.type === 'image') return;
         const anchor = blockAnchors[idx] || computeBlockAnchor(blk.raw, 0);
         const entry = matched.get(idx) || null;
         const tag = entry ? entry.tag : null;
         const storedAnchor = entry ? entry.anc : anchor;
-        const meta = tag && FIG_STATUS_META[tag.status];
-        el.classList.toggle('blk-has-todo', Boolean(tag && tag.status === 'todo'));
-        el.classList.toggle('blk-has-doing', Boolean(tag && tag.status === 'doing'));
-        el.classList.toggle('blk-has-done', Boolean(tag && tag.status === 'done'));
-        const hoverBtn = el.querySelector('.blk-tag-btn');
-        if (hoverBtn) hoverBtn.textContent = meta ? '🏷 编辑标签' : '🏷 标记待改';
         const snippet = makeBlockSnippet(blk.raw);
         const startLine = blk.startLine + 1;
         const endLine = blk.endLine + 1;
@@ -1560,6 +1744,16 @@
             status: tag.status, note: tag.note || '',
           });
         }
+        if (isBlockActivelyEditing(el, idx)) return;
+        el.querySelectorAll('[data-blk-ui="1"]:not(.blk-tag-btn)').forEach((n) => {
+          if (!n.closest('.block-editor-box')) n.remove();
+        });
+        const meta = tag && FIG_STATUS_META[tag.status];
+        el.classList.toggle('blk-has-todo', Boolean(tag && tag.status === 'todo'));
+        el.classList.toggle('blk-has-doing', Boolean(tag && tag.status === 'doing'));
+        el.classList.toggle('blk-has-done', Boolean(tag && tag.status === 'done'));
+        const hoverBtn = el.querySelector('.blk-tag-btn');
+        if (hoverBtn) hoverBtn.textContent = meta ? '🏷 编辑标签' : '🏷 标记待改';
 
         if (meta) {
           const hasNote = Boolean(String(tag.note || '').trim());
@@ -1639,6 +1833,7 @@
             : tag;
           const editorEl = buildFigureTagEditor(seedTag, {
             kind: 'block',
+            autoFocus: activeIdx < 0,
             onClose: () => { openBlockTagIdx = -1; refreshAllBlockTags(); schedulePaginate(40); },
             onSave: async (status, note, shouldDispatch = false) => {
               const targetFile = filePath;
@@ -1715,8 +1910,14 @@
     function refreshAllProposals() {
       clearPropBlobs();
       const myGen = propBlobGen;
-      sheetEl.querySelectorAll('[data-prop-ui="1"]').forEach((n) => n.remove());
-      sheetEl.querySelectorAll('.paper-block.blk-has-review').forEach((n) => n.classList.remove('blk-has-review'));
+      sheetEl.querySelectorAll('[data-prop-ui="1"]').forEach((n) => {
+        const host = n.closest('.paper-block');
+        if (n.closest('.block-editor-box') || (host && isBlockActivelyEditing(host, Number(host.dataset.idx)))) return;
+        n.remove();
+      });
+      sheetEl.querySelectorAll('.paper-block.blk-has-review').forEach((n) => {
+        if (!isBlockActivelyEditing(n, Number(n.dataset.idx))) n.classList.remove('blk-has-review');
+      });
       if (!window.ReviewQueue || !window.ReviewQueue.buildProposalCardEl) { updatePageBadge(); return; }
       const pending = proposals.filter((x) => x && x.status === 'pending_review');
       const loadImage = (url, imgEl) => {
@@ -1732,7 +1933,7 @@
         const idx = findBlockIdxForProposal(prop);
         if (idx < 0) continue;
         const el = sheetEl.querySelector(`.paper-block[data-idx="${idx}"]`);
-        if (!el || el.classList.contains('editing')) continue;
+        if (!el || isBlockActivelyEditing(el, idx)) continue;
         mounted.push({ prop, idx, el });
       }
       mounted.sort((a, b) => a.idx - b.idx);
@@ -2000,10 +2201,7 @@
         softUnlockIdx = -1;
         const prevRaws = highlightChanges ? blocks.map((b) => b.raw) : null;
         fullText = normalizedNext;
-        activeIdx = -1;
-        activeTa = null;
-        activeGetRole = null;
-        activeForceUnlock = false;
+        clearActiveEditorState();
         const nextBlocks = parseDocBlocks(fullText, isTexPath(filePath)).blocks;
         let changed = null;
         if (prevRaws) {
@@ -2030,10 +2228,7 @@
         openTagIdx = -1;
         openBlockTagIdx = -1;
         softUnlockIdx = -1;
-        activeIdx = -1;
-        activeTa = null;
-        activeGetRole = null;
-        activeForceUnlock = false;
+        clearActiveEditorState();
         let changed = null;
         if (prevRaws && Array.isArray(docxModel.blocks)) {
           changed = new Set();
@@ -2056,10 +2251,7 @@
         blocks = [];
         blockAnchors = [];
         eqNums = [];
-        activeIdx = -1;
-        activeTa = null;
-        activeGetRole = null;
-        activeForceUnlock = false;
+        clearActiveEditorState();
         openTagIdx = -1;
         openBlockTagIdx = -1;
         softUnlockIdx = -1;
@@ -2074,9 +2266,9 @@
         if (pageBadgeEl) pageBadgeEl.classList.add('hidden');
       },
       applyPreset(preset) { currentPreset = preset; applyPresetStyle(sheetEl, preset); schedulePaginate(40); },
-      setFigureTags(byRel) { figureTagsByRel = byRel || {}; refreshAllFigureTags(); schedulePaginate(40); },
-      setBlockTags(byAnchor) { blockTagsByAnchor = byAnchor || {}; refreshAllBlockTags(); schedulePaginate(40); },
-      setProposals(items) { proposals = Array.isArray(items) ? items : []; refreshAllProposals(); schedulePaginate(40); },
+      setFigureTags(byRel) { figureTagsByRel = byRel || {}; refreshAllFigureTags(); if (activeIdx < 0) schedulePaginate(40); },
+      setBlockTags(byAnchor) { blockTagsByAnchor = byAnchor || {}; refreshAllBlockTags(); if (activeIdx < 0) schedulePaginate(40); },
+      setProposals(items) { proposals = Array.isArray(items) ? items : []; refreshAllProposals(); if (activeIdx < 0) schedulePaginate(40); },
       scrollToProposal,
       scrollToTag,
       closeTagEditors() {
@@ -2098,6 +2290,8 @@
         if (activeIdx < 0 || !activeTa || !blocks[activeIdx]) return null;
         return { idx: activeIdx, baseRaw: blocks[activeIdx].raw, liveRaw: activeTa.value };
       },
+      getActiveEditSnapshot,
+      reopenBlockWithDraft,
       getPageCount() { return totalPages; },
       getLiveContent,
       isEditing() { return activeIdx >= 0; },

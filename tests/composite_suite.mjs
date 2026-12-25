@@ -1211,6 +1211,136 @@ async function testDocxSoftUnlockAndOnboardingAssets(root) {
   console.log('PASS [13] Onboarding assets + .docx soft-unlock (with 409 guard preserved) + hard-lock enforcement');
 }
 
+async function testPartialRevertHistoryGovernanceAndMainChatProposal(root) {
+  const py = detectPython();
+  const dataDir = join(root, 'ep_data');
+  const workDir = join(root, 'ep_work');
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(workDir, { recursive: true });
+
+  const srv = await startServer({ port: 0, dataDir, token: 'ep_tok_321', registerRuntime: true });
+  const hdr = { 'X-Sidecar-Token': srv.token, 'Content-Type': 'application/json' };
+  try {
+    // 1. Per-hunk partial revert on 2-paragraph .md (reverts ONLY hunk 0, keeps paragraph B, creates restore_backup, 409 on stale baseHash)
+    const mdPath = join(workDir, 'partial_ch.md');
+    writeFileSync(mdPath, '# 局部还原\n\n段落A原始文本。\n\n中间过渡段。\n\n段落B原始文本。\n', 'utf8');
+    const r0 = await (await fetch(`${srv.url}/api/file?path=${encodeURIComponent(mdPath)}`, { headers: hdr })).json();
+    const s0 = await (await fetch(`${srv.url}/api/history/snapshot`, {
+      method: 'POST', headers: hdr, body: JSON.stringify({ path: mdPath, note: '基线版本' }),
+    })).json();
+    assert.equal(s0.ok, true);
+    const editedMd = '# 局部还原\n\n段落A已改为新版。\n\n中间过渡段。\n\n段落B也已改为新版。\n';
+    const rSave = await (await fetch(`${srv.url}/api/file/save`, {
+      method: 'POST', headers: hdr, body: JSON.stringify({ path: mdPath, content: editedMd, baseHash: r0.contentHash }),
+    })).json();
+    assert.equal(rSave.ok, true);
+
+    const dCur = await (await fetch(`${srv.url}/api/history/diff?path=${encodeURIComponent(mdPath)}&id=${encodeURIComponent(s0.entry.id)}&compare=current`, { headers: hdr })).json();
+    assert.equal(dCur.ok && dCur.hunks.length, 2, JSON.stringify(dCur));
+    assert.equal(dCur.hunks[0].revertible, true);
+
+    const rStale = await fetch(`${srv.url}/api/history/revert-hunk`, {
+      method: 'POST', headers: hdr, body: JSON.stringify({ path: mdPath, id: s0.entry.id, hunkIndex: 0, baseHash: 'deadbeef' }),
+    });
+    assert.equal(rStale.status, 409, 'revert-hunk must enforce 409 baseHash guard');
+
+    const rRev = await (await fetch(`${srv.url}/api/history/revert-hunk`, {
+      method: 'POST', headers: hdr, body: JSON.stringify({ path: mdPath, id: s0.entry.id, hunkIndex: 0, baseHash: rSave.contentHash }),
+    })).json();
+    assert.equal(rRev.ok, true, JSON.stringify(rRev));
+    const afterMd = readFileSync(mdPath, 'utf8');
+    assert.ok(afterMd.includes('段落A原始文本。') && afterMd.includes('段落B也已改为新版。'), afterMd);
+
+    // 2. History governance: deduplicated usage, deleteSnapshots frees disk blobs, settings quota & pruneHistory
+    const hList1 = await (await fetch(`${srv.url}/api/history?path=${encodeURIComponent(mdPath)}`, { headers: hdr })).json();
+    assert.ok(hList1.ok && hList1.totalBytes > 0 && hList1.blobCount >= 2 && hList1.settings.maxEntries === 40, JSON.stringify(hList1));
+    assert.ok(hList1.entries.some((e) => e.source === 'restore_backup'), 'revert-hunk must create restore_backup');
+
+    const targetDel = hList1.entries[hList1.entries.length - 1];
+    const rDel = await (await fetch(`${srv.url}/api/history/delete`, {
+      method: 'POST', headers: hdr, body: JSON.stringify({ path: mdPath, id: targetDel.id }),
+    })).json();
+    assert.equal(rDel.ok && rDel.deletedIds.includes(targetDel.id) && rDel.count === hList1.count - 1, true, JSON.stringify(rDel));
+
+    const rSet = await (await fetch(`${srv.url}/api/history/settings`, {
+      method: 'POST', headers: hdr, body: JSON.stringify({ path: mdPath, maxEntries: 20, maxMB: 100, applyNow: true }),
+    })).json();
+    assert.equal(rSet.ok && rSet.settings.maxEntries === 20 && rSet.settings.maxMB === 100, true, JSON.stringify(rSet));
+
+    const rPrune = await (await fetch(`${srv.url}/api/history/prune`, {
+      method: 'POST', headers: hdr, body: JSON.stringify({ path: mdPath, keepLatest: 2, keepPinned: false }),
+    })).json();
+    assert.equal(rPrune.ok && rPrune.count <= 2, true, JSON.stringify(rPrune));
+
+    // 3. Main-chat untagged proposal (NO pre-existing block-tag!) -> pending_review -> accept cleanly
+    const mcpMain = await runMcpRaw(dataDir, [
+      JSON.stringify({
+        jsonrpc: '2.0', id: 1, method: 'tools/call',
+        params: {
+          name: 'submit_revision_proposal',
+          arguments: {
+            file_path: mdPath, target_kind: 'block',
+            base_text: '段落B也已改为新版。', proposed_text: '段落B经主对话段内提案润色完成。',
+            rationale: '主对话直接挂段内修改说明，避免整篇刷新', worker_label: '主对话',
+          },
+        },
+      }) + '\n',
+    ]);
+    assert.equal(mcpMain.code, 0, mcpMain.stderr);
+    const pMain = JSON.parse(JSON.parse(mcpMain.stdout.trim()).result.content[0].text);
+    assert.equal(pMain.ok && pMain.syncedLive && pMain.proposal.workerLabel === '主对话', true, JSON.stringify(pMain));
+    assert.ok(readFileSync(mdPath, 'utf8').includes('段落B也已改为新版。'), 'Main-chat proposal must NOT overwrite file before accept');
+    const accMain = await (await fetch(`${srv.url}/api/proposals/accept`, {
+      method: 'POST', headers: hdr, body: JSON.stringify({ id: pMain.proposal.id }),
+    })).json();
+    assert.equal(accMain.ok, true);
+    assert.ok(readFileSync(mdPath, 'utf8').includes('段落B经主对话段内提案润色完成。'));
+
+    // 4. Per-paragraph partial revert on .docx (reverts ONLY para A, preserves para B + inline <m:oMath>, blocks hardLocked)
+    if (py.ok) {
+      const pDocx = join(workDir, 'partial_doc.docx');
+      const mkPy = [
+        'import sys, zipfile',
+        'W="http://schemas.openxmlformats.org/wordprocessingml/2006/main"; M="http://schemas.openxmlformats.org/officeDocument/2006/math"',
+        'ct="""<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"""',
+        'rels="""<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"""',
+        'doc=f"""<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{W}" xmlns:m="{M}"><w:body><w:p><w:r><w:t>甲段原稿含公式 </w:t></w:r><m:oMath><m:r><m:t>x=1</m:t></m:r></m:oMath></w:p><w:p><w:r><w:t>乙段原稿。</w:t></w:r></w:p><w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></w:body></w:document>"""',
+        'with zipfile.ZipFile(sys.argv[1], "w") as z: z.writestr("[Content_Types].xml", ct); z.writestr("_rels/.rels", rels); z.writestr("word/document.xml", doc)',
+      ].join('\n');
+      assert.equal(spawnSync(py.command, [...py.prefixArgs, '-c', mkPy, pDocx], { encoding: 'utf8', windowsHide: true }).status, 0);
+      const d0 = await (await fetch(`${srv.url}/api/file?path=${encodeURIComponent(pDocx)}`, { headers: hdr })).json();
+      const snapD = await (await fetch(`${srv.url}/api/history/snapshot`, {
+        method: 'POST', headers: hdr, body: JSON.stringify({ path: pDocx, note: 'Word 基线' }),
+      })).json();
+      const pA = await (await fetch(`${srv.url}/api/docx/patch`, {
+        method: 'POST', headers: hdr,
+        body: JSON.stringify({ path: pDocx, baseHash: d0.contentHash, op: 'update', bodyIndex: 0, text: '甲段新版含公式 ⟦公式1⟧', role: 'paragraph' }),
+      })).json();
+      const pB = await (await fetch(`${srv.url}/api/docx/patch`, {
+        method: 'POST', headers: hdr,
+        body: JSON.stringify({ path: pDocx, baseHash: pA.contentHash, op: 'update', bodyIndex: 1, text: '乙段新版。', role: 'paragraph' }),
+      })).json();
+      assert.equal(pA.ok && pB.ok, true);
+
+      const dDiff = await (await fetch(`${srv.url}/api/history/diff?path=${encodeURIComponent(pDocx)}&id=${encodeURIComponent(snapD.entry.id)}&compare=current`, { headers: hdr })).json();
+      assert.equal(dDiff.ok && dDiff.docKind === 'docx' && dDiff.docxHunks.length === 2, true, JSON.stringify(dDiff));
+      const rDocRev = await (await fetch(`${srv.url}/api/history/revert-hunk`, {
+        method: 'POST', headers: hdr, body: JSON.stringify({ path: pDocx, id: snapD.entry.id, hunkIndex: 0, baseHash: pB.contentHash }),
+      })).json();
+      assert.equal(rDocRev.ok, true, JSON.stringify(rDocRev));
+      assert.ok(rDocRev.content.includes('甲段原稿含公式') && rDocRev.content.includes('乙段新版。'), rDocRev.content);
+      const chkOmml = spawnSync(py.command, [...py.prefixArgs, '-c',
+        'import sys, zipfile; s=zipfile.ZipFile(sys.argv[1]).read("word/document.xml").decode("utf-8"); assert "<m:oMath>" in s and "甲段原稿含公式" in s and "乙段新版。" in s',
+        pDocx,
+      ], { encoding: 'utf8', windowsHide: true });
+      assert.equal(chkOmml.status, 0, chkOmml.stderr);
+    }
+  } finally {
+    await srv.close();
+  }
+  console.log('PASS [14] Per-hunk partial revert (.md + .docx OMML) + history delete/prune/quota + main-chat untagged proposal');
+}
+
 async function main() {
   const root = mkdtempSync(join(tmpdir(), 'mdwp-composite-'));
   try {
@@ -1227,6 +1357,7 @@ async function main() {
     await testWordCompatAndFormatParserRegressions(root);
     await testInlineMathDocxAndDirectDispatchBridge(root);
     await testDocxSoftUnlockAndOnboardingAssets(root);
+    await testPartialRevertHistoryGovernanceAndMainChatProposal(root);
     console.log('ALL_COMPOSITE_SUITE_PASSED!');
   } finally {
     rmSync(root, { recursive: true, force: true });

@@ -175,7 +175,7 @@ export const TOOLS = [
   },
   {
     name: 'patch_docx_block',
-    description: 'Surgically edit, insert after, or delete a single block in a local Word (.docx) file without breaking styles, headers, footers, TOC, bookmarks, or equations. Always saves a pre_ai binary snapshot first.',
+    description: 'Surgically edit, insert after, or delete a single block in a local Word (.docx) file without breaking styles, headers, footers, TOC, bookmarks, or equations. Always saves a pre_ai binary snapshot first. Note: when revising/polishing specific paragraphs while PaperPane is open and user review is desired, prefer submit_revision_proposal (with body_index + base_text + proposed_text + worker_label="主对话") instead of writing directly.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -206,7 +206,7 @@ export const TOOLS = [
   },
   {
     name: 'list_revision_queue',
-    description: 'Return a unified 1-to-1 revision dispatch queue combining open block-tags and figure-tags (todo/doing/review) with any previous proposal rejection feedback and round numbers, ready for spawning parallel subagents without file conflicts.',
+    description: 'Return a unified 1-to-1 revision dispatch queue combining open block-tags and figure-tags (todo/doing/review) with any previous proposal rejection feedback and round numbers, ready for spawning parallel subagents without file conflicts. (Untagged ad-hoc paragraph edits from the main agent can also call submit_revision_proposal directly using base_text or .docx body_index.)',
     inputSchema: {
       type: 'object',
       properties: {
@@ -217,21 +217,22 @@ export const TOOLS = [
   },
   {
     name: 'submit_revision_proposal',
-    description: 'Stage a non-destructive text or figure revision proposal into proposals.json (WITHOUT overwriting the user document). Multiple parallel subagents can call this concurrently with zero conflicts; the sidebar highlights the in-place Diff / side-by-side image preview and applies atomically only when the user clicks Accept.',
+    description: 'PREFERRED non-destructive revision workflow for BOTH the Main Agent (主对话) and parallel subagents whenever editing, polishing, or adjusting specific paragraphs or figures while PaperPane is open — even when the user has NOT pre-tagged the paragraph. Stages a proposal into proposals.json WITHOUT overwriting the file (avoiding full-document refreshes that interrupt reading or editing) and immediately displays an in-place word-level red/green Diff + rationale card directly beneath the target paragraph for 1-click Accept / Dismiss / Reject. Main Agent should pass worker_label="主对话" with a clear rationale, plus base_text + proposed_text (anchor is auto-computed for untagged .md/.tex blocks; pass body_index for .docx; pass rel_src + proposed_image_path for figures). Only overwrite the source file directly when the user explicitly requests direct disk writes or full-document rewriting.',
     inputSchema: {
       type: 'object',
       properties: {
         file_path: { type: 'string', description: 'Path to the target .md, .tex, or .docx document.' },
         target_kind: { type: 'string', enum: ['block', 'figure'], description: 'Whether this proposal modifies a text/math/table block or a figure image.' },
-        anchor: { type: 'string', description: 'Stable block anchor ID (for target_kind="block", from list_revision_queue or list_block_tags).' },
-        body_index: { type: 'integer', description: 'Optional .docx bodyIndex from read_docx_blocks.' },
+        anchor: { type: 'string', description: 'Optional stable block anchor ID (from list_revision_queue or list_block_tags). Omit for untagged .md/.tex paragraphs when base_text is provided (auto-computed), or for .docx when body_index is provided.' },
+        body_index: { type: 'integer', description: 'Optional .docx bodyIndex from read_docx_blocks (required for untagged .docx blocks or exact .docx paragraph targeting).' },
+        occurrence: { type: 'integer', description: 'Optional 0-based occurrence index when multiple identical blocks exist and anchor is omitted (used with base_text to compute anchor).' },
         rel_src: { type: 'string', description: 'Image relative path in document (for target_kind="figure").' },
-        base_text: { type: 'string', description: 'Original block text before editing (used for safe conflict detection and inline diff).' },
+        base_text: { type: 'string', description: 'Verbatim original block text before editing (used to auto-compute anchor when untagged, detect conflicts safely, and render the inline word-level Diff).' },
         proposed_text: { type: 'string', description: 'Revised block text (for target_kind="block").' },
         proposed_image_path: { type: 'string', description: 'Path to newly generated candidate figure image on disk (for target_kind="figure", staged safely outside the original path until accepted).' },
         role: { type: 'string', enum: ['paragraph', 'h1', 'h2', 'h3', 'caption', 'list'], description: 'Optional .docx semantic role.' },
-        rationale: { type: 'string', description: 'Short explanation of what changed and why.' },
-        worker_label: { type: 'string', description: 'Optional subagent/worker tag (e.g. "Subagent-B1", "Figure-Worker-F2").' },
+        rationale: { type: 'string', description: 'Clear, concise explanation of what changed and why; rendered directly above the Diff on the in-place review card.' },
+        worker_label: { type: 'string', description: 'Author/source label displayed on the review card. Pass "主对话" when submitted by the Main Agent, or a worker tag like "Subagent-B1" / "Figure-Worker-F2" when submitted by a subagent.' },
         ticket_id: { type: 'string', description: 'Optional ticket ID from list_revision_queue (e.g. "B1", "F1").' },
       },
       required: ['file_path', 'target_kind'],
@@ -239,7 +240,7 @@ export const TOOLS = [
   },
   {
     name: 'list_proposals',
-    description: 'List staged revision proposals (pending_review / accepted / rejected / dismissed) along with their inline human rejection feedback threads.',
+    description: 'List staged revision proposals from both the Main Agent (主对话) and subagents (pending_review / accepted / rejected / dismissed) along with their inline human rejection feedback threads.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -264,7 +265,7 @@ export const TOOLS = [
 
 function formatBlockTagsMarkdown(items) {
   if (!items.length) return '当前没有符合条件的段落/块级修改标签。';
-  const labels = { todo: '待修改', doing: '修改中', done: '已定稿' };
+  const labels = { todo: '待修改', doing: '修改中', review: '待验收', done: '已定稿' };
   return items.map((it, i) => {
     const loc = it.startLine ? `第 ${it.startLine}${it.endLine && it.endLine !== it.startLine ? `-${it.endLine}` : ''} 行` : '位置未知';
     return [
@@ -278,7 +279,7 @@ function formatBlockTagsMarkdown(items) {
 
 function formatTagsMarkdown(items) {
   if (!items.length) return '当前没有符合条件的插图修改标签。';
-  const labels = { todo: '待修改', doing: '修改中', done: '已定稿' };
+  const labels = { todo: '待修改', doing: '修改中', review: '待验收', done: '已定稿' };
   return items.map((it, i) => [
     `${i + 1}. [${labels[it.status] || it.status}] ${it.alt || it.relSrc}`,
     `   - 图片路径: ${it.absPath}`,
@@ -446,6 +447,16 @@ async function handleUpdateBlockTag(args = {}) {
   return { ok: true, syncedLive: false, key: res.key, tag: res.tag, store_path: res.storePath };
 }
 
+function readOfflineHistorySettings(statePath) {
+  try {
+    if (!existsSync(statePath)) return null;
+    const parsed = JSON.parse(readFileSync(statePath, 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed.historySettings || null : null;
+  } catch {
+    return null;
+  }
+}
+
 async function handleCreateSnapshot(args = {}) {
   const paths = getDataPaths();
   const abs = assertSafeDocPath(args.file_path, paths.dataDir);
@@ -473,14 +484,15 @@ async function handleCreateSnapshot(args = {}) {
       textMirror = (await br.runPython('docx_bridge.py', ['extract-text', abs])).plainText || '';
     } catch {}
   }
-  const res = createSnapshotAt(paths.historyDir, abs, { source: payload.source, note: payload.note, rawBuffer, textMirror });
+  const getSettings = () => readOfflineHistorySettings(paths.statePath);
+  const res = createSnapshotAt(paths.historyDir, abs, { source: payload.source, note: payload.note, rawBuffer, textMirror, getSettings });
   return { ok: true, syncedLive: false, entry: res.entry, count: res.count };
 }
 
 async function handleListHistory(args = {}) {
   const paths = getDataPaths();
   const abs = assertSafeDocPath(args.file_path, paths.dataDir);
-  const out = listHistoryAt(paths.historyDir, abs);
+  const out = listHistoryAt(paths.historyDir, abs, { getSettings: () => readOfflineHistorySettings(paths.statePath) });
   return { ok: true, ...out };
 }
 
@@ -636,13 +648,14 @@ async function handleSubmitRevisionProposal(args = {}) {
     targetKind: kind,
     anchor: args.anchor || '',
     bodyIndex: Number.isInteger(args.body_index) ? args.body_index : -1,
+    ...(Number.isInteger(args.occurrence) ? { occurrence: args.occurrence } : {}),
     relSrc: args.rel_src || '',
     baseText: args.base_text || '',
     proposedText: args.proposed_text || '',
     proposedImagePath: imgPath,
     role: args.role || '',
     rationale: args.rationale || '',
-    workerLabel: args.worker_label || 'subagent',
+    workerLabel: String(args.worker_label || '').trim() || 'AI',
     ticketId: args.ticket_id || '',
   };
   const active = await findActiveInstance(paths.runtimePath);
@@ -718,6 +731,13 @@ function writeMessage(obj) {
   }
 }
 
+const SERVER_INSTRUCTIONS = [
+  'PaperPane (md-word-preview) provides live side-pane preview and non-destructive in-place proposal review for .md, .tex, and .docx papers.',
+  'Default rule for BOTH the Main Agent (主对话) and subagents: when editing, polishing, or adjusting specific paragraphs or figures while PaperPane is open, prefer submit_revision_proposal (with worker_label="主对话" from the main chat, plus a clear rationale and base_text + proposed_text) rather than directly overwriting the file.',
+  'Pre-existing tags are NOT required: anchor is auto-computed from base_text for .md/.tex blocks, and body_index targets .docx blocks directly.',
+  'Only overwrite the source file directly when the user explicitly requests direct writes, large new drafts, or full-document rewrites — and call create_snapshot(file_path, source="pre_ai") first.',
+].join(' ');
+
 async function handleRpcMessage(msg) {
   if (!msg || typeof msg !== 'object') return;
   const { id, method, params } = msg;
@@ -732,6 +752,7 @@ async function handleRpcMessage(msg) {
         protocolVersion: proto,
         capabilities: { tools: {} },
         serverInfo: { name: 'md-word-preview-mcp', version: '2.3.0' },
+        instructions: SERVER_INSTRUCTIONS,
       },
     });
     return;

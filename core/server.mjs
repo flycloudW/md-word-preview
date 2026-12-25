@@ -8,7 +8,7 @@ import { computeBlockAnchor, listBlockTags, normalizeBlockRaw, upsertBlockTag } 
 import { createBridge, extractMarkdownImageRefs, resolveResourceCandidate } from './lib/bridge.mjs';
 import { CORE_DIR, PUBLIC_DIR, atomicWriteFileSync, isEntrypoint, normalizeConnectHost } from './lib/env.mjs';
 import { assertDocPath, assertTextPath, cleanAssetRelPath, isDocxPath, listFigureTags, resolveFigureAbs, upsertFigureTag } from './lib/figure-tags.mjs';
-import { createHistoryStore } from './lib/history.mjs';
+import { createHistoryStore, saveHistorySettingsToState } from './lib/history.mjs';
 import {
   appendProposalFeedback, getProposalById, listProposals, locateAndSpliceTextBlock,
   markProposalStatus, readStagedImage, rejectProposal, submitProposal,
@@ -269,7 +269,9 @@ export async function startServer(options = {}) {
     renderBackend: options.renderBackend,
   });
   await bridge.ensureInit();
-  const history = createHistoryStore(bridge.paths.historyDir);
+  const history = createHistoryStore(bridge.paths.historyDir, {
+    getSettings: () => bridge.loadState().historySettings,
+  });
   const dataDirReal = (() => { try { return realpathSync(bridge.paths.dataDir); } catch { return resolve(bridge.paths.dataDir); } })();
   const isAgyAgentReady = () => mode === 'agy' && Boolean(uiToken) && Boolean(process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN);
   function assertNoUnsafePath(rawPath) {
@@ -475,6 +477,85 @@ export async function startServer(options = {}) {
         historyCount: hc, assetsStamp: computeAssetsStamp(abs, spliced.nextText), tagsStamp: ts,
       };
     }));
+  }
+
+  async function revertDocxHunk(abs, id, hunkIndex, { baseHash = '', forceUnlock = false } = {}) {
+    const prevBuf = readFileSync(abs);
+    const prevHash = sha1Hex(prevBuf);
+    if (baseHash && prevHash !== baseHash) {
+      let prevTxt = '';
+      try { prevTxt = (await bridge.runPython('docx_bridge.py', ['extract-text', abs])).plainText || ''; } catch {}
+      history.onFileObserved(abs, prevTxt, prevHash, { inFlightSaves: 0, rawBuffer: prevBuf });
+      return {
+        status: 409,
+        payload: {
+          ok: false, conflict: true, error: '磁盘 .docx 已被外部或 AI 更新，请刷新后重试局部还原',
+          path: abs, diskHash: prevHash, historyCount: history.getHistoryCount(abs),
+        },
+      };
+    }
+    const snapBlobPath = history.getSnapshotBlobPath(abs, id);
+    if (!snapBlobPath) {
+      return { status: 400, payload: { ok: false, error: '该历史快照缺少 Word 二进制副本，无法局部还原' } };
+    }
+    const docxDiff = await bridge.runPython('docx_bridge.py', ['diff-docx', snapBlobPath, abs]);
+    const hunks = (docxDiff && Array.isArray(docxDiff.hunks)) ? docxDiff.hunks : [];
+    if (hunkIndex < 0 || hunkIndex >= hunks.length) {
+      return { status: 400, payload: { ok: false, error: `无效的差异块索引: ${hunkIndex}（共 ${hunks.length} 处差异）` } };
+    }
+    const hunk = hunks[hunkIndex];
+    if (hunk.hardLocked) {
+      return { status: 400, payload: { ok: false, hardLocked: true, error: hunk.lockReason || '该块为 Word 原生受保护对象，需使用整篇恢复' } };
+    }
+    if (!hunk.revertible) {
+      return { status: 400, payload: { ok: false, error: hunk.lockReason || '该段落当前不支持局部还原，请使用整篇恢复' } };
+    }
+    if (hunk.softLocked && !forceUnlock) {
+      return {
+        status: 400,
+        payload: { ok: false, softLocked: true, requiresForceUnlock: true, error: hunk.lockReason || '该段落包含超链接或特殊内联元素，请确认强制解锁后再局部还原' },
+      };
+    }
+    let patchPayload = null;
+    if (hunk.action === 'replace') {
+      patchPayload = {
+        expectedHash: prevHash, op: 'update', bodyIndex: hunk.curBodyIndex,
+        text: hunk.snapText, ...(Array.isArray(hunk.snapRows) ? { rows: hunk.snapRows } : {}), forceUnlock,
+      };
+    } else if (hunk.action === 'delete_current') {
+      patchPayload = { expectedHash: prevHash, op: 'delete', bodyIndex: hunk.curBodyIndex, forceUnlock };
+    } else if (hunk.action === 'insert_from_snap') {
+      patchPayload = { expectedHash: prevHash, op: 'insert_after', bodyIndex: hunk.insertAfterBodyIndex, text: hunk.snapText, role: hunk.snapRole || 'paragraph' };
+    } else {
+      return { status: 400, payload: { ok: false, error: `未知局部还原动作: ${hunk.action}` } };
+    }
+    let prevText = '';
+    try { prevText = (await bridge.runPython('docx_bridge.py', ['extract-text', abs])).plainText || ''; } catch {}
+    history.createSnapshot(abs, {
+      source: 'restore_backup', note: '局部还原历史改动前自动备份', rawBuffer: prevBuf, textMirror: prevText,
+    });
+    const patched = await bridge.runPython('docx_bridge.py', ['patch', abs], JSON.stringify(patchPayload));
+    if (patched && patched.conflict) return { status: 409, payload: { ok: false, ...patched } };
+    const nextBuf = readFileSync(abs);
+    const nextHash = sha1Hex(nextBuf);
+    const snapEntry = history.listHistory(abs).entries.find((e) => e.id === id);
+    const snapLabel = snapEntry ? snapEntry.label : id;
+    history.createSnapshot(abs, {
+      source: 'restore', label: `局部还原：${snapLabel}`,
+      note: `仅还原第 ${hunkIndex + 1} 处段落差异（来自 ${id}）`,
+      rawBuffer: nextBuf, textMirror: patched.plainText || '',
+    });
+    const hc = history.getHistoryCount(abs);
+    broadcast('docx-updated', { path: abs, contentHash: nextHash, historyCount: hc, ts: Date.now() });
+    broadcast('history-updated', { path: abs, count: hc, source: 'restore', ts: Date.now() });
+    return {
+      status: 200,
+      payload: {
+        ok: true, docKind: 'docx', path: abs, docx: patched, content: patched.plainText || '',
+        contentHash: nextHash, mtimeMs: patched.mtimeMs, size: patched.size,
+        historyCount: hc, assetsStamp: `docx:${nextHash.slice(0, 12)}`, revertedHunk: hunk,
+      },
+    };
   }
 
   async function handleApi(req, res, url, method) {
@@ -1037,10 +1118,27 @@ export async function startServer(options = {}) {
       const out = markProposalStatus(bridge.paths.proposalsPath, bridge.paths.stagedAssetsDir, body && body.id, 'dismissed');
       const prop = out.proposal;
       if (prop.targetKind === 'figure' && prop.relSrc) {
-        try { upsertFigureTag(bridge.paths.figureTagsPath, { mdPath: prop.mdPath, relSrc: prop.relSrc, status: 'todo' }); } catch {}
+        try {
+          const figList = listFigureTags(bridge.paths.figureTagsPath, { filePath: prop.mdPath });
+          const relKey = cleanAssetRelPath(prop.relSrc).replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+          let curTag = (figList.byRel && figList.byRel[relKey]) || null;
+          if (!curTag) {
+            try {
+              const targetAbs = resolveFigureAbs(prop.mdPath, prop.relSrc).absPath.replace(/\\/g, '/').toLowerCase();
+              curTag = (figList.items || []).find((it) => it && String(it.absPath || '').replace(/\\/g, '/').toLowerCase() === targetAbs) || null;
+            } catch {}
+          }
+          const nextStatus = (curTag && curTag.status === 'review' && !String(curTag.note || '').trim()) ? 'none' : 'todo';
+          upsertFigureTag(bridge.paths.figureTagsPath, { mdPath: prop.mdPath, relSrc: prop.relSrc, status: nextStatus });
+        } catch {}
         broadcast('figure-tags-updated', { mdPath: prop.mdPath, tagsStamp: currentTagsStamp(), ts: Date.now() });
       } else if (prop.anchor) {
-        try { upsertBlockTag(bridge.paths.blockTagsPath, { mdPath: prop.mdPath, anchor: prop.anchor, status: 'todo' }); } catch {}
+        try {
+          const blkList = listBlockTags(bridge.paths.blockTagsPath, { filePath: prop.mdPath });
+          const curTag = (blkList.byAnchor && blkList.byAnchor[prop.anchor]) || null;
+          const nextStatus = (curTag && curTag.status === 'review' && !String(curTag.note || '').trim()) ? 'none' : 'todo';
+          upsertBlockTag(bridge.paths.blockTagsPath, { mdPath: prop.mdPath, anchor: prop.anchor, status: nextStatus });
+        } catch {}
         broadcast('block-tags-updated', { mdPath: prop.mdPath, anchor: prop.anchor, tagsStamp: currentTagsStamp(), ts: Date.now() });
       }
       const tagsStamp = currentTagsStamp();
@@ -1078,11 +1176,54 @@ export async function startServer(options = {}) {
       const abs = assertUserDocPath(url.searchParams.get('path'));
       const id = String(url.searchParams.get('id') || '').trim();
       const compare = String(url.searchParams.get('compare') || 'prev').trim();
-      let currentText = null;
-      if (compare === 'current' && isDocxPath(abs) && existsSync(abs)) {
-        try { currentText = (await bridge.runPython('docx_bridge.py', ['extract-text', abs])).plainText || ''; } catch {}
+      if (!isDocxPath(abs)) {
+        return await withDocMutex(abs, async () => {
+          const curDisk = existsSync(abs) ? readFileSync(abs, 'utf8') : null;
+          const currentHash = curDisk !== null ? sha1Hex(curDisk) : '';
+          const diff = history.getSnapshotDiff(abs, id, compare, { currentText: compare === 'current' ? curDisk : null });
+          return sendJson(res, 200, { ok: true, docKind: 'text', currentHash, ...diff });
+        });
       }
-      return sendJson(res, 200, { ok: true, ...history.getSnapshotDiff(abs, id, compare, { currentText }) });
+      return await withDocMutex(abs, async () => {
+        const diskExists = existsSync(abs);
+        const currentHash = diskExists ? sha1Hex(readFileSync(abs)) : '';
+        let currentText = null;
+        if (compare === 'current' && diskExists) {
+          try { currentText = (await bridge.runPython('docx_bridge.py', ['extract-text', abs])).plainText || ''; } catch {}
+        }
+        const baseDiff = history.getSnapshotDiff(abs, id, compare, { currentText });
+        if (compare === 'current' && diskExists) {
+          const snapBlobPath = history.getSnapshotBlobPath(abs, id);
+          if (snapBlobPath) {
+            try {
+              const docxDiff = await bridge.runPython('docx_bridge.py', ['diff-docx', snapBlobPath, abs]);
+              if (docxDiff && docxDiff.ok && Array.isArray(docxDiff.hunks)) {
+                const decorated = docxDiff.hunks.map((dh) => {
+                  const sLines = dh.snapText ? String(dh.snapText).replace(/\r\n/g, '\n').split('\n') : [];
+                  const cLines = dh.curText ? String(dh.curText).replace(/\r\n/g, '\n').split('\n') : [];
+                  const idxNum = dh.curBodyIndex >= 0 ? dh.curBodyIndex + 1 : (dh.insertAfterBodyIndex >= 0 ? dh.insertAfterBodyIndex + 1 : dh.hunkIndex + 1);
+                  const lines = [
+                    ...sLines.map((t, k) => ({ type: 'del', oldLine: idxNum + k, newLine: null, text: t })),
+                    ...cLines.map((t, k) => ({ type: 'add', oldLine: null, newLine: idxNum + k, text: t })),
+                  ];
+                  return { ...dh, oldStart: idxNum, newStart: idxNum, lines };
+                });
+                return sendJson(res, 200, {
+                  ok: true, ...baseDiff, docKind: 'docx', currentHash,
+                  hunks: decorated, docxHunks: decorated,
+                  added: Number(docxDiff.added) || 0, removed: Number(docxDiff.removed) || 0,
+                  totalHunks: decorated.length,
+                });
+              }
+            } catch {}
+          }
+        }
+        const fallbackHunks = (baseDiff.hunks || []).map((h) => ({ ...h, revertible: false }));
+        return sendJson(res, 200, {
+          ok: true, ...baseDiff, docKind: 'docx', currentHash,
+          hunks: fallbackHunks, docxHunks: [], totalHunks: fallbackHunks.length,
+        });
+      });
     }
 
     if (method === 'POST' && p === '/api/history/snapshot') {
@@ -1127,6 +1268,112 @@ export async function startServer(options = {}) {
           assetsStamp: docxParsed ? `docx:${out.contentHash.slice(0, 12)}` : computeAssetsStamp(abs, out.content),
         });
       }));
+    }
+
+    if (method === 'POST' && p === '/api/history/revert-hunk') {
+      const body = await readJson(req);
+      const abs = assertUserDocPath(body.path);
+      if (!existsSync(abs)) return sendJson(res, 404, { ok: false, error: `文件不存在: ${abs}` });
+      const id = String(body.id || '').trim();
+      if (!id) return sendJson(res, 400, { ok: false, error: '缺少历史快照 id' });
+      const rawIdx = body.hunkIndex;
+      const isBadIdx = rawIdx === undefined || rawIdx === null || rawIdx === ''
+        || typeof rawIdx === 'boolean' || Array.isArray(rawIdx) || typeof rawIdx === 'object';
+      const hunkIndex = isBadIdx ? NaN : Number(rawIdx);
+      if (!Number.isInteger(hunkIndex) || hunkIndex < 0) {
+        return sendJson(res, 400, { ok: false, error: '缺少有效的差异块索引 hunkIndex' });
+      }
+      const baseHash = String(body.baseHash || '').trim();
+      const forceUnlock = Boolean(body.forceUnlock);
+
+      return await withDocMutex(abs, () => withInFlight(abs, async () => {
+        if (isDocxPath(abs)) {
+          const r = await revertDocxHunk(abs, id, hunkIndex, { baseHash, forceUnlock });
+          return sendJson(res, r.status, r.payload);
+        }
+        const prevDisk = readFileSync(abs, 'utf8');
+        const diskHash = sha1Hex(prevDisk);
+        if (baseHash && diskHash !== baseHash) {
+          history.onFileObserved(abs, prevDisk, diskHash, { inFlightSaves: 0 });
+          const dst = statSync(abs);
+          return sendJson(res, 409, {
+            ok: false, conflict: true, error: '磁盘文件已被外部或 AI 更新，请刷新后重试局部还原',
+            path: abs, diskContent: prevDisk, diskHash, mtimeMs: dst.mtimeMs, size: dst.size,
+            historyCount: history.getHistoryCount(abs),
+          });
+        }
+        let out;
+        try {
+          out = history.revertTextHunk(abs, id, hunkIndex, { expectedHash: diskHash, backupNote: '局部还原历史改动前自动备份' });
+        } catch (err) {
+          if (err && err.statusCode === 409) {
+            return sendJson(res, 409, {
+              ok: false, conflict: true, error: err.message, path: abs,
+              diskHash: err.diskHash || diskHash, diskContent: err.diskContent ?? prevDisk,
+            });
+          }
+          throw err;
+        }
+        const st = statSync(abs);
+        broadcast('history-updated', { path: abs, count: out.count, source: 'restore', ts: Date.now() });
+        return sendJson(res, 200, {
+          ok: true,
+          docKind: extname(abs).toLowerCase() === '.tex' ? 'tex' : 'md',
+          path: abs,
+          content: out.content,
+          contentHash: out.contentHash,
+          mtimeMs: st.mtimeMs,
+          size: st.size,
+          historyCount: out.count,
+          assetsStamp: computeAssetsStamp(abs, out.content),
+          revertedHunk: out.hunk,
+        });
+      }));
+    }
+
+    if (method === 'POST' && p === '/api/history/delete') {
+      const body = await readJson(req);
+      const abs = assertUserDocPath(body.path);
+      const rawIds = Array.isArray(body.ids) ? body.ids : (body.id ? [body.id] : []);
+      const ids = rawIds.map((x) => String(x || '').trim()).filter(Boolean);
+      if (!ids.length) return sendJson(res, 400, { ok: false, error: '缺少要删除的历史快照 id / ids' });
+      return await withDocMutex(abs, async () => {
+        const out = history.deleteSnapshots(abs, ids);
+        if (!out.deletedIds.length) {
+          return sendJson(res, 404, { ok: false, error: '未找到要删除的历史快照' });
+        }
+        broadcast('history-updated', { path: abs, count: out.count, source: 'delete', ts: Date.now() });
+        return sendJson(res, 200, { ok: true, ...out });
+      });
+    }
+
+    if (method === 'POST' && p === '/api/history/prune') {
+      const body = await readJson(req);
+      const abs = assertUserDocPath(body.path);
+      return await withDocMutex(abs, async () => {
+        const out = history.pruneHistory(abs, { keepLatest: body.keepLatest, keepPinned: Boolean(body.keepPinned) });
+        if (out.removedCount > 0) {
+          broadcast('history-updated', { path: abs, count: out.count, source: 'prune', ts: Date.now() });
+        }
+        return sendJson(res, 200, { ok: true, ...out });
+      });
+    }
+
+    if (method === 'POST' && p === '/api/history/settings') {
+      const body = await readJson(req);
+      const rawPath = String(body.path || '').trim();
+      const abs = rawPath ? assertUserDocPath(rawPath) : '';
+      const settings = saveHistorySettingsToState(bridge.paths.statePath, body, () => bridge.loadState());
+      if (abs && body.applyNow !== false) {
+        return await withDocMutex(abs, async () => {
+          const applied = history.applyRetentionLimits(abs);
+          if (applied.removedCount > 0) {
+            broadcast('history-updated', { path: abs, count: applied.count, source: 'settings_prune', ts: Date.now() });
+          }
+          return sendJson(res, 200, { ok: true, ...applied, settings });
+        });
+      }
+      return sendJson(res, 200, { ok: true, settings });
     }
 
     if (method === 'POST' && p === '/api/state') {

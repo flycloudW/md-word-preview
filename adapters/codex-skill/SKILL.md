@@ -1,9 +1,9 @@
 ---
 name: md-word-preview
-description: Open Markdown (.md), LaTeX (.tex), and Word (.docx) papers inside Codex Desktop App's built-in In-App Browser side pane with PaperPane (md-word-preview), read out-of-band figure & paragraph revision notes, and dispatch 1-to-1 parallel subagent revision proposals via MCP.
+description: Open Markdown (.md), LaTeX (.tex), and Word (.docx) papers inside Codex Desktop App's built-in In-App Browser side pane with PaperPane (md-word-preview), stage non-destructive in-place revision proposals from both the main agent and 1-to-1 parallel subagents via MCP, and read out-of-band figure & paragraph revision notes.
 ---
 
-# PaperPane 论文侧栏与 1-to-1 子代理审阅联动 (`md-word-preview`)
+# PaperPane 论文侧栏与主对话 / 子代理段内提案审阅 (`md-word-preview`)
 
 通过 `md-word-preview` MCP 服务，将本地 PaperPane 论文侧栏编辑器（支持 `.md` / `.tex` / `.docx`）直接嵌入 Codex 内置浏览器侧栏，并与 VS Code / Cursor / Antigravity 共享 `~/.md-word-preview` 数据目录（绝不污染原文档）。
 
@@ -12,13 +12,20 @@ description: Open Markdown (.md), LaTeX (.tex), and Word (.docx) papers inside C
 2. 若 `action == "server_ready_for_in_app_browser"` 或 `listeners == 0`：优先使用 Codex 内置浏览器（`@browser` / in-app browser）打开返回的 `url`，直接显示在侧栏中。
 3. 若侧栏已连接（`listeners >= 1`），前端已通过 SSE 自动切换，无需重开新标签页。
 
-## 读取与推进插图 & 段落修改清单 + AI 安全改 Word / 改前自动备份
-- **改写前主动备份（推荐）**：大幅修改 `.md` / `.tex` / `.docx` 前先调用 `create_snapshot(file_path, source="pre_ai", note="...")` 留档（即使侧栏未打开也可防误覆盖），随时可通过 `list_history(file_path)` 查看版本时间线。
-- **安全直改 Word（`.docx`）**：先调用 `read_docx_blocks(file_path)` 读取结构化段落/标题/表格/受保护对象，再调用 `patch_docx_block(file_path, body_index, op="update"|"insert_after"|"delete", text?, role?, preset_id?, enforce_spec?)` 手术刀级写入（自动先拍二进制 `pre_ai` 快照，零破坏学校模板/页眉/目录/公式）；必要时可用 `apply_format_spec_to_docx(file_path, preset_id?)` 一键全篇套用学校格式规范。
-- **1-to-1 子代理并发修改与暂存提案（推荐用于多处标注）**：
+## 主对话默认段内提案审阅（避免直接覆写刷新整篇）
+当用户在 PaperPane 侧栏查看或编辑 `.md` / `.tex` / `.docx` 并让**主对话**修改、润色、精简或调整某些段落/插图时：
+1. **默认走段内提案审阅（与子代理一致）**：优先调用 MCP `submit_revision_proposal`（传 `worker_label="主对话"` 与清晰的 `rationale` 修改说明），或在无 MCP 的命令行环境中调用 `proposal-cli.mjs submit --worker "主对话" ...`。
+2. **无预先标签也可直接挂接**：修改 `.md` / `.tex` 段落时原样传入 `base_text` 与 `proposed_text` 即可自动计算 `anchor`；修改 `.docx` 段落时配合 `read_docx_blocks` 传入 `body_index`、`base_text` 与 `proposed_text`；修改插图时传入 `rel_src` 与临时路径 `proposed_image_path`（勿覆盖原图）。
+3. **原地审阅不打断阅读**：侧栏立即在目标段落下方挂出「修改说明 + 词级红绿 Diff」（或新旧图对比）待审阅卡片，由用户点击 `✓ 采纳修改` / `✕ 不修改` / `↩ 打回重改` 原子落盘，避免直接覆写原文件引发整篇刷新。
+4. **何时直接写原文件**：仅在用户明确要求直接覆写、大段起草或全篇重编时才直接改原文件，且改前必须先调用 `create_snapshot(file_path, source="pre_ai", note="...")` 拍历史快照。
+
+## 1-to-1 子代理并发修改、Word 无损编辑与标注管理
+- **1-to-1 子代理并发修改与暂存提案（适用于多处标注）**：
   1. 调用 `list_revision_queue(file_path?)` 获取所有待改段落（`B1...`）、待改插图（`F1...`）及其上一轮打回意见；
   2. 为每项待改工单开启一个独立子代理并发执行，**严禁子代理直接覆盖原文件/原图**；
-  3. 每个子代理通过 `submit_revision_proposal(...)` 暂存提案（段落交 `base_text` + `proposed_text`，插图交 `proposed_image_path`），侧栏立即弹出原地红绿 Diff / 新旧图并排对比卡片，由用户在侧栏点「✓ 采纳」原子落盘（采纳前自动拍历史快照），或打回后由子代理通过 `list_proposals` 读取反馈进入下一轮；如需就某条提案向用户提问可用 `reply_proposal_feedback(proposal_id, message)`。
+  3. 每个子代理通过 `submit_revision_proposal(...)` 暂存提案（段落交 `base_text` + `proposed_text`，插图交 `proposed_image_path`），侧栏立即弹出原地红绿 Diff / 新旧图并排对比卡片，由用户在侧栏点「✓ 采纳修改」原子落盘（采纳前自动拍历史快照），或打回后通过 `list_proposals` 读取反馈进入下一轮；如需就某条提案向用户提问可用 `reply_proposal_feedback(proposal_id, message)`。
+- **改写前主动备份（直接修改时必做）**：大幅直接修改 `.md` / `.tex` / `.docx` 前先调用 `create_snapshot(file_path, source="pre_ai", note="...")` 留档（即使侧栏未打开也可防误覆盖），随时可通过 `list_history(file_path)` 查看版本时间线。
+- **安全直改 Word（`.docx`）**：需直接修改 `.docx` 时，先调用 `read_docx_blocks(file_path)` 读取结构化段落/标题/表格/受保护对象，再调用 `patch_docx_block(file_path, body_index, op="update"|"insert_after"|"delete", text?, role?, preset_id?, enforce_spec?)` 手术刀级写入（自动先拍二进制 `pre_ai` 快照，零破坏学校模板/页眉/目录/公式）；必要时可用 `apply_format_spec_to_docx(file_path, preset_id?)` 一键全篇套用格式规范。
 - **插图标签（`figure-tags.json`）**：读取 `list_figure_tags(file_path?, status?)`；推进状态 `update_figure_tag(md_path, rel_src, status="doing"|"review"|"done"|"none", note?)`（省略 `note` 自动保留原备注）。
 - **段落/块级标签（`block-tags.json`）**：读取 `list_block_tags(file_path?, status?)`（含 `anchor`、起止行号与原文摘录）；推进状态 `update_block_tag(md_path, anchor, status="doing"|"review"|"done"|"none", note?)`（也支持传入 `raw_text` 自动计算锚点）。
 - 直接编辑 `.md` / `.tex` / `.docx` 或原位更新图片文件，侧栏 1.2s 内自动备份原版本并热同步刷新。

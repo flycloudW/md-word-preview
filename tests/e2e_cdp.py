@@ -412,14 +412,37 @@ def verify_tags_mcp_and_editing(cdp: CDP, data_dir: Path, work_dir: Path, base_u
       items[items.length - 1].click();
       document.getElementById('btnDiffCurrent').click();
     })()""")
-    wait_for(cdp, "document.querySelectorAll('#historyDiffBody .diff-line').length >= 2 && !document.getElementById('btnRestoreSnap').disabled")
+    wait_for(cdp, "document.querySelectorAll('#historyDiffBody .diff-line').length >= 2 && document.querySelectorAll('#historyDiffBody .diff-hunk-revert-btn').length >= 2 && !document.getElementById('btnRestoreSnap').disabled")
+    assert "已占" in cdp.eval("document.getElementById('historyStorageStat').textContent")
     time.sleep(0.25)
     cdp.shot(SHOT_DIR / "05_history_modal.png")
-    # 2-step safe restore (no window.confirm) recovers the deleted 2nd paragraph!
+    # 4a. Per-hunk partial revert (2-step arm): revert ONLY hunk 1 (deleted 2nd para) while preserving user's edited 1st para!
+    cdp.eval("document.querySelectorAll('#historyDiffBody .diff-hunk-revert-btn')[1].click()")
+    wait_for(cdp, "document.querySelectorAll('#historyDiffBody .diff-hunk-revert-btn')[1].classList.contains('btn-danger-armed')")
+    cdp.eval("document.querySelectorAll('#historyDiffBody .diff-hunk-revert-btn')[1].click()")
+    wait_for(cdp, "document.body.innerText.includes('第二段用于测试两步删除') && document.body.innerText.includes('第一段用户本地编辑') && document.querySelectorAll('.paper-block').length === 4")
+    partial_txt = scratch_md.read_text(encoding="utf-8")
+    assert "第二段用于测试两步删除" in partial_txt and "第一段用户本地编辑" in partial_txt, partial_txt
+    # 4b. Per-item 2-step delete removes redundant manual snapshot without touching live doc
+    before_cnt = cdp.eval("document.querySelectorAll('#historyList .hist-item').length")
+    cdp.eval("""(() => {
+      const it = Array.from(document.querySelectorAll('#historyList .hist-item')).find(n => n.innerText.includes('E2E 手动里程碑快照'));
+      if (it) it.querySelector('.hist-del-btn').click();
+    })()""")
+    wait_for(cdp, "Boolean(document.querySelector('#historyList .hist-del-btn.btn-danger-armed'))")
+    cdp.eval("document.querySelector('#historyList .hist-del-btn.btn-danger-armed').click()")
+    wait_for(cdp, "!document.getElementById('historyList').innerText.includes('E2E 手动里程碑快照')")
+    assert cdp.eval("document.querySelectorAll('#historyList .hist-item').length") == before_cnt - 1
+    # 4c. 2-step full restore still works cleanly (select oldest baseline and restore)
+    cdp.eval("""(() => {
+      const items = document.querySelectorAll('#historyList .hist-item');
+      items[items.length - 1].click();
+    })()""")
+    wait_for(cdp, "!document.getElementById('btnRestoreSnap').disabled")
     cdp.eval("document.getElementById('btnRestoreSnap').click()")
     wait_for(cdp, "document.getElementById('btnRestoreSnap').classList.contains('btn-danger-armed')")
     cdp.eval("document.getElementById('btnRestoreSnap').click()")
-    wait_for(cdp, "document.body.innerText.includes('第二段用于测试两步删除') && document.querySelectorAll('.paper-block').length === 4")
+    wait_for(cdp, "document.querySelectorAll('.paper-block').length === 4 && !document.body.innerText.includes('第一段用户本地编辑')")
     assert "第二段用于测试两步删除" in scratch_md.read_text(encoding="utf-8")
     cdp.eval("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))")
     wait_for(cdp, "document.getElementById('historyModal').classList.contains('hidden')")

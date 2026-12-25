@@ -68,6 +68,18 @@
     dismissed: '✕ 已忽略',
   };
 
+  function isMainChatWorker(rawWorker) {
+    const w = String(rawWorker || '').trim();
+    return w === '主对话' || /^main[\s_-]?(?:agent|chat)$/i.test(w);
+  }
+
+  function formatWorkerSourceLabel(rawWorker) {
+    const w = String(rawWorker || '').trim();
+    if (!w || /^subagent$/i.test(w)) return '子代理';
+    if (isMainChatWorker(w)) return '主对话提案';
+    return w;
+  }
+
   function buildProposalCardEl(prop, opts = {}) {
     const isDrawer = Boolean(opts.isDrawer);
     const card = document.createElement('div');
@@ -88,7 +100,7 @@
     title.appendChild(badge);
     const who = document.createElement('span');
     const tagPrefix = prop.ticketId ? `${prop.ticketId} · ` : '';
-    const worker = prop.workerLabel || 'subagent';
+    const worker = formatWorkerSourceLabel(prop.workerLabel);
     const roundTxt = prop.round > 1 ? ` · 第 ${prop.round} 轮` : '';
     who.textContent = `${tagPrefix}${worker}${roundTxt}`;
     title.appendChild(who);
@@ -155,7 +167,7 @@
       const newPane = document.createElement('div');
       newPane.className = 'prop-fig-pane';
       const newLbl = document.createElement('span');
-      newLbl.textContent = '子代理候选新图';
+      newLbl.textContent = isMainChatWorker(prop.workerLabel) ? '主对话候选新图' : 'AI 候选新图';
       const newImg = document.createElement('img');
       newImg.alt = '候选新图';
       newPane.appendChild(newLbl);
@@ -397,14 +409,14 @@
     if (!railEl) {
       railEl = document.createElement('aside');
       railEl.id = 'reviewRail';
-      railEl.setAttribute('aria-label', '待验收与标注导览轨');
+      railEl.setAttribute('aria-label', 'AI 改稿审阅与标注导览轨');
       mountHost.appendChild(railEl);
     } else if (railEl.parentElement !== mountHost) {
       mountHost.appendChild(railEl);
     }
     railEl.className = `review-rail hidden${isFixed ? ' is-fixed' : ''}`;
     railEl.innerHTML = `
-      <div class="rr-popover" role="dialog" aria-label="审阅与标注列表">
+      <div class="rr-popover" role="dialog" aria-label="AI 改稿审阅列表">
         <div class="rr-pop-head">
           <div class="rr-pop-title-row">
             <span id="railSummary" class="rr-summary">待验收 0 · 待改 0</span>
@@ -417,13 +429,13 @@
               <option value="comment">📎 输入框</option>
               <option value="copy">📋 仅复制</option>
             </select>
-            <button type="button" id="btnRailDispatch" class="rr-act-btn rr-act-dispatch" title="派发待改标注给子代理并发修改">⚡ 派发</button>
+            <button type="button" id="btnRailDispatch" class="rr-act-btn rr-act-dispatch" title="派发待改标注给 AI / 子代理并发修改">⚡ 派发</button>
             <button type="button" id="btnRailAcceptAll" class="rr-act-btn rr-act-accept hidden" title="两步确认后全部原子采纳">✓ 全部采纳</button>
           </div>
         </div>
         <div class="rr-pop-list"></div>
       </div>
-      <div class="rr-ticks" role="list" aria-label="快速刻度导览" title="点击固定或收起审阅浮层"></div>`;
+      <div class="rr-ticks" role="list" aria-label="快速刻度导览" title="点击固定或收起 AI 改稿审阅浮层"></div>`;
     return {
       railEl,
       popoverEl: railEl.querySelector('.rr-popover'),
@@ -523,8 +535,10 @@
 
       const entries = [];
       ordered.forEach(({ prop }, i) => {
-        const fallbackTicket = `${prop.targetKind === 'figure' ? 'F' : 'B'}${i + 1}`;
-        const snippet = prop.rationale || prop.proposedText || prop.baseText || prop.relSrc || '待验收提案';
+        const fallbackTicket = isMainChatWorker(prop.workerLabel)
+          ? '主对话'
+          : `${prop.targetKind === 'figure' ? 'F' : 'B'}${i + 1}`;
+        const snippet = prop.rationale || prop.proposedText || prop.baseText || prop.relSrc || '待审阅提案';
         entries.push({
           key: `prop:${prop.id}`,
           kind: 'proposal',
@@ -674,7 +688,7 @@
       if (!cachedEntries.length) {
         const empty = document.createElement('div');
         empty.className = 'rr-empty';
-        empty.textContent = '暂无待验收提案或待改标注。\n悬停段落/插图点「标记待改」即可加入队列。';
+        empty.textContent = '暂无待审阅提案或待改标注。\n主对话/子代理提交改稿提案后，或悬停段落/插图点「标记待改」即可在此定位。';
         dom.listEl.appendChild(empty);
       } else {
         for (const entry of cachedEntries) {

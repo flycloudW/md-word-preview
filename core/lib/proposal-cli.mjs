@@ -46,7 +46,67 @@ function assertOutsideDataDir(rawPath, dataDir) {
   return abs;
 }
 
-const BOOLEAN_FLAGS = new Set(['all']);
+const BOOLEAN_FLAGS = new Set(['all', 'help']);
+
+const DIRECT_FLAG_MAP = [
+  ['file', 'mdPath'],
+  ['md-path', 'mdPath'],
+  ['kind', 'targetKind'],
+  ['target-kind', 'targetKind'],
+  ['anchor', 'anchor'],
+  ['body-index', 'bodyIndex'],
+  ['occurrence', 'occurrence'],
+  ['rel-src', 'relSrc'],
+  ['base-text', 'baseText'],
+  ['proposed-text', 'proposedText'],
+  ['proposed-image', 'proposedImagePath'],
+  ['proposed-image-path', 'proposedImagePath'],
+  ['role', 'role'],
+  ['rationale', 'rationale'],
+  ['worker', 'workerLabel'],
+  ['worker-label', 'workerLabel'],
+  ['ticket', 'ticketId'],
+  ['ticket-id', 'ticketId'],
+];
+
+const HELP_TEXT = [
+  'PaperPane 非破坏性改稿提案 CLI (proposal-cli.mjs)',
+  '',
+  '用法:',
+  '  node proposal-cli.mjs <queue|submit|reply|help> [选项]',
+  '',
+  '子命令:',
+  '  queue  [--file <doc>] [--all] [--data-dir <dir>]',
+  '         读取待改标注与待审阅/已打回提案列表',
+  '  submit [直接参数 | --json <json> | --json-file <path> | stdin] [--data-dir <dir>]',
+  '         提交段内或插图暂存提案（不覆写原文件，直接挂在目标段落下方等用户 1 键采纳/打回）',
+  '  reply  --id <proposal_id> --message <text> [--data-dir <dir>]',
+  '         在指定提案卡片下追加 AI 回复或澄清问题',
+  '',
+  'submit 常用选项（可与 --json / --json-file 混用，命令行选项优先）:',
+  '  --file / --md-path <path>          目标文档（.md / .tex / .docx）',
+  '  --kind / --target-kind <kind>      block（默认）或 figure',
+  '  --worker / --worker-label <label>  来源标识（主对话传 "主对话"，子代理传如 "Subagent-B1"）',
+  '  --base-text <text>                 原段落文本（未预先打标签时自动计算 anchor 并渲染词级 Diff）',
+  '  --proposed-text <text>             修改后的段落文本',
+  '  --rationale <text>                 修改说明（直接展示在段落下方审阅卡片顶部）',
+  '  --anchor <id>                      可选，段落锚点；--body-index <n> 可选，.docx 段落序号',
+  '  --occurrence <n>                   可选，重复段落的 0-based 序号',
+  '  --rel-src <rel>                    插图相对路径（targetKind=figure 时必填）',
+  '  --proposed-image <path>            候选新图路径（targetKind=figure 时必填，勿覆盖原图）',
+  '  --role <role>                      可选，.docx 语义角色（paragraph/h1/h2/h3/caption/list）',
+  '  --ticket / --ticket-id <id>        可选，工单编号（如 B1 / F1）',
+  '',
+  '典型示例 — 主对话直接提交未标注段落润色提案（命令行参数）:',
+  '  node proposal-cli.mjs submit --file chapter1.md --worker "主对话" --base-text "原始段落文本。" --proposed-text "润色后的段落文本。" --rationale "精简句式并统一术语"',
+  '',
+  '典型示例 — 主对话通过 --json 提交提案:',
+  '  node proposal-cli.mjs submit --worker "主对话" --json "{\\"file_path\\":\\"chapter1.md\\",\\"base_text\\":\\"原始段落文本。\\",\\"proposed_text\\":\\"润色后的段落文本。\\",\\"rationale\\":\\"优化段落衔接\\"}"',
+  '',
+  '典型示例 — 子代理通过 --json-file 提交工单提案（多行内容 / Windows 推荐）:',
+  '  node proposal-cli.mjs submit --json-file ticket_B1.json',
+  '  # JSON 内容示例: {"mdPath":"chapter1.md","targetKind":"block","anchor":"...","baseText":"...","proposedText":"...","rationale":"按标注精简表述","workerLabel":"Subagent-B1","ticketId":"B1"}',
+].join('\n');
 
 function parseFlags(argv) {
   const flags = {};
@@ -56,6 +116,7 @@ function parseFlags(argv) {
     const a = String(argv[i] ?? '');
     if (endOfFlags) { pos.push(a); continue; }
     if (a === '--') { endOfFlags = true; continue; }
+    if (a === '-h') { flags.help = true; continue; }
     if (a.startsWith('--') && a.length > 2) {
       const eq = a.indexOf('=');
       if (eq > 2) {
@@ -85,21 +146,40 @@ function parseJsonObject(rawText, label) {
   return parsed;
 }
 
+function hasDirectSubmitFlags(flags) {
+  return DIRECT_FLAG_MAP.some(([flagName]) => Object.prototype.hasOwnProperty.call(flags, flagName));
+}
+
+function applyDirectSubmitFlags(baseObj, flags) {
+  const out = { ...baseObj };
+  for (const [flagName, propKey] of DIRECT_FLAG_MAP) {
+    if (!Object.prototype.hasOwnProperty.call(flags, flagName)) continue;
+    const val = flags[flagName];
+    if (val === true) throw new Error(`参数 --${flagName} 缺少取值`);
+    if (typeof val === 'string') out[propKey] = val;
+  }
+  return out;
+}
+
 function readPayload(flags) {
+  let base = null;
   if (flags['json-file'] === true) throw new Error('--json-file 缺少文件路径参数');
   if (typeof flags['json-file'] === 'string' && flags['json-file'].trim()) {
     const jp = assertNoUnsafePath(flags['json-file']);
-    return parseJsonObject(readFileSync(resolve(jp), 'utf8'), '--json-file');
+    base = parseJsonObject(readFileSync(resolve(jp), 'utf8'), '--json-file');
+  } else if (flags.json === true) {
+    throw new Error('--json 缺少 JSON 字符串参数');
+  } else if (typeof flags.json === 'string' && flags.json.trim()) {
+    base = parseJsonObject(flags.json, '--json');
+  } else if (hasDirectSubmitFlags(flags)) {
+    base = {};
+  } else if (process.stdin.isTTY) {
+    throw new Error('缺少提案参数：请使用 --file + --base-text + --proposed-text、--json <json>、--json-file <path> 或 stdin（详见 --help）');
+  } else {
+    const stdin = readFileSync(0, 'utf8');
+    base = parseJsonObject(stdin, 'stdin');
   }
-  if (flags.json === true) throw new Error('--json 缺少 JSON 字符串参数');
-  if (typeof flags.json === 'string' && flags.json.trim()) {
-    return parseJsonObject(flags.json, '--json');
-  }
-  if (process.stdin.isTTY) {
-    throw new Error('缺少 JSON 输入：请使用 --json-file <path>、--json <json> 或通过 stdin 管道传入');
-  }
-  const stdin = readFileSync(0, 'utf8');
-  return parseJsonObject(stdin, 'stdin');
+  return applyDirectSubmitFlags(base, flags);
 }
 
 function parseOptionalBodyIndex(v) {
@@ -113,8 +193,16 @@ function parseOptionalBodyIndex(v) {
   return typeof v === 'number' && Number.isSafeInteger(v) ? v : -1;
 }
 
+function parseOptionalNonNegInt(v) {
+  const n = parseOptionalBodyIndex(v);
+  return n >= 0 ? n : -1;
+}
+
 export async function runProposalCli(argv = process.argv.slice(2)) {
   const { cmd, pos, flags } = parseFlags(argv);
+  if (flags.help || cmd === 'help' || (!cmd && !pos.length)) {
+    return { ok: true, isHelp: true, help: HELP_TEXT };
+  }
   const flagDataDir = typeof flags['data-dir'] === 'string' ? flags['data-dir'] : '';
   const paths = resolveDataPaths(resolveDataDir(flagDataDir || process.env.MD_WORD_PREVIEW_DATA_DIR || ''));
 
@@ -149,15 +237,17 @@ export async function runProposalCli(argv = process.argv.slice(2)) {
       assertOutsideDataDir(resolveFigureAbs(mdAbs, relSrc).absPath, paths.dataDir);
     }
     const rawBodyIdx = raw.bodyIndex !== undefined ? raw.bodyIndex : raw.body_index;
+    const occ = parseOptionalNonNegInt(raw.occurrence);
     const payload = {
       mdPath: mdAbs, targetKind: kind,
       anchor: raw.anchor || '',
       bodyIndex: parseOptionalBodyIndex(rawBodyIdx),
+      ...(occ >= 0 ? { occurrence: occ } : {}),
       relSrc, baseText: raw.baseText ?? raw.base_text ?? '',
       proposedText: raw.proposedText ?? raw.proposed_text ?? '',
       proposedImagePath: imgPath ? resolve(imgPath) : '',
       role: raw.role || '', rationale: raw.rationale || '',
-      workerLabel: raw.workerLabel || raw.worker_label || 'subagent',
+      workerLabel: String(raw.workerLabel || raw.worker_label || '').trim() || 'AI',
       ticketId: raw.ticketId || raw.ticket_id || '',
     };
     const active = await findActiveInstance(paths.runtimePath);
@@ -200,12 +290,15 @@ export async function runProposalCli(argv = process.argv.slice(2)) {
     return { ok: true, syncedLive: false, proposal: out.proposal };
   }
 
-  throw new Error('用法: node proposal-cli.mjs <queue|submit|reply> [--file <path>] [--json-file <path>] [--data-dir <dir>]');
+  throw new Error('未知子命令。用法: node proposal-cli.mjs <queue|submit|reply|help> [选项]（运行 --help 查看完整示例）');
 }
 
 if (isEntrypoint(import.meta.url)) {
   runProposalCli()
-    .then((out) => console.log(JSON.stringify(out, null, 2)))
+    .then((out) => {
+      if (out && out.isHelp && typeof out.help === 'string') console.log(out.help);
+      else console.log(JSON.stringify(out, null, 2));
+    })
     .catch((err) => {
       console.error(JSON.stringify({ ok: false, error: err && err.message ? err.message : String(err) }));
       process.exit(1);
