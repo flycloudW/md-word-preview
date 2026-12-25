@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "paper-pane": {
+      "command": "node",
+      "args": ["./sidecars/word-preview/mcp/server.mjs"],
+      "env": {
+        "NODE_USE_ENV_PROXY": "0"
+      }
+    }
+  }
+}

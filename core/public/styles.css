@@ -1065,28 +1065,12 @@ body.vscode-high-contrast .ext-badge-docx { color: #7bb097; }
 }
 .hist-list-col {
   display: flex; flex-direction: column; min-height: 0;
-  border-right: 1px solid var(--wp-border); background: var(--wp-bg); overflow: hidden;
+  border-right: 1px solid var(--wp-border); background: var(--wp-bg); overflow-y: auto;
 }
 .hist-list {
-  flex: 1; min-height: 0; overflow-y: auto; padding: 8px;
+  flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 8px;
   display: flex; flex-direction: column; gap: 6px; border-right: none; background: var(--wp-bg);
 }
-.hist-pager {
-  flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; gap: 4px;
-  padding: 6px 8px; border-top: 1px solid var(--wp-border); background: var(--wp-surface-subtle);
-  font-size: 11px; color: var(--wp-muted);
-}
-.hist-pager-btn {
-  height: 22px; padding: 0 7px; border-radius: 5px; border: 1px solid var(--wp-border-strong);
-  background: var(--wp-surface); color: var(--wp-text); font-size: 11px; font-weight: 500;
-  cursor: pointer; white-space: nowrap; transition: background .12s, border-color .12s, color .12s;
-}
-.hist-pager-btn:hover:not(:disabled) {
-  background: var(--wp-surface-hover); border-color: var(--wp-accent); color: var(--wp-accent);
-}
-.hist-pager-btn:disabled { opacity: 0.45; cursor: not-allowed; }
-.hist-pager-info { font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--wp-text-secondary); }
-.hist-pager-mode { color: var(--wp-accent); border-color: var(--wp-accent-border); background: var(--wp-accent-soft); }
 .hist-empty {
   padding: 28px 14px; text-align: center; color: var(--wp-muted); font-size: 12.5px;
 }
@@ -1167,9 +1151,9 @@ body.vscode-high-contrast .hist-tag-manual { color: #7bb097; }
 .btn-danger-armed { background: var(--wp-danger-solid) !important; border-color: var(--wp-danger-solid) !important; color: #fff !important; }
 
 @media (max-width: 640px) {
-  .hist-layout { grid-template-columns: 1fr; grid-template-rows: minmax(170px, 38vh) 1fr; min-height: 0; max-height: 72vh; }
-  .hist-list-col { border-right: none; border-bottom: 1px solid var(--wp-border); }
-  .hist-list { border-right: none; border-bottom: none; }
+  .hist-layout { grid-template-columns: 1fr; grid-template-rows: minmax(170px, 38vh) minmax(0, 1fr); min-height: 0; max-height: 72vh; }
+  .hist-list-col { min-height: 0; overflow-y: auto; border-right: none; border-bottom: 1px solid var(--wp-border); }
+  .hist-list { min-height: 0; overflow-y: auto; border-right: none; border-bottom: none; }
 }
 
 

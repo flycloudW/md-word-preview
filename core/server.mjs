@@ -443,14 +443,16 @@ export async function startServer(options = {}) {
         }
         const updated = markProposalStatus(bridge.paths.proposalsPath, bridge.paths.stagedAssetsDir, prop.id, 'accepted', { acceptedAt: new Date().toISOString() });
         const hc = history.getHistoryCount(abs);
+        const hs = history.getHistoryStamp(abs);
         const ts = currentTagsStamp();
         broadcast('docx-updated', { path: abs, contentHash: nextHash, historyCount: hc, ts: Date.now() });
+        broadcast('history-updated', { path: abs, count: hc, historyStamp: hs, source: 'ai_edit', ts: Date.now() });
         broadcast('block-tags-updated', { mdPath: abs, tagsStamp: ts, ts: Date.now() });
         broadcast('proposals-updated', { mdPath: abs, id: prop.id, status: 'accepted', tagsStamp: ts, ts: Date.now() });
         return {
           ok: true, proposal: updated.proposal, docKind: 'docx', path: abs, content: patched.plainText || '',
           docx: patched, contentHash: nextHash, mtimeMs: patched.mtimeMs, size: patched.size,
-          historyCount: hc, assetsStamp: `docx:${nextHash.slice(0, 12)}`, tagsStamp: ts,
+          historyCount: hc, historyStamp: hs, assetsStamp: `docx:${nextHash.slice(0, 12)}`, tagsStamp: ts,
         };
       }
 
@@ -472,13 +474,15 @@ export async function startServer(options = {}) {
       }
       const updated = markProposalStatus(bridge.paths.proposalsPath, bridge.paths.stagedAssetsDir, prop.id, 'accepted', { acceptedAt: new Date().toISOString() });
       const hc = history.getHistoryCount(abs);
+      const hs = history.getHistoryStamp(abs);
       const ts = currentTagsStamp();
+      broadcast('history-updated', { path: abs, count: hc, historyStamp: hs, source: 'ai_edit', ts: Date.now() });
       broadcast('block-tags-updated', { mdPath: abs, tagsStamp: ts, ts: Date.now() });
       broadcast('proposals-updated', { mdPath: abs, id: prop.id, status: 'accepted', tagsStamp: ts, ts: Date.now() });
       return {
         ok: true, proposal: updated.proposal, docKind: extname(abs).toLowerCase() === '.tex' ? 'tex' : 'md',
         path: abs, content: spliced.nextText, contentHash: nextHash, mtimeMs: st.mtimeMs, size: st.size,
-        historyCount: hc, assetsStamp: computeAssetsStamp(abs, spliced.nextText), tagsStamp: ts,
+        historyCount: hc, historyStamp: hs, assetsStamp: computeAssetsStamp(abs, spliced.nextText), tagsStamp: ts,
       };
     }));
   }
@@ -550,14 +554,15 @@ export async function startServer(options = {}) {
       rawBuffer: nextBuf, textMirror: patched.plainText || '',
     });
     const hc = history.getHistoryCount(abs);
+    const hs = history.getHistoryStamp(abs);
     broadcast('docx-updated', { path: abs, contentHash: nextHash, historyCount: hc, ts: Date.now() });
-    broadcast('history-updated', { path: abs, count: hc, source: 'restore', ts: Date.now() });
+    broadcast('history-updated', { path: abs, count: hc, historyStamp: hs, source: 'restore', ts: Date.now() });
     return {
       status: 200,
       payload: {
         ok: true, docKind: 'docx', path: abs, docx: patched, content: patched.plainText || '',
         contentHash: nextHash, mtimeMs: patched.mtimeMs, size: patched.size,
-        historyCount: hc, assetsStamp: `docx:${nextHash.slice(0, 12)}`, revertedHunk: hunk,
+        historyCount: hc, historyStamp: hs, assetsStamp: `docx:${nextHash.slice(0, 12)}`, revertedHunk: hunk,
       },
     };
   }
@@ -677,6 +682,7 @@ export async function startServer(options = {}) {
             ok: true, docKind: 'docx', path: abs, content: parsed.plainText || '', docx: parsed,
             mtimeMs: parsed.mtimeMs, size: parsed.size, contentHash: parsed.fileHash,
             historyCount: history.getHistoryCount(abs),
+            historyStamp: history.getHistoryStamp(abs),
             assetsStamp: `docx:${parsed.fileHash.slice(0, 12)}`,
             tagsStamp: currentTagsStamp(),
             assetVersion: computeUiAssetVersion(), bootId,
@@ -693,6 +699,7 @@ export async function startServer(options = {}) {
         path: abs, content, mtimeMs: st.mtimeMs, size: st.size,
         contentHash,
         historyCount: history.getHistoryCount(abs),
+        historyStamp: history.getHistoryStamp(abs),
         assetsStamp: computeAssetsStamp(abs, content),
         tagsStamp: currentTagsStamp(),
         assetVersion: computeUiAssetVersion(),
@@ -722,6 +729,7 @@ export async function startServer(options = {}) {
             ok: true, exists: true, docKind: 'docx', mtimeMs: st.mtimeMs, size: st.size,
             contentHash,
             historyCount: history.getHistoryCount(abs),
+            historyStamp: history.getHistoryStamp(abs),
             assetsStamp: `docx:${contentHash.slice(0, 12)}`,
             tagsStamp: currentTagsStamp(),
             assetVersion: computeUiAssetVersion(), bootId,
@@ -736,6 +744,7 @@ export async function startServer(options = {}) {
         ok: true, exists: true, mtimeMs: st.mtimeMs, size: st.size,
         contentHash,
         historyCount: history.getHistoryCount(abs),
+        historyStamp: history.getHistoryStamp(abs),
         assetsStamp: computeAssetsStamp(abs, content),
         tagsStamp: currentTagsStamp(),
         assetVersion: computeUiAssetVersion(),
@@ -782,6 +791,7 @@ export async function startServer(options = {}) {
           ok: true, path: abs, mtimeMs: st.mtimeMs, size: st.size,
           contentHash: nextHash,
           historyCount: history.getHistoryCount(abs),
+          historyStamp: history.getHistoryStamp(abs),
           assetsStamp: computeAssetsStamp(abs, nextContent),
         });
       }));
@@ -829,7 +839,7 @@ export async function startServer(options = {}) {
         return sendJson(res, 200, {
           ok: true, docKind: 'docx', path: abs, content: patched.plainText || '', docx: patched,
           contentHash: nextHash, mtimeMs: patched.mtimeMs, size: patched.size,
-          historyCount: hc, assetsStamp: `docx:${nextHash.slice(0, 12)}`,
+          historyCount: hc, historyStamp: history.getHistoryStamp(abs), assetsStamp: `docx:${nextHash.slice(0, 12)}`,
         });
       }));
     }
@@ -868,7 +878,7 @@ export async function startServer(options = {}) {
         return sendJson(res, 200, {
           ok: true, docKind: 'docx', path: abs, content: applied.plainText || '', docx: applied,
           contentHash: nextHash, mtimeMs: applied.mtimeMs, size: applied.size,
-          historyCount: hc, presetName: preset.name || preset.id,
+          historyCount: hc, historyStamp: history.getHistoryStamp(abs), presetName: preset.name || preset.id,
           assetsStamp: `docx:${nextHash.slice(0, 12)}`,
           formattedParagraphs: applied.formattedParagraphs || 0,
           formattedTables: applied.formattedTables || 0,
@@ -1289,7 +1299,7 @@ export async function startServer(options = {}) {
         textMirror,
       });
       const hist = history.listHistory(abs);
-      broadcast('history-updated', { path: abs, count: hist.count, source: out.entry?.source || 'manual', ts: Date.now() });
+      broadcast('history-updated', { path: abs, count: hist.count, historyStamp: history.getHistoryStamp(abs), source: out.entry?.source || 'manual', ts: Date.now() });
       return sendJson(res, 200, { ok: true, ...out, history: hist });
     }
 
@@ -1305,12 +1315,14 @@ export async function startServer(options = {}) {
         const out = history.restoreSnapshot(abs, id, { currentText });
         const st = statSync(abs);
         const docxParsed = isDocxPath(abs) ? await bridge.runPython('docx_bridge.py', ['parse', abs]) : null;
-        broadcast('history-updated', { path: abs, count: out.count, source: 'restore', ts: Date.now() });
+        const hs = history.getHistoryStamp(abs);
+        broadcast('history-updated', { path: abs, count: out.count, historyStamp: hs, source: 'restore', ts: Date.now() });
         return sendJson(res, 200, {
           ok: true, docKind: docxParsed ? 'docx' : undefined, path: abs,
           content: docxParsed ? (docxParsed.plainText || '') : out.content,
           docx: docxParsed || undefined,
           contentHash: out.contentHash, mtimeMs: st.mtimeMs, size: st.size, historyCount: out.count,
+          historyStamp: hs,
           assetsStamp: docxParsed ? `docx:${out.contentHash.slice(0, 12)}` : computeAssetsStamp(abs, out.content),
         });
       }));
@@ -1361,7 +1373,8 @@ export async function startServer(options = {}) {
           throw err;
         }
         const st = statSync(abs);
-        broadcast('history-updated', { path: abs, count: out.count, source: 'restore', ts: Date.now() });
+        const hs = history.getHistoryStamp(abs);
+        broadcast('history-updated', { path: abs, count: out.count, historyStamp: hs, source: 'restore', ts: Date.now() });
         return sendJson(res, 200, {
           ok: true,
           docKind: extname(abs).toLowerCase() === '.tex' ? 'tex' : 'md',
@@ -1371,6 +1384,7 @@ export async function startServer(options = {}) {
           mtimeMs: st.mtimeMs,
           size: st.size,
           historyCount: out.count,
+          historyStamp: hs,
           assetsStamp: computeAssetsStamp(abs, out.content),
           revertedHunk: out.hunk,
         });
@@ -1388,7 +1402,7 @@ export async function startServer(options = {}) {
         if (!out.deletedIds.length) {
           return sendJson(res, 404, { ok: false, error: '未找到要删除的历史快照' });
         }
-        broadcast('history-updated', { path: abs, count: out.count, source: 'delete', ts: Date.now() });
+        broadcast('history-updated', { path: abs, count: out.count, historyStamp: history.getHistoryStamp(abs), source: 'delete', ts: Date.now() });
         return sendJson(res, 200, { ok: true, ...out });
       });
     }
@@ -1399,7 +1413,7 @@ export async function startServer(options = {}) {
       return await withDocMutex(abs, async () => {
         const out = history.pruneHistory(abs, { keepLatest: body.keepLatest, keepPinned: Boolean(body.keepPinned) });
         if (out.removedCount > 0) {
-          broadcast('history-updated', { path: abs, count: out.count, source: 'prune', ts: Date.now() });
+          broadcast('history-updated', { path: abs, count: out.count, historyStamp: history.getHistoryStamp(abs), source: 'prune', ts: Date.now() });
         }
         return sendJson(res, 200, { ok: true, ...out });
       });
@@ -1414,7 +1428,7 @@ export async function startServer(options = {}) {
         return await withDocMutex(abs, async () => {
           const applied = history.applyRetentionLimits(abs);
           if (applied.removedCount > 0) {
-            broadcast('history-updated', { path: abs, count: applied.count, source: 'settings_prune', ts: Date.now() });
+            broadcast('history-updated', { path: abs, count: applied.count, historyStamp: history.getHistoryStamp(abs), source: 'settings_prune', ts: Date.now() });
           }
           return sendJson(res, 200, { ok: true, ...applied, settings });
         });

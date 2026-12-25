@@ -10,6 +10,7 @@
     contentHash: '',
     assetsStamp: '',
     tagsStamp: '',
+    historyStamp: '',
     assetVersion: '',
     bootId: '',
     dirty: false,
@@ -838,6 +839,7 @@
     state.contentHash = data.contentHash || '';
     state.assetsStamp = data.assetsStamp || '';
     state.tagsStamp = data.tagsStamp || '';
+    state.historyStamp = data.historyStamp || '';
     if (historyPanel && data.historyCount !== undefined) historyPanel.updateBadge(data.historyCount);
     if (data.bootId) state.bootId = data.bootId;
     if (data.assetVersion) state.assetVersion = data.assetVersion;
@@ -910,6 +912,7 @@
     state.contentHash = '';
     state.assetsStamp = '';
     state.tagsStamp = '';
+    state.historyStamp = '';
     state.dirty = false;
     lastSavedContent = '';
     clearBlobUrls();
@@ -1013,6 +1016,7 @@
         conflictForceArmedUntil = 0;
         state.mtimeMs = data.mtimeMs;
         state.contentHash = data.contentHash || state.contentHash;
+        if (data.historyStamp) state.historyStamp = data.historyStamp;
         if (historyPanel && data.historyCount !== undefined) historyPanel.updateBadge(data.historyCount);
         if (data.assetsStamp) {
           const imgChanged = Boolean(state.assetsStamp && data.assetsStamp !== state.assetsStamp);
@@ -1165,6 +1169,7 @@
       state.mtimeMs = res.mtimeMs;
       state.contentHash = res.contentHash || '';
       state.assetsStamp = res.assetsStamp || state.assetsStamp;
+      if (res.historyStamp) state.historyStamp = res.historyStamp;
       lastSavedContent = res.content || '';
       $('mdEditor').value = res.content || '';
       if (historyPanel && res.historyCount !== undefined) historyPanel.updateBadge(res.historyCount);
@@ -1188,6 +1193,7 @@
           state.mtimeMs = fresh.mtimeMs;
           state.contentHash = fresh.contentHash || '';
           state.assetsStamp = fresh.assetsStamp || state.assetsStamp;
+          if (fresh.historyStamp) state.historyStamp = fresh.historyStamp;
           lastSavedContent = fresh.content || '';
           $('mdEditor').value = fresh.content || '';
           if (historyPanel && fresh.historyCount !== undefined) historyPanel.updateBadge(fresh.historyCount);
@@ -1256,6 +1262,7 @@
           state.mtimeMs = preRes.mtimeMs;
           state.contentHash = preRes.contentHash || state.contentHash;
           state.assetsStamp = preRes.assetsStamp || state.assetsStamp;
+          if (preRes.historyStamp) state.historyStamp = preRes.historyStamp;
           lastSavedContent = preRes.content || lastSavedContent;
           $('mdEditor').value = preRes.content || '';
           if (paperEditor && preRes.docx) paperEditor.syncFromDocx(preRes.docx, { nextPath: targetPath, preset: getActivePreset() });
@@ -1283,6 +1290,7 @@
       state.mtimeMs = res.mtimeMs;
       state.contentHash = res.contentHash || '';
       state.assetsStamp = res.assetsStamp || state.assetsStamp;
+      if (res.historyStamp) state.historyStamp = res.historyStamp;
       lastSavedContent = res.content || '';
       $('mdEditor').value = res.content || '';
       if (historyPanel && res.historyCount !== undefined) historyPanel.updateBadge(res.historyCount);
@@ -1492,9 +1500,23 @@
         return;
       }
 
-      if (!state.autoRefresh || !state.filePath || !st.exists) return;
+      if (!state.filePath || !st.exists) return;
 
+      let historyReloadedInTick = false;
       if (historyPanel && st.historyCount !== undefined) historyPanel.updateBadge(st.historyCount);
+      if (st.historyStamp !== undefined) {
+        if (state.historyStamp && st.historyStamp !== state.historyStamp) {
+          state.historyStamp = st.historyStamp;
+          if (historyPanel && historyPanel.isOpen && historyPanel.isOpen()) {
+            historyReloadedInTick = true;
+            historyPanel.reload().catch(() => {});
+          }
+        } else if (!state.historyStamp) {
+          state.historyStamp = st.historyStamp;
+        }
+      }
+
+      if (!state.autoRefresh) return;
 
       if (st.tagsStamp !== undefined && st.tagsStamp !== state.tagsStamp) {
         state.tagsStamp = st.tagsStamp;
@@ -1523,9 +1545,13 @@
           state.contentHash = f.contentHash || '';
           state.assetsStamp = f.assetsStamp || state.assetsStamp;
           state.tagsStamp = f.tagsStamp || state.tagsStamp;
+          const fileStampChanged = Boolean(f.historyStamp && f.historyStamp !== state.historyStamp);
+          if (f.historyStamp) state.historyStamp = f.historyStamp;
           if (historyPanel && f.historyCount !== undefined) {
             historyPanel.updateBadge(f.historyCount);
-            if (historyPanel.isOpen && historyPanel.isOpen()) historyPanel.reload().catch(() => {});
+            if (historyPanel.isOpen && historyPanel.isOpen() && (fileStampChanged || !historyReloadedInTick)) {
+              historyPanel.reload().catch(() => {});
+            }
           }
           lastSavedContent = f.content || '';
           lastConflictDiskHash = '';
@@ -1548,9 +1574,13 @@
           state.contentHash = f.contentHash || '';
           state.assetsStamp = f.assetsStamp || state.assetsStamp;
           state.tagsStamp = f.tagsStamp || state.tagsStamp;
+          const fileStampChanged = Boolean(f.historyStamp && f.historyStamp !== state.historyStamp);
+          if (f.historyStamp) state.historyStamp = f.historyStamp;
           if (historyPanel && f.historyCount !== undefined) {
             historyPanel.updateBadge(f.historyCount);
-            if (historyPanel.isOpen && historyPanel.isOpen()) historyPanel.reload().catch(() => {});
+            if (historyPanel.isOpen && historyPanel.isOpen() && (fileStampChanged || !historyReloadedInTick)) {
+              historyPanel.reload().catch(() => {});
+            }
           }
           lastSavedContent = f.content;
           lastConflictDiskHash = '';
@@ -1585,8 +1615,9 @@
           if (m.ok) {
             state.contentHash = f.contentHash || '';
             state.eol = m.merged.includes('\r\n') ? '\r\n' : '\n';
+            let saved = null;
             if (m.hadLocalChanges) {
-              const saved = await api('/api/file/save', {
+              saved = await api('/api/file/save', {
                 method: 'POST',
                 body: { path: targetPath, content: m.merged, baseHash: f.contentHash },
               });
@@ -1596,6 +1627,18 @@
               state.assetsStamp = saved.assetsStamp || state.assetsStamp;
             } else {
               state.mtimeMs = f.mtimeMs;
+              state.assetsStamp = f.assetsStamp || state.assetsStamp;
+            }
+            state.tagsStamp = f.tagsStamp || state.tagsStamp;
+            const nextHistoryStamp = (saved && saved.historyStamp) || f.historyStamp || '';
+            const stampChangedAfterStat = Boolean(nextHistoryStamp && nextHistoryStamp !== state.historyStamp);
+            if (nextHistoryStamp) state.historyStamp = nextHistoryStamp;
+            const nextHistoryCount = (saved && saved.historyCount !== undefined) ? saved.historyCount : f.historyCount;
+            if (historyPanel && nextHistoryCount !== undefined) {
+              historyPanel.updateBadge(nextHistoryCount);
+              if (historyPanel.isOpen && historyPanel.isOpen() && (m.hadLocalChanges || stampChangedAfterStat || !historyReloadedInTick)) {
+                historyPanel.reload().catch(() => {});
+              }
             }
             lastSavedContent = m.merged;
             lastConflictDiskHash = '';
@@ -2410,6 +2453,7 @@
             state.blockTags = {};
             state.proposals = [];
             state.contentHash = '';
+            state.historyStamp = '';
             state.mtimeMs = 0;
             state.dirty = true;
             lastSavedContent = '';
@@ -2523,6 +2567,7 @@
       state.mtimeMs = docRes.mtimeMs || state.mtimeMs;
       state.contentHash = docRes.contentHash || state.contentHash;
       state.assetsStamp = docRes.assetsStamp || state.assetsStamp;
+      if (docRes.historyStamp) state.historyStamp = docRes.historyStamp;
       state.eol = String(docRes.content || '').includes('\r\n') ? '\r\n' : '\n';
       lastSavedContent = docRes.content || '';
       state.dirty = false;
@@ -3027,6 +3072,7 @@
         try {
           const payload = JSON.parse(ev.data || '{}');
           if (!state.filePath || !payload.path || !isSameFilePath(payload.path, state.filePath)) return;
+          if (payload.historyStamp) state.historyStamp = payload.historyStamp;
           if (historyPanel && payload.count !== undefined) historyPanel.updateBadge(payload.count);
           if (historyPanel && historyPanel.isOpen && historyPanel.isOpen()) historyPanel.reload().catch(() => {});
         } catch {}
@@ -3268,6 +3314,7 @@
           state.eol = String(res.content || '').includes('\r\n') ? '\r\n' : '\n';
           state.contentHash = res.contentHash || '';
           state.assetsStamp = res.assetsStamp || state.assetsStamp;
+          if (res.historyStamp) state.historyStamp = res.historyStamp;
           if (res.historyCount !== undefined) historyPanel.updateBadge(res.historyCount);
           lastSavedContent = res.content || '';
           lastConflictDiskHash = '';

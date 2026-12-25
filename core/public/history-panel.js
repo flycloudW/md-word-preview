@@ -18,7 +18,6 @@
   }
 
   const UI_FONT = '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif';
-  const PAGE_SIZE = 10;
   const DOCX_ACTION_LABELS = {
     replace: '改动',
     delete_current: '当前新增',
@@ -92,8 +91,6 @@
     let selectedId = '';
     let compareMode = 'prev';
     let currentDiff = null;
-    let currentPage = 1;
-    let showAllPages = false;
     let totalBytes = 0;
     let blobCount = 0;
     let historySettings = { maxEntries: 40, maxMB: 150 };
@@ -202,69 +199,6 @@
       if (btnPrune && !pruneBusy) btnPrune.disabled = entries.length === 0;
     }
 
-    function syncPageToSelected() {
-      if (!selectedId || !entries.length) return;
-      const idx = entries.findIndex((e) => e.id === selectedId);
-      if (idx >= 0) currentPage = Math.floor(idx / PAGE_SIZE) + 1;
-    }
-
-    function renderPager() {
-      const pager = $('historyPager');
-      if (!pager) return;
-      const total = entries.length;
-      if (total <= PAGE_SIZE) {
-        pager.classList.add('hidden');
-        pager.textContent = '';
-        return;
-      }
-      const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
-      if (currentPage > totalPages) currentPage = totalPages;
-      if (currentPage < 1) currentPage = 1;
-      pager.classList.remove('hidden');
-      pager.textContent = '';
-      if (showAllPages) {
-        pager.appendChild(makeEl('span', 'hist-pager-info', `全部 ${total} 条`));
-        const btnPaged = makeEl('button', 'hist-pager-btn hist-pager-mode', '分页');
-        btnPaged.type = 'button';
-        btnPaged.title = `切回每页 ${PAGE_SIZE} 条分页浏览`;
-        btnPaged.onclick = () => {
-          showAllPages = false;
-          syncPageToSelected();
-          renderList();
-        };
-        pager.appendChild(btnPaged);
-        return;
-      }
-      const btnPrev = makeEl('button', 'hist-pager-btn hist-pager-prev', '‹ 上一页');
-      btnPrev.type = 'button';
-      btnPrev.disabled = currentPage <= 1;
-      btnPrev.onclick = () => {
-        if (currentPage <= 1) return;
-        currentPage -= 1;
-        renderList();
-      };
-      const info = makeEl('span', 'hist-pager-info', `第 ${currentPage} / ${totalPages} 页`);
-      const btnNext = makeEl('button', 'hist-pager-btn hist-pager-next', '下一页 ›');
-      btnNext.type = 'button';
-      btnNext.disabled = currentPage >= totalPages;
-      btnNext.onclick = () => {
-        if (currentPage >= totalPages) return;
-        currentPage += 1;
-        renderList();
-      };
-      const btnAll = makeEl('button', 'hist-pager-btn hist-pager-mode', '全部');
-      btnAll.type = 'button';
-      btnAll.title = '展开全部历史快照滚动浏览';
-      btnAll.onclick = () => {
-        showAllPages = true;
-        renderList();
-      };
-      pager.appendChild(btnPrev);
-      pager.appendChild(info);
-      pager.appendChild(btnNext);
-      pager.appendChild(btnAll);
-    }
-
     async function executeDeleteEntry(fp, entryId, btn) {
       deleteBusy = true;
       btn.disabled = true;
@@ -283,7 +217,7 @@
           selectedId = remaining[nextIdx] ? remaining[nextIdx].id : '';
         }
         if (res && res.count !== undefined) updateBadge(res.count);
-        await loadList(true, { syncPageToSelected: wasSelected });
+        await loadList(true);
         const freed = Number(res && (res.freedBytes ?? res.savedBytes))
           || (res && res.totalBytes !== undefined ? Math.max(0, prevBytes - (Number(res.totalBytes) || 0)) : 0);
         toast(freed > 0 ? `已删除该条历史快照并释放空间（${fmtBytes(freed)}）` : '已删除该条历史快照并释放空间');
@@ -302,18 +236,11 @@
       if (!box) return;
       if (!entries.length) {
         setEmpty(box, '暂无历史版本快照');
-        renderPager();
         return;
       }
-      const totalPages = Math.max(1, Math.ceil(entries.length / PAGE_SIZE));
-      if (currentPage > totalPages) currentPage = totalPages;
-      if (currentPage < 1) currentPage = 1;
-      const visible = (showAllPages || entries.length <= PAGE_SIZE)
-        ? entries
-        : entries.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE);
 
       const frag = document.createDocumentFragment();
-      for (const e of visible) {
+      for (const e of entries) {
         const item = makeEl('div', `hist-item${e.id === selectedId ? ' active' : ''}`);
         if (typeof item.setAttribute === 'function') item.setAttribute('role', 'button');
         item.tabIndex = 0;
@@ -369,9 +296,12 @@
         };
         frag.appendChild(item);
       }
+      const prevScrollTop = box.scrollTop;
       box.textContent = '';
       box.appendChild(frag);
-      renderPager();
+      if (typeof prevScrollTop === 'number' && prevScrollTop > 0) {
+        box.scrollTop = prevScrollTop;
+      }
     }
 
     async function executeHunkRevert({ fp, snapId, hunkIndex, softLocked, btn, normalLabel }) {
@@ -550,7 +480,7 @@
       }
     }
 
-    async function loadList(keepSelected = false, loadOpts = {}) {
+    async function loadList(keepSelected = false) {
       const fp = getFilePath();
       if (!fp) return;
       const myListSeq = ++listSeq;
@@ -570,15 +500,9 @@
       }
       updateBadge(res.count !== undefined ? res.count : entries.length);
       if ($('historyFileTitle')) $('historyFileTitle').textContent = fp.split(/[\\/]/).pop() || fp;
-      const hadSelected = Boolean(selectedId);
       const selectionMissing = !keepSelected || !entries.some((e) => e.id === selectedId);
       if (selectionMissing) {
         selectedId = entries[0] ? entries[0].id : '';
-      }
-      if (!keepSelected) {
-        currentPage = 1;
-      } else if ((loadOpts && loadOpts.syncPageToSelected) || (selectionMissing && hadSelected)) {
-        syncPageToSelected();
       }
       renderQuotaBar();
       renderList();
@@ -599,14 +523,13 @@
       entries = [];
       selectedId = '';
       currentDiff = null;
-      currentPage = 1;
-      showAllPages = false;
       totalBytes = 0;
       blobCount = 0;
       if ($('historyFileTitle')) $('historyFileTitle').textContent = fp.split(/[\\/]/).pop() || fp;
       renderQuotaBar();
-      renderPager();
-      setEmpty($('historyList'), '正在加载历史快照…');
+      const listBox = $('historyList');
+      if (listBox && typeof listBox.scrollTop === 'number') listBox.scrollTop = 0;
+      setEmpty(listBox, '正在加载历史快照…');
       setEmpty($('historyDiffBody'), '请选择左侧历史版本查看差异');
       if ($('historyDiffMeta')) $('historyDiffMeta').textContent = '';
       if ($('btnRestoreSnap')) $('btnRestoreSnap').disabled = true;
@@ -733,7 +656,6 @@
             const freed = Number(res && (res.freedBytes ?? res.savedBytes))
               || (res && res.totalBytes !== undefined ? Math.max(0, prevBytes - (Number(res.totalBytes) || 0)) : 0);
             if (res && res.count !== undefined) updateBadge(res.count);
-            currentPage = 1;
             await loadList(true).catch(() => {});
             if (removed > 0) {
               toast(freed > 0 ? `已清理 ${removed} 条旧快照，释放 ${fmtBytes(freed)}` : `已清理 ${removed} 条旧快照`);

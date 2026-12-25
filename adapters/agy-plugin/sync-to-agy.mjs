@@ -8,6 +8,7 @@ import { resolveDataDir } from '../../core/lib/env.mjs';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, '..', '..');
 const CORE_SRC = join(REPO_ROOT, 'core');
+const MCP_SRC = join(REPO_ROOT, 'mcp');
 const TARGET_PLUGIN = join(homedir(), '.gemini', 'config', 'plugins', 'md-word-preview');
 const DATA_DIR = resolveDataDir();
 const APPLY = process.argv.includes('--apply');
@@ -81,6 +82,7 @@ if (!APPLY) {
   console.log('[sync-to-agy] DRY RUN (pass --apply to actually switch live Antigravity plugin):');
   console.log(`  source adapter : ${__dirname}`);
   console.log(`  source core    : ${CORE_SRC}`);
+  console.log(`  source mcp     : ${MCP_SRC}`);
   console.log(`  target plugin  : ${TARGET_PLUGIN}`);
   console.log(`  shared dataDir : ${DATA_DIR}`);
   process.exit(0);
@@ -99,8 +101,14 @@ mkdirSync(TARGET_PLUGIN, { recursive: true });
 const targetSidecar = join(TARGET_PLUGIN, 'sidecars', 'word-preview');
 mkdirSync(targetSidecar, { recursive: true });
 cpSync(CORE_SRC, join(targetSidecar, 'core'), { recursive: true, force: true, filter: makeFilter(CORE_SRC) });
+cpSync(MCP_SRC, join(targetSidecar, 'mcp'), { recursive: true, force: true, filter: makeFilter(MCP_SRC) });
 for (const rel of ['plugin.json', 'assets', 'skills', 'sidecars']) {
   cpSync(join(__dirname, rel), join(TARGET_PLUGIN, rel), { recursive: true, force: true, filter: makeFilter(__dirname) });
+}
+for (const rel of ['mcp_config.json', 'rules']) {
+  if (existsSync(join(__dirname, rel))) {
+    cpSync(join(__dirname, rel), join(TARGET_PLUGIN, rel), { recursive: true, force: true, filter: makeFilter(__dirname) });
+  }
 }
 for (const doc of ['LICENSE', 'THIRD_PARTY_NOTICES.md']) {
   const src = join(REPO_ROOT, doc);
@@ -110,4 +118,4 @@ for (const legacy of ['engine', 'lib', 'public', 'presets']) {
   const p = join(targetSidecar, legacy);
   if (existsSync(p)) { try { rmSync(p, { recursive: true, force: true }); } catch {} }
 }
-console.log('[sync-to-agy] Synced thin AGY adapter + shared core successfully.');
+console.log('[sync-to-agy] Synced thin AGY adapter + shared core + MCP server successfully.');

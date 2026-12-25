@@ -785,6 +785,15 @@ export function createHistoryStore(historyRoot, { getSettings } = {}) {
     } catch { return 0; }
   }
 
+  function getHistoryStamp(absPath) {
+    if (!absPath) return '0:0';
+    try {
+      const { indexPath } = getFilePaths(rootDir, resolve(String(absPath)));
+      const st = statSync(indexPath);
+      return `${Math.round(st.mtimeMs)}:${st.size}`;
+    } catch { return '0:0'; }
+  }
+
   function getLastObservedHash(absPath) {
     const prev = lastObserved.get(fileHistoryKey(resolve(String(absPath || ''))));
     return prev ? prev.hash : '';
@@ -793,7 +802,7 @@ export function createHistoryStore(historyRoot, { getSettings } = {}) {
   return {
     onFileObserved, onUserSave, createSnapshot, listHistory, getSnapshotDiff,
     getSnapshotBlobPath, restoreSnapshot, revertTextHunk,
-    deleteSnapshots, pruneHistory, applyRetentionLimits, getHistoryCount, getLastObservedHash,
+    deleteSnapshots, pruneHistory, applyRetentionLimits, getHistoryCount, getHistoryStamp, getLastObservedHash,
   };
 }
 
