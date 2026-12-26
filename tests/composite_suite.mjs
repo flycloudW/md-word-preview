@@ -1823,7 +1823,7 @@ async function testCodexMcpAppsAndPluginBundle(root) {
       }) + '\n',
       JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }) + '\n',
       JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'resources/list' }) + '\n',
-      JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'resources/read', params: { uri: 'ui://paper-pane/file-v1' } }) + '\n',
+      JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'resources/read', params: { uri: 'ui://paper-pane/file-v2' } }) + '\n',
       JSON.stringify({
         jsonrpc: '2.0', id: 5, method: 'tools/call',
         params: {
@@ -1871,7 +1871,7 @@ async function testCodexMcpAppsAndPluginBundle(root) {
     assert.equal(tools.length, 21, `Expected 21 tools in MCP Apps mode, got ${tools.length}`);
     const openFileTool = tools.find((t) => t.name === 'paperpane_open_file');
     assert.deepEqual(openFileTool._meta['openai/ui'].entrypoints[0].extensions, ['.docx', '.md', '.tex']);
-    assert.equal(openFileTool._meta.ui.resourceUri, 'ui://paper-pane/file-v1');
+    assert.equal(openFileTool._meta.ui.resourceUri, 'ui://paper-pane/file-v2');
     const threadTool = tools.find((t) => t.name === 'paperpane_thread_editor');
     assert.ok(threadTool.inputSchema.properties.file_path, 'paperpane_thread_editor must declare optional file_path');
     const rpcTool = tools.find((t) => t.name === 'paperpane_rpc_fetch');

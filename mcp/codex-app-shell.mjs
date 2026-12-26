@@ -10,9 +10,9 @@ export const MCP_APP_MIME = 'text/html;profile=mcp-app';
 export const MCP_UI_EXTENSION_ID = 'io.modelcontextprotocol/ui';
 
 export const UI_SURFACES = Object.freeze({
-  file: 'ui://paper-pane/file-v1',
-  thread: 'ui://paper-pane/thread-v1',
-  global: 'ui://paper-pane/global-v1',
+  file: 'ui://paper-pane/file-v2',
+  thread: 'ui://paper-pane/thread-v2',
+  global: 'ui://paper-pane/global-v2',
 });
 
 export const PAPER_FILE_EXTENSIONS = Object.freeze(['.docx', '.md', '.tex']);
@@ -94,7 +94,7 @@ export function listUiResources() {
 export function resolveSurfaceByUri(uri) {
   const s = String(uri || '').trim();
   for (const [surface, target] of Object.entries(UI_SURFACES)) {
-    if (s === target) return surface;
+    if (s === target || s === `ui://paper-pane/${surface}-v1`) return surface;
   }
   return '';
 }
@@ -262,7 +262,7 @@ export function buildCodexAppShellHtml({ surface = 'file', title = '' } = {}) {
 
   if (title) {
     const safeT = String(title).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-    html = html.replace(/<title>[\s\S]*?<\/title>/i, `<title>${safeT}</title>`);
+    html = html.replace(/<title>[\s\S]*?<\/title>/i, () => `<title>${safeT}</title>`);
   }
   html = html.replace(
     /<script\s+src=["']\/preload\.js["']\s*><\/script>/i,
