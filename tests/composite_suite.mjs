@@ -1840,6 +1840,27 @@ async function testCodexMcpAppsAndPluginBundle(root) {
           _meta: { 'openai/resource': { path: mdPath } },
         },
       }) + '\n',
+      JSON.stringify({
+        jsonrpc: '2.0', id: 7, method: 'tools/call',
+        params: {
+          name: 'paperpane_rpc_fetch',
+          arguments: { method: 'GET', path: '/api/bootstrap?host=codex-app' },
+        },
+      }) + '\n',
+      JSON.stringify({
+        jsonrpc: '2.0', id: 8, method: 'tools/call',
+        params: {
+          name: 'paperpane_rpc_fetch',
+          arguments: { method: 'GET', path: '//evil.example/steal' },
+        },
+      }) + '\n',
+      JSON.stringify({
+        jsonrpc: '2.0', id: 9, method: 'tools/call',
+        params: {
+          name: 'paperpane_rpc_fetch',
+          arguments: { method: 'GET', path: '/index.html' },
+        },
+      }) + '\n',
     ], { MD_WORD_PREVIEW_PORT: String(srv.port) });
     assert.equal(rpcOut.code, 0, rpcOut.stderr);
     const msgs = rpcOut.stdout.trim().split(/\r?\n/).map((l) => JSON.parse(l));
@@ -1847,24 +1868,29 @@ async function testCodexMcpAppsAndPluginBundle(root) {
     assert.ok(initRes.capabilities.extensions && initRes.capabilities.extensions['io.modelcontextprotocol/ui'], 'Must advertise MCP UI extension');
 
     const tools = msgs.find((m) => m.id === 2).result.tools;
-    assert.equal(tools.length, 20, `Expected 20 tools in MCP Apps mode, got ${tools.length}`);
+    assert.equal(tools.length, 21, `Expected 21 tools in MCP Apps mode, got ${tools.length}`);
     const openFileTool = tools.find((t) => t.name === 'paperpane_open_file');
     assert.deepEqual(openFileTool._meta['openai/ui'].entrypoints[0].extensions, ['.docx', '.md', '.tex']);
     assert.equal(openFileTool._meta.ui.resourceUri, 'ui://paper-pane/file-v1');
     const threadTool = tools.find((t) => t.name === 'paperpane_thread_editor');
     assert.ok(threadTool.inputSchema.properties.file_path, 'paperpane_thread_editor must declare optional file_path');
+    const rpcTool = tools.find((t) => t.name === 'paperpane_rpc_fetch');
+    assert.deepEqual(rpcTool._meta.ui.visibility, ['app']);
 
     const resources = msgs.find((m) => m.id === 3).result.resources;
     assert.equal(resources.length, 3, `Expected 3 UI resources, got ${resources.length}`);
 
     const readRes = msgs.find((m) => m.id === 4).result.contents[0];
     assert.equal(readRes.mimeType, 'text/html;profile=mcp-app');
-    const scriptMatch = readRes.text.match(/<script>([\s\S]*)<\/script>/);
-    assert.ok(scriptMatch && scriptMatch[1], 'Shell HTML must include inline script');
-    new Function(scriptMatch[1]);
-    assert.ok(scriptMatch[1].includes('/[\\\\/]/'), 'Shell script must preserve Windows backslash path split regex');
-    assert.ok(readRes._meta.ui.csp.frameDomains.includes(srv.url), JSON.stringify(readRes._meta));
-    assert.ok(readRes._meta['openai/ui'].permissions.loopbackNetwork, JSON.stringify(readRes._meta));
+    assert.ok(!/<iframe\b/i.test(readRes.text), 'Single-file Codex MCP App must not use nested iframe');
+    assert.ok(!/<script\s+src=/i.test(readRes.text), 'All scripts must be inlined in single-file MCP App');
+    assert.ok(!/<link\s+rel=["']stylesheet["']/i.test(readRes.text), 'All stylesheets must be inlined in single-file MCP App');
+    const scriptBlocks = [...readRes.text.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/gi)];
+    assert.ok(scriptBlocks.length >= 10, `Expected >=10 inlined scripts, got ${scriptBlocks.length}`);
+    new Function(scriptBlocks[0][1]);
+    assert.ok(scriptBlocks[0][1].includes('paperpane_rpc_fetch') && scriptBlocks[0][1].includes('/[\\\\/]/'));
+    assert.deepEqual(readRes._meta.ui.csp.frameDomains, [], 'Single-file MCP App needs no frameDomains');
+    assert.deepEqual(readRes._meta.ui.csp.connectDomains, [], 'Single-file MCP App needs no connectDomains');
 
     const openCall = msgs.find((m) => m.id === 5).result;
     assert.equal(openCall.isError, false, JSON.stringify(openCall));
@@ -1873,10 +1899,20 @@ async function testCodexMcpAppsAndPluginBundle(root) {
 
     const bootCall = msgs.find((m) => m.id === 6).result;
     assert.equal(bootCall.isError, false, JSON.stringify(bootCall));
-    assert.ok(!bootCall.content[0].text.includes(srv.token), 'Bootstrap text content must redact auth token');
+    assert.ok(!bootCall.content[0].text.includes(srv.token), 'Bootstrap text content must never leak auth token');
+    assert.equal(bootCall.structuredContent.token, undefined, 'Zero-iframe bootstrap must not expose auth token to browser');
+    assert.equal(bootCall.structuredContent.transport, 'mcp-rpc');
     assert.equal(bootCall.structuredContent.hostPathResolved, true);
     assert.equal(resolve(bootCall.structuredContent.filePath), resolve(mdPath));
-    assert.ok(bootCall.structuredContent.url.includes('host=codex-app') && bootCall.structuredContent.url.includes(srv.token));
+
+    const rpcBoot = msgs.find((m) => m.id === 7).result;
+    assert.equal(rpcBoot.isError, false, JSON.stringify(rpcBoot));
+    assert.equal(rpcBoot.structuredContent.status, 200);
+    const bootJson = JSON.parse(rpcBoot.structuredContent.bodyText);
+    assert.equal(bootJson.ok, true);
+    assert.ok(Array.isArray(bootJson.presets) && bootJson.presets.length > 0);
+    assert.equal(msgs.find((m) => m.id === 8).result.isError, true, 'Cross-origin //evil path must be rejected');
+    assert.equal(msgs.find((m) => m.id === 9).result.isError, true, 'Non-API /index.html path must be rejected');
 
     // 3. TOML deduper unit check (preserves [[array]], multiline strings, strips quoted/commented legacy blocks)
     const { stripLegacyMcpTomlSections } = await import('../adapters/codex-plugin/sync-to-codex.mjs');

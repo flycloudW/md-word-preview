@@ -1,4 +1,10 @@
-// Zero-dependency OpenAI MCP Extensions / MCP Apps shell & entrypoint metadata for PaperPane.
+// Zero-dependency OpenAI MCP Extensions / MCP Apps single-file runtime & entrypoint metadata for PaperPane.
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const PUBLIC_DIR = resolve(__dirname, '..', 'core', 'public');
 
 export const MCP_APP_MIME = 'text/html;profile=mcp-app';
 export const MCP_UI_EXTENSION_ID = 'io.modelcontextprotocol/ui';
@@ -58,8 +64,7 @@ export function buildLoopbackDomains(extraOrigin = '') {
   return [...new Set(list)];
 }
 
-export function buildUiResourceMeta(extraOrigin = '', surface = 'file') {
-  const domains = buildLoopbackDomains(extraOrigin);
+export function buildUiResourceMeta() {
   const availableDisplayModes = ['fullscreen', 'inline'];
   const preferredDisplayMode = 'fullscreen';
   return {
@@ -68,26 +73,21 @@ export function buildUiResourceMeta(extraOrigin = '', surface = 'file') {
       availableDisplayModes,
       preferredDisplayMode,
       permissions: { clipboardWrite: {} },
-      csp: { connectDomains: domains, frameDomains: domains, resourceDomains: domains },
+      csp: { connectDomains: [], frameDomains: [], resourceDomains: [] },
     },
     'openai/ui': {
       availableDisplayModes,
       preferredDisplayMode,
-      permissions: { loopbackNetwork: {} },
-    },
-    'openai/widgetCSP': {
-      connect_domains: domains,
-      frame_domains: domains,
-      resource_domains: domains,
     },
   };
 }
 
 export function listUiResources() {
+  const meta = buildUiResourceMeta();
   return [
-    { uri: UI_SURFACES.file, name: 'paperpane-file-viewer', title: 'PaperPane 论文编辑器', mimeType: MCP_APP_MIME, _meta: buildUiResourceMeta('', 'file') },
-    { uri: UI_SURFACES.thread, name: 'paperpane-thread-pane', title: 'PaperPane 论文侧栏', mimeType: MCP_APP_MIME, _meta: buildUiResourceMeta('', 'thread') },
-    { uri: UI_SURFACES.global, name: 'paperpane-workspace', title: 'PaperPane 论文工作台', mimeType: MCP_APP_MIME, _meta: buildUiResourceMeta('', 'global') },
+    { uri: UI_SURFACES.file, name: 'paperpane-file-viewer', title: 'PaperPane 论文编辑器', mimeType: MCP_APP_MIME, _meta: meta },
+    { uri: UI_SURFACES.thread, name: 'paperpane-thread-pane', title: 'PaperPane 论文侧栏', mimeType: MCP_APP_MIME, _meta: meta },
+    { uri: UI_SURFACES.global, name: 'paperpane-workspace', title: 'PaperPane 论文工作台', mimeType: MCP_APP_MIME, _meta: meta },
   ];
 }
 
@@ -148,10 +148,7 @@ export function buildCodexAppTools() {
         },
       },
       _meta: {
-        ui: {
-          resourceUri: UI_SURFACES.thread,
-          entrypoints: [{ type: 'thread' }],
-        },
+        ui: { resourceUri: UI_SURFACES.thread, entrypoints: [{ type: 'thread' }] },
         'openai/ui': { entrypoints: [{ type: 'thread' }] },
         'openai/iconStyle': 'monochrome',
       },
@@ -164,11 +161,7 @@ export function buildCodexAppTools() {
       annotations: readonlyAnn,
       inputSchema: { type: 'object', properties: {} },
       _meta: {
-        ui: {
-          resourceUri: UI_SURFACES.global,
-          visibility: ['app'],
-          entrypoints: [{ type: 'global' }],
-        },
+        ui: { resourceUri: UI_SURFACES.global, visibility: ['app'], entrypoints: [{ type: 'global' }] },
         'openai/ui': { entrypoints: [{ type: 'global' }] },
         'openai/iconStyle': 'monochrome',
       },
@@ -176,7 +169,7 @@ export function buildCodexAppTools() {
     {
       name: 'paperpane_bootstrap_session',
       title: 'Bootstrap PaperPane local session',
-      description: 'App-only helper called by the PaperPane Codex MCP App to start/reuse the local loopback editor server and resolve the active file path.',
+      description: 'App-only helper called by the PaperPane Codex MCP App to start/reuse the local PaperPane service and resolve the active file path.',
       annotations: readonlyAnn,
       inputSchema: {
         type: 'object',
@@ -188,86 +181,143 @@ export function buildCodexAppTools() {
       },
       _meta: { ui: { visibility: ['app'] } },
     },
+    {
+      name: 'paperpane_rpc_fetch',
+      title: 'PaperPane internal API bridge',
+      description: 'App-only internal RPC tunnel allowing the sandboxed PaperPane MCP App UI to access local PaperPane APIs without browser loopback network access.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          method: { type: 'string', enum: ['GET', 'POST'] },
+          path: { type: 'string' },
+          body: { type: 'string' },
+          contentType: { type: 'string' },
+        },
+        required: ['path'],
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
   ];
 }
 
-function escapeHtmlAttr(str) {
-  return String(str || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+function safeInlineStyle(css) {
+  return String(css || '').replace(/<\/style/gi, '<\\/style');
 }
 
-export function buildCodexAppShellHtml({ surface = 'file', loopbackOrigin = '', title = 'PaperPane 论文编辑器' } = {}) {
-  const safeSurface = escapeHtmlAttr(surface);
-  const safeOrigin = escapeHtmlAttr(loopbackOrigin);
-  const safeTitle = escapeHtmlAttr(title);
-  const clientCode = `(${codexAppShellClientMain.toString()})();`;
-  return `<!doctype html>
-<html lang="zh-CN" data-surface="${safeSurface}" data-loopback="${safeOrigin}">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>${safeTitle}</title>
-<style>
-  :root { color-scheme: light dark; --sa-top: 0px; --sa-right: 0px; --sa-bottom: 0px; --sa-left: 0px; --occ-bottom: 0px; }
-  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif; background: var(--color-background-primary, light-dark(#f7f8fa, #14161a)); color: var(--color-text-primary, light-dark(#1f2328, #e6edf3)); }
-  #stage { position: fixed; inset: var(--sa-top) var(--sa-right) calc(var(--sa-bottom) + var(--occ-bottom)) var(--sa-left); }
-  #ppFrame { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; display: none; background: transparent; }
-  #statusPane { position: absolute; inset: 0; z-index: 10; display: flex; align-items: center; justify-content: center; padding: 24px; box-sizing: border-box; background: var(--color-background-primary, light-dark(#f7f8fa, #14161a)); }
-  .card { max-width: 520px; width: 100%; border: 1px solid rgba(128,128,128,.24); border-radius: 14px; padding: 20px 22px; background: var(--color-background-secondary, light-dark(#ffffff, #1d2128)); box-shadow: 0 8px 28px rgba(0,0,0,.12); }
-  .card h2 { margin: 0 0 8px; font-size: 16px; font-weight: 600; }
-  .card p { margin: 6px 0; font-size: 13px; line-height: 1.55; opacity: .88; }
-  .meta { margin-top: 10px; padding: 10px 12px; border-radius: 8px; background: rgba(128,128,128,.1); font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; white-space: pre-wrap; word-break: break-all; }
-  .actions { margin-top: 14px; display: flex; gap: 8px; flex-wrap: wrap; }
-  button { appearance: none; border: 1px solid rgba(37,99,235,.4); background: #2563eb; color: #fff; border-radius: 8px; padding: 7px 14px; font-size: 13px; cursor: pointer; }
-  button.sec { background: transparent; color: inherit; border-color: rgba(128,128,128,.35); }
-</style>
-</head>
-<body>
-<div id="stage">
-  <div id="statusPane"><div class="card">
-    <h2 id="stTitle">PaperPane 正在连接 Codex 原生工作台…</h2>
-    <p id="stDesc">正在握手 MCP Apps 并同步本机论文编辑服务（支持 Word .docx / Markdown / LaTeX 无损编辑与 1-to-1 子代理审阅）。</p>
-    <div id="stMeta" class="meta">surface=${safeSurface}</div>
-    <div id="stActions" class="actions" style="display:none">
-      <button id="btnRetry" type="button">重新连接</button>
-      <button id="btnCopyUrl" type="button" class="sec">复制本地地址</button>
-    </div>
-  </div></div>
-  <iframe id="ppFrame" title="PaperPane" allow="clipboard-read; clipboard-write"></iframe>
-</div>
-<script>${clientCode}</script>
-</body>
-</html>`;
+function safeInlineScript(js) {
+  return String(js || '').replace(/<\/script/gi, '<\\/script').replace(/<!--/g, '<\\!--');
 }
 
-function codexAppShellClientMain() {
-  const SURFACE = document.documentElement.dataset.surface || 'file';
-  const frameEl = document.getElementById('ppFrame');
-  const statusPane = document.getElementById('statusPane');
-  const stTitle = document.getElementById('stTitle');
-  const stDesc = document.getElementById('stDesc');
-  const stMeta = document.getElementById('stMeta');
-  const stActions = document.getElementById('stActions');
-  const btnRetry = document.getElementById('btnRetry');
-  const btnCopyUrl = document.getElementById('btnCopyUrl');
-  const shellNonce = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
-    ? crypto.randomUUID()
-    : `pp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+function inlineCssWithFonts(relHref) {
+  const cleanRel = String(relHref || '').replace(/^\/+/, '');
+  const absPath = resolve(PUBLIC_DIR, cleanRel);
+  if (!existsSync(absPath)) return '';
+  const cssDir = dirname(absPath);
+  let css = readFileSync(absPath, 'utf8');
+  // Collapse KaTeX multi-format font src lists to inlined woff2 only (avoids missing .woff/.ttf 404s)
+  css = css.replace(
+    /src:url\(([^)]+\.woff2)\)\s*format\(["']woff2["']\)(?:\s*,\s*url\([^)]+\)\s*format\(["'][^"']+["']\))*/g,
+    (full, relFont) => {
+      const fPath = resolve(cssDir, relFont.replace(/^['"]|['"]$/g, ''));
+      if (!existsSync(fPath)) return full;
+      const b64 = readFileSync(fPath).toString('base64');
+      return `src:url("data:font/woff2;base64,${b64}") format("woff2")`;
+    }
+  );
+  // Inline Temml.woff2 or any standalone woff2 url(...)
+  css = css.replace(/url\((['"]?)([^)'"]+\.woff2)\1\)/g, (full, _q, relFont) => {
+    const fPath = resolve(cssDir, relFont);
+    if (!existsSync(fPath)) return full;
+    const b64 = readFileSync(fPath).toString('base64');
+    return `url("data:font/woff2;base64,${b64}")`;
+  });
+  return safeInlineStyle(css);
+}
+
+const bundleCache = new Map();
+
+function computePublicStamp() {
+  const files = [
+    'index.html', 'styles.css', 'onboarding.css', 'outline-rail.css',
+    'tex-parser.js', 'review-queue.js', 'wysiwyg-block.js', 'paper-editor.js',
+    'history-panel.js', 'onboarding.js', 'outline-rail.js', 'format-checker.js', 'app.js',
+  ];
+  return files.map((f) => {
+    try { const st = statSync(join(PUBLIC_DIR, f)); return `${f}:${Math.round(st.mtimeMs)}:${st.size}`; } catch { return `${f}:0`; }
+  }).join('|');
+}
+
+export function buildCodexAppShellHtml({ surface = 'file', title = '' } = {}) {
+  const cleanSurface = String(surface || 'file').trim() || 'file';
+  const stamp = `${cleanSurface}|${title || ''}|${computePublicStamp()}`;
+  const cached = bundleCache.get(cleanSurface);
+  if (cached && cached.stamp === stamp) return cached.html;
+
+  const indexPath = join(PUBLIC_DIR, 'index.html');
+  let html = readFileSync(indexPath, 'utf8');
+  const preloadCode = safeInlineScript(`(${codexAppNativePreloadMain.toString()})(${JSON.stringify(cleanSurface)});`);
+  const hostLayoutCss = ':root{--sa-top:0px;--sa-right:0px;--sa-bottom:0px;--sa-left:0px;--occ-bottom:0px;}'
+    + 'html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;}'
+    + '.app{position:fixed!important;inset:var(--sa-top) var(--sa-right) calc(var(--sa-bottom) + var(--occ-bottom)) var(--sa-left)!important;width:auto!important;height:auto!important;}';
+
+  if (title) {
+    const safeT = String(title).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    html = html.replace(/<title>[\s\S]*?<\/title>/i, `<title>${safeT}</title>`);
+  }
+  html = html.replace(
+    /<script\s+src=["']\/preload\.js["']\s*><\/script>/i,
+    () => `<script>${preloadCode}</script>`
+  );
+  html = html.replace(
+    /<link\s+rel=["']stylesheet["']\s+href=["'](\/[^"']+\.css)["']\s*\/?>/gi,
+    (_m, href) => `<style data-inlined="${href}">${inlineCssWithFonts(href)}</style>`
+  );
+  html = html.replace(
+    /<\/head>/i,
+    () => `<style id="codexHostLayout">${hostLayoutCss}</style>\n</head>`
+  );
+  html = html.replace(
+    /<script\s+src=["'](\/[^"']+\.js)["']\s*><\/script>/gi,
+    (_m, src) => {
+      const absJs = resolve(PUBLIC_DIR, src.replace(/^\/+/, ''));
+      if (!existsSync(absJs)) return '';
+      return `<script data-inlined="${src}">${safeInlineScript(readFileSync(absJs, 'utf8'))}</script>`;
+    }
+  );
+  bundleCache.set(cleanSurface, { stamp, html });
+  return html;
+}
+
+function codexAppNativePreloadMain(SURFACE) {
+  window.__WORD_PREVIEW_HOST__ = 'codex-app';
+  window.__WORD_PREVIEW_CODEX_SURFACE__ = SURFACE;
+  window.__WORD_PREVIEW_CODEX_RPC__ = true;
+  window.__WORD_PREVIEW_TOKEN__ = '';
 
   let rpcId = 1;
   const pending = new Map();
   let hostCaps = {};
-  let hostCtx = {};
+  const hostCtx = {};
+  let activeFilePath = '';
   let activeFileInput = null;
-  let activeSession = null;
-  let frameOrigin = '';
-  let frameReady = false;
   let initializedDone = false;
   let bootStarted = false;
   let bootSeq = 0;
-  let fallbackBootTimer = null;
-  let loadWatchTimer = null;
   const queuedNotifications = [];
+  const openFileListeners = [];
+  const hostCtxListeners = [];
 
+  let resolveInit;
+  const initPromise = new Promise((r) => { resolveInit = r; });
+  let initialFileSettled = false;
+  let resolveInitialFile;
+  const initialFilePromise = new Promise((r) => { resolveInitialFile = r; });
+
+  function settleInitialFile(payload) {
+    if (initialFileSettled) return;
+    initialFileSettled = true;
+    resolveInitialFile(payload);
+  }
   function fileBaseName(p) {
     const s = String(p || '').trim();
     return s ? (s.split(/[\\/]/).pop() || '') : '';
@@ -275,12 +325,12 @@ function codexAppShellClientMain() {
   function postToHost(msg) {
     if (window.parent && window.parent !== window) window.parent.postMessage(msg, '*');
   }
-  function requestHost(method, params) {
+  function requestHost(method, params, timeoutMs = 25000) {
     const id = rpcId++;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
-        if (pending.delete(id)) reject(new Error('Host RPC timeout: ' + method));
-      }, 20000);
+        if (pending.delete(id)) reject(new Error('Codex Host RPC timeout: ' + method));
+      }, timeoutMs);
       pending.set(id, {
         resolve: (v) => { clearTimeout(timer); resolve(v); },
         reject: (e) => { clearTimeout(timer); reject(e); },
@@ -291,12 +341,13 @@ function codexAppShellClientMain() {
   function notifyHost(method, params) {
     postToHost({ jsonrpc: '2.0', method, params });
   }
-  function setStatus(title, desc, metaText, showActions) {
-    stTitle.textContent = title;
-    stDesc.textContent = desc;
-    if (metaText !== undefined) stMeta.textContent = metaText;
-    stActions.style.display = showActions ? 'flex' : 'none';
-    statusPane.style.display = 'flex';
+  function parseToolPayload(res) {
+    if (!res || typeof res !== 'object') return null;
+    if (res.structuredContent && typeof res.structuredContent === 'object') return res.structuredContent;
+    const text = Array.isArray(res.content)
+      ? res.content.filter((c) => c && c.type === 'text').map((c) => c.text).join('\n')
+      : '';
+    try { return JSON.parse(text); } catch { return { ok: false, error: text || 'Empty tool response' }; }
   }
   function computeOccludingBottom() {
     const rects = Array.isArray(hostCtx['openai/occludingRects']) ? hostCtx['openai/occludingRects'] : [];
@@ -311,16 +362,9 @@ function codexAppShellClientMain() {
   }
   function applyHostContext(ctx) {
     if (ctx && typeof ctx === 'object') Object.assign(hostCtx, ctx);
-    if (hostCtx.theme) document.documentElement.style.colorScheme = hostCtx.theme;
-    const vars = hostCtx.styles && hostCtx.styles.variables;
-    const forwardedVars = {};
-    if (vars && typeof vars === 'object') {
-      for (const [k, v] of Object.entries(vars)) {
-        if (k.startsWith('--') && typeof v === 'string') {
-          document.documentElement.style.setProperty(k, v);
-          forwardedVars[k] = v;
-        }
-      }
+    if (hostCtx.theme === 'dark' || hostCtx.theme === 'light') {
+      document.documentElement.dataset.theme = hostCtx.theme;
+      document.documentElement.style.colorScheme = hostCtx.theme;
     }
     if (hostCtx.safeAreaInsets) {
       for (const side of ['top', 'right', 'bottom', 'left']) {
@@ -330,166 +374,119 @@ function codexAppShellClientMain() {
     }
     const occBottom = computeOccludingBottom();
     document.documentElement.style.setProperty('--occ-bottom', occBottom + 'px');
-    if (frameReady && frameEl.contentWindow && frameOrigin) {
-      try {
-        frameEl.contentWindow.postMessage({
-          type: 'mdwp:codex-host-context',
-          nonce: shellNonce,
-          theme: hostCtx.theme || '',
-          capabilities: hostCaps,
-          occludingBottom: occBottom,
-          cssVariables: forwardedVars,
-        }, frameOrigin);
-      } catch {}
-    }
+    document.documentElement.style.setProperty('--codex-occ-bottom', occBottom + 'px');
+    const snap = { theme: hostCtx.theme || '', capabilities: hostCaps, occludingBottom: occBottom };
+    for (const fn of hostCtxListeners) { try { fn(snap); } catch {} }
   }
 
-  function parseToolPayload(res) {
-    if (!res || typeof res !== 'object') return null;
-    if (res.structuredContent && typeof res.structuredContent === 'object') return res.structuredContent;
-    const text = Array.isArray(res.content)
-      ? res.content.filter((c) => c && c.type === 'text').map((c) => c.text).join('\n')
-      : '';
-    try { return JSON.parse(text); } catch { return { ok: false, error: text || 'Empty tool response' }; }
+  function base64ToBytes(b64) {
+    const bin = atob(b64);
+    const len = bin.length;
+    const out = new Uint8Array(len);
+    for (let i = 0; i < len; i++) out[i] = bin.charCodeAt(i);
+    return out;
   }
 
-  function mountEditorFrame(sess) {
-    activeSession = sess;
-    if (!sess || !sess.url || !sess.baseUrl) {
-      setStatus('本地服务启动失败', (sess && sess.error) || '未返回有效本地服务地址', JSON.stringify(sess || {}, null, 2), true);
-      return;
-    }
-    let u;
-    let nextOrigin = '';
-    try {
-      u = new URL(sess.url);
-      nextOrigin = new URL(sess.baseUrl).origin;
-    } catch (err) {
-      setStatus('本地服务地址无效', err && err.message ? err.message : String(err), String(sess.url || ''), true);
-      return;
-    }
-    const targetFile = String(sess.filePath || '').trim();
-    if (targetFile) {
-      const bn = fileBaseName(targetFile);
-      if (bn) document.title = bn;
-    } else if (activeFileInput && activeFileInput.name) {
-      document.title = String(activeFileInput.name);
-    }
-    if (frameReady && frameEl.contentWindow && frameOrigin && frameOrigin === nextOrigin) {
-      if (targetFile) {
-        try { frameEl.contentWindow.postMessage({ type: 'mdwp:open-file', nonce: shellNonce, path: targetFile }, frameOrigin); } catch {}
+  async function rpcFetch(url, opts = {}) {
+    await initPromise;
+    const method = String((opts && opts.method) || 'GET').toUpperCase();
+    let contentType = '';
+    if (opts && opts.headers) {
+      if (typeof Headers !== 'undefined' && opts.headers instanceof Headers) {
+        contentType = opts.headers.get('Content-Type') || '';
+      } else if (typeof opts.headers === 'object') {
+        for (const [k, v] of Object.entries(opts.headers)) {
+          if (k.toLowerCase() === 'content-type') contentType = String(v || '');
+        }
       }
-      statusPane.style.display = 'none';
-      frameEl.style.display = 'block';
-      return;
     }
-    frameOrigin = nextOrigin;
-    u.searchParams.set('host', 'codex-app');
-    u.searchParams.set('surface', SURFACE);
-    if (targetFile) u.searchParams.set('file', targetFile);
-    else if (SURFACE === 'file') u.searchParams.set('noRestoreLast', '1');
-    u.hash = 'codexNonce=' + encodeURIComponent(shellNonce);
-    frameReady = false;
-    frameEl.src = u.toString();
-    frameEl.style.display = 'block';
-    clearTimeout(loadWatchTimer);
-    loadWatchTimer = setTimeout(() => {
-      if (!frameReady) {
-        setStatus(
-          '等待本地 PaperPane 界面加载（请检查回环网络权限）',
-          '若 Codex 弹出 Device access / Loopback network 权限提示请点击允许；或点击“重新连接”。也可复制本地地址验证服务是否可达。',
-          'surface=' + SURFACE + '\nbaseUrl=' + sess.baseUrl + '\nfile=' + (targetFile || '(未指定)'),
-          true
-        );
-      }
-    }, 4500);
+    const body = opts && opts.body !== undefined && opts.body !== null
+      ? (typeof opts.body === 'string' ? opts.body : JSON.stringify(opts.body))
+      : undefined;
+    if (body !== undefined && !contentType) contentType = 'application/json';
+    const raw = await requestHost('tools/call', {
+      name: 'paperpane_rpc_fetch',
+      arguments: {
+        method: method === 'POST' ? 'POST' : 'GET',
+        path: String(url || ''),
+        ...(body !== undefined ? { body } : {}),
+        ...(contentType ? { contentType } : {}),
+      },
+    }, 90000);
+    const data = parseToolPayload(raw);
+    if (!data || data.ok === false) {
+      const errMsg = (data && data.error) || 'PaperPane MCP API 代理请求失败';
+      return new Response(JSON.stringify({ ok: false, error: errMsg }), {
+        status: Number(data && data.status) || 502,
+        headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      });
+    }
+    const status = Number(data.status) || 200;
+    const ct = String(data.contentType || 'application/json; charset=utf-8');
+    const payload = typeof data.bodyBase64 === 'string'
+      ? base64ToBytes(data.bodyBase64)
+      : String(data.bodyText !== undefined ? data.bodyText : '');
+    return new Response(payload, { status, headers: { 'Content-Type': ct } });
   }
 
-  async function bootstrapSession(explicitPath) {
-    clearTimeout(fallbackBootTimer);
+  async function bootstrapFromHost(explicitPath) {
     bootStarted = true;
     const mySeq = ++bootSeq;
     const args = { surface: SURFACE };
     if (explicitPath) args.file_path = explicitPath;
     if (activeFileInput && activeFileInput.name) args.file_name = activeFileInput.name;
-    if (!frameReady) {
-      setStatus('正在拉起本机 PaperPane 编辑核心…', '正在通过 MCP 工具解析文档路径并复用共享本地服务。', 'surface=' + SURFACE + (args.file_name ? '\nfile=' + args.file_name : ''), false);
-    }
     try {
       const raw = await requestHost('tools/call', { name: 'paperpane_bootstrap_session', arguments: args });
       if (mySeq !== bootSeq) return;
       const data = parseToolPayload(raw);
-      if (!data || data.ok === false) {
-        setStatus('无法初始化 PaperPane 会话', (data && data.error) || 'paperpane_bootstrap_session 返回错误', JSON.stringify(data || raw, null, 2), true);
-        return;
+      const resolvedPath = String((data && data.filePath) || '').trim();
+      if (resolvedPath) {
+        activeFilePath = resolvedPath;
+        const bn = fileBaseName(resolvedPath);
+        if (bn) document.title = bn;
       }
-      mountEditorFrame(data);
-    } catch (err) {
+      settleInitialFile({ filePath: resolvedPath, noRestoreLast: SURFACE === 'file' && !resolvedPath });
+      if (resolvedPath) {
+        for (const fn of openFileListeners) { try { fn(resolvedPath); } catch {} }
+      }
+    } catch {
       if (mySeq !== bootSeq) return;
-      setStatus('连接本机 MCP 服务失败', err && err.message ? err.message : String(err), 'surface=' + SURFACE, true);
+      settleInitialFile({ filePath: '', noRestoreLast: SURFACE === 'file' });
     }
   }
 
-  async function handleChildMessage(msg) {
-    if (!msg || typeof msg !== 'object' || msg.nonce !== shellNonce) return;
-    if (msg.type === 'mdwp:codex-app-ready') {
-      frameReady = true;
-      clearTimeout(loadWatchTimer);
-      statusPane.style.display = 'none';
-      frameEl.style.display = 'block';
-      applyHostContext({});
-      return;
+  async function dispatchAgent({ prompt = '', mode = 'main' } = {}) {
+    await initPromise;
+    const text = String(prompt || '').trim();
+    if (!text) return { ok: false, error: '派发内容为空' };
+    const target = mode === 'new_conv' ? 'new' : 'active';
+    const send = mode !== 'comment';
+    const supportsOaiMsg = Boolean(hostCaps && hostCaps.experimental && hostCaps.experimental['openai/message']);
+    if (hostCaps && Object.keys(hostCaps).length > 0 && !hostCaps.message && !supportsOaiMsg) {
+      return { ok: false, error: '当前宿主未启用 ui/message 能力' };
     }
-    if (msg.type === 'mdwp:file-opened' && msg.path) {
-      if (activeSession) activeSession.filePath = String(msg.path);
-      const bn = fileBaseName(msg.path);
-      if (bn) document.title = bn;
-      syncModelContext({ filePath: msg.path, fileName: bn });
-      return;
+    if (!supportsOaiMsg && (target !== 'active' || !send)) {
+      return { ok: false, error: '当前宿主不支持草稿填入或新开对话（openai/message）' };
     }
-    if (msg.type === 'mdwp:context-update') {
-      syncModelContext(msg);
-      return;
-    }
-    if (msg.type === 'mdwp:dispatch-agent') {
-      const reqId = msg.requestId || '';
-      const mode = msg.mode || 'main';
-      const prompt = String(msg.prompt || '').trim();
-      const target = mode === 'new_conv' ? 'new' : 'active';
-      const send = mode !== 'comment';
-      const reply = (payload) => {
-        if (frameEl.contentWindow && frameOrigin) {
-          try { frameEl.contentWindow.postMessage({ type: 'mdwp:dispatch-result', nonce: shellNonce, requestId: reqId, ...payload }, frameOrigin); } catch {}
-        }
-      };
-      if (!prompt) return reply({ ok: false, error: '派发内容为空' });
-      const supportsOaiMsg = Boolean(hostCaps && hostCaps.experimental && hostCaps.experimental['openai/message']);
-      if (hostCaps && Object.keys(hostCaps).length > 0 && !hostCaps.message && !supportsOaiMsg) {
-        return reply({ ok: false, error: '当前宿主未启用 ui/message 能力' });
-      }
-      if (!supportsOaiMsg && (target !== 'active' || !send)) {
-        return reply({ ok: false, error: '当前宿主不支持草稿填入或新开对话（openai/message）' });
-      }
-      try {
-        const params = { role: 'user', content: [{ type: 'text', text: prompt }] };
-        if (supportsOaiMsg) params._meta = { 'openai/message': { target, send } };
-        await requestHost('ui/message', params);
-        reply({ ok: true, channel: 'codex_ui_message', target, send });
-      } catch (err) {
-        reply({ ok: false, error: err && err.message ? err.message : String(err) });
-      }
+    try {
+      const params = { role: 'user', content: [{ type: 'text', text }] };
+      if (supportsOaiMsg) params._meta = { 'openai/message': { target, send } };
+      await requestHost('ui/message', params);
+      return { ok: true, channel: 'codex_ui_message', target, send };
+    } catch (err) {
+      return { ok: false, error: err && err.message ? err.message : String(err) };
     }
   }
 
   let lastCtxTimer = null;
-  function syncModelContext(info) {
+  function updateModelContext(info = {}) {
     clearTimeout(lastCtxTimer);
     lastCtxTimer = setTimeout(() => {
       const hasCtxCap = Boolean(hostCaps && (hostCaps.updateModelContext || (hostCaps.experimental && hostCaps.experimental['openai/modelContext'])));
       if (!hasCtxCap) return;
       const hasExplicitPath = info && Object.prototype.hasOwnProperty.call(info, 'filePath');
-      if (hasExplicitPath && activeSession) activeSession.filePath = String(info.filePath || '').trim();
-      const filePath = String(hasExplicitPath ? (info.filePath || '') : ((activeSession && activeSession.filePath) || '')).trim();
+      if (hasExplicitPath) activeFilePath = String(info.filePath || '').trim();
+      const filePath = String(hasExplicitPath ? (info.filePath || '') : activeFilePath).trim();
       const fileName = String((info && info.fileName) || fileBaseName(filePath)).trim();
       const structured = {
         app: 'paper-pane',
@@ -520,24 +517,17 @@ function codexAppShellClientMain() {
         activeFileInput = args.file;
         if (args.file.name) document.title = String(args.file.name);
       }
-      bootstrapSession(typeof args.file_path === 'string' ? args.file_path : '');
+      bootstrapFromHost(typeof args.file_path === 'string' ? args.file_path : '');
     } else if (msg.method === 'ui/notifications/tool-result') {
-      if (SURFACE === 'file') {
-        if (!bootStarted) bootstrapSession('');
-      } else if (!bootStarted) {
+      if (!bootStarted) {
         const data = parseToolPayload(msg.params);
-        bootstrapSession((data && data.filePath) || '');
+        bootstrapFromHost(SURFACE === 'file' ? '' : ((data && data.filePath) || ''));
       }
     }
   }
 
   window.addEventListener('resize', () => applyHostContext(null));
   window.addEventListener('message', (e) => {
-    if (frameEl.contentWindow && e.source === frameEl.contentWindow) {
-      if (!frameOrigin || e.origin !== frameOrigin) return;
-      handleChildMessage(e.data);
-      return;
-    }
     if (e.source !== window.parent) return;
     const msg = e.data;
     if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0') return;
@@ -561,10 +551,32 @@ function codexAppShellClientMain() {
     handleHostNotification(msg);
   });
 
-  btnRetry.onclick = () => bootstrapSession((activeSession && activeSession.filePath) || '');
-  btnCopyUrl.onclick = () => {
-    const u = (activeSession && activeSession.url) || '';
-    if (u && navigator.clipboard) navigator.clipboard.writeText(u).catch(() => {});
+  window.sidecar = {
+    fetch: rpcFetch,
+    ui: { setTabTitle: (t) => { if (t) document.title = String(t); } },
+  };
+  window.__WORD_PREVIEW_CODEX_BRIDGE__ = {
+    surface: SURFACE,
+    isNativeRpc: true,
+    ready: () => initPromise,
+    waitInitialFile: async () => {
+      await initPromise;
+      const waitMs = SURFACE === 'file' ? 3500 : 220;
+      return Promise.race([
+        initialFilePromise,
+        new Promise((r) => setTimeout(() => r({ filePath: activeFilePath, noRestoreLast: SURFACE === 'file' && !activeFilePath }), waitMs)),
+      ]);
+    },
+    onOpenFile: (fn) => { if (typeof fn === 'function') openFileListeners.push(fn); },
+    onHostContext: (fn) => {
+      if (typeof fn !== 'function') return;
+      hostCtxListeners.push(fn);
+      fn({ theme: hostCtx.theme || '', capabilities: hostCaps, occludingBottom: computeOccludingBottom() });
+    },
+    getHostContext: () => ({ theme: hostCtx.theme || '', capabilities: hostCaps, occludingBottom: computeOccludingBottom() }),
+    dispatchAgent,
+    updateModelContext,
+    setTitle: (t) => { if (t) document.title = String(t); },
   };
 
   (async () => {
@@ -578,12 +590,12 @@ function codexAppShellClientMain() {
       applyHostContext((initRes && initRes.hostContext) || {});
       notifyHost('ui/notifications/initialized', {});
       initializedDone = true;
+      resolveInit(true);
       while (queuedNotifications.length) handleHostNotification(queuedNotifications.shift());
-      if (SURFACE !== 'file' && !bootStarted) {
-        fallbackBootTimer = setTimeout(() => { if (!bootStarted) bootstrapSession(''); }, 900);
-      }
-    } catch (err) {
-      setStatus('未检测到 MCP Apps 宿主环境', err && err.message ? err.message : String(err), '请在 Codex Desktop 插件中打开本页面。', false);
+    } catch {
+      initializedDone = true;
+      resolveInit(false);
+      settleInitialFile({ filePath: '', noRestoreLast: SURFACE === 'file' });
     }
   })();
 }

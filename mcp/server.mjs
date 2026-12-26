@@ -880,13 +880,13 @@ function extractHostResourcePath(rpcMeta) {
   return res && typeof res === 'object' && typeof res.path === 'string' ? res.path.trim() : '';
 }
 
-async function handleCodexAppEntrypoint(surface, args = {}, rpcMeta = null, includeSecret = false) {
+async function handleCodexAppEntrypoint(surface, args = {}, rpcMeta = null, includeSession = false) {
   const hostPath = extractHostResourcePath(rpcMeta);
   const rawPath = hostPath || (args && typeof args.file_path === 'string' ? args.file_path.trim() : '');
   const sess = await ensureLocalPreviewInstance(rawPath);
   const hostPathResolved = Boolean(hostPath && sess.filePath);
   const fileName = (args && args.file && args.file.name) || (args && args.file_name) || '';
-  if (!includeSecret) {
+  if (!includeSession) {
     return {
       ok: true,
       surface,
@@ -897,12 +897,78 @@ async function handleCodexAppEntrypoint(surface, args = {}, rpcMeta = null, incl
     };
   }
   return {
-    ...sess,
+    ok: true,
     surface,
+    baseUrl: sess.baseUrl,
+    filePath: sess.filePath,
     hostPathResolved,
     file: args && args.file ? args.file : null,
     fileName,
+    transport: 'mcp-rpc',
   };
+}
+
+function validateCodexRpcPath(rawPath) {
+  const s = String(rawPath || '').trim();
+  if (!s || s.length > 4096 || /[\0\r\n]/.test(s) || !s.startsWith('/') || s.startsWith('//')) {
+    throw new Error('非法的 PaperPane API 路径');
+  }
+  const u = new URL(s, 'http://127.0.0.1');
+  if (u.origin !== 'http://127.0.0.1') throw new Error('禁止跨源代理请求');
+  const okPath = u.pathname === '/health' || u.pathname === '/healthz' || u.pathname.startsWith('/api/');
+  if (!okPath) throw new Error(`禁止访问非 API 路径: ${u.pathname}`);
+  return u.pathname + u.search;
+}
+
+async function handleCodexRpcFetch(args = {}) {
+  const method = String(args.method || 'GET').toUpperCase();
+  if (method !== 'GET' && method !== 'POST') {
+    throw new Error(`不支持的 HTTP 方法: ${method}`);
+  }
+  const safePath = validateCodexRpcPath(args.path);
+  const body = method === 'POST' && typeof args.body === 'string' ? args.body : undefined;
+  const contentType = typeof args.contentType === 'string' && args.contentType.trim()
+    ? args.contentType.trim()
+    : (body !== undefined ? 'application/json' : '');
+
+  const doOnce = async () => {
+    const sess = await ensureLocalPreviewInstance('');
+    const headers = {};
+    if (sess.token) headers['X-Sidecar-Token'] = sess.token;
+    if (contentType && body !== undefined) headers['Content-Type'] = contentType;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 85000);
+    try {
+      const resp = await fetch(new URL(safePath, sess.baseUrl), {
+        method,
+        headers,
+        ...(body !== undefined ? { body } : {}),
+        redirect: 'manual',
+        signal: ctrl.signal,
+      });
+      const buf = Buffer.from(await resp.arrayBuffer());
+      if (buf.length > 12 * 1024 * 1024) {
+        return { ok: false, status: 413, error: '响应体超过 12MB 限制' };
+      }
+      const ct = resp.headers.get('content-type') || 'application/octet-stream';
+      const isText = /^(?:application\/json|text\/|image\/svg\+xml)/i.test(ct);
+      return {
+        ok: true,
+        status: resp.status,
+        contentType: ct,
+        ...(isText ? { bodyText: buf.toString('utf8') } : { bodyBase64: buf.toString('base64') }),
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  try {
+    return await doOnce();
+  } catch (err) {
+    if (err && err.name === 'AbortError') throw new Error('本地 PaperPane API 请求超时');
+    return await doOnce();
+  }
 }
 
 export async function executeTool(name, args = {}, rpcMeta = null) {
@@ -911,6 +977,7 @@ export async function executeTool(name, args = {}, rpcMeta = null) {
   if (name === 'paperpane_thread_editor') return handleCodexAppEntrypoint('thread', args, rpcMeta, false);
   if (name === 'paperpane_workspace') return handleCodexAppEntrypoint('global', args, rpcMeta, false);
   if (name === 'paperpane_bootstrap_session') return handleCodexAppEntrypoint(String(args.surface || 'file'), args, rpcMeta, true);
+  if (name === 'paperpane_rpc_fetch') return handleCodexRpcFetch(args);
   if (name === 'list_figure_tags') return handleListFigureTags(args);
   if (name === 'update_figure_tag') return handleUpdateFigureTag(args);
   if (name === 'list_block_tags') return handleListBlockTags(args);
@@ -1023,9 +1090,12 @@ async function handleRpcMessage(msg) {
     try {
       const out = await executeTool(toolName, toolArgs, rpcMeta);
       const isAppTool = toolName && toolName.startsWith('paperpane_');
-      const textPayload = toolName === 'paperpane_bootstrap_session' && out && typeof out === 'object'
-        ? { ok: out.ok, surface: out.surface, baseUrl: out.baseUrl, filePath: out.filePath, hostPathResolved: out.hostPathResolved }
-        : out;
+      let textPayload = out;
+      if (toolName === 'paperpane_bootstrap_session' && out && typeof out === 'object') {
+        textPayload = { ok: out.ok, surface: out.surface, baseUrl: out.baseUrl, filePath: out.filePath, hostPathResolved: out.hostPathResolved };
+      } else if (toolName === 'paperpane_rpc_fetch' && out && typeof out === 'object') {
+        textPayload = { ok: out.ok, status: out.status, contentType: out.contentType || '' };
+      }
       writeMessage({
         jsonrpc: '2.0',
         id,

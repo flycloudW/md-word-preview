@@ -131,7 +131,11 @@ function stageLocalMarketplace(marketplaceDir, pythonPath) {
   const agentsDir = join(marketplaceDir, '.agents', 'plugins');
   const pluginDir = join(marketplaceDir, 'plugins', PLUGIN_NAME);
   mkdirSync(agentsDir, { recursive: true });
-  rmSync(pluginDir, { recursive: true, force: true });
+  try {
+    rmSync(pluginDir, { recursive: true, force: true });
+  } catch (err) {
+    if (!err || (err.code !== 'EPERM' && err.code !== 'EBUSY')) throw err;
+  }
   mkdirSync(pluginDir, { recursive: true });
 
   const marketplaceJson = {

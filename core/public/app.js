@@ -2,7 +2,7 @@
   const $ = (id) => document.getElementById(id);
 
   const urlQuery = new URLSearchParams(window.location.search || '');
-  const codexSurface = urlQuery.get('surface') || '';
+  const codexSurface = urlQuery.get('surface') || window.__WORD_PREVIEW_CODEX_SURFACE__ || '';
   const noRestoreLastFile = urlQuery.get('noRestoreLast') === '1';
   let codexShellNonce = '';
   let codexParentOrigin = '';
@@ -95,12 +95,24 @@
     return s.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
   }
 
+  function getCodexBridge() {
+    return (window.__WORD_PREVIEW_CODEX_BRIDGE__ && typeof window.__WORD_PREVIEW_CODEX_BRIDGE__ === 'object')
+      ? window.__WORD_PREVIEW_CODEX_BRIDGE__
+      : null;
+  }
+
+  function isCodexNativeRpc() {
+    const b = getCodexBridge();
+    return Boolean(b && b.isNativeRpc);
+  }
+
   function isCodexAppHost() {
     const mode = state.hostMode || window.__WORD_PREVIEW_HOST__ || '';
-    return mode === 'codex-app' && Boolean(window.parent && window.parent !== window);
+    return mode === 'codex-app' && (Boolean(getCodexBridge()) || Boolean(window.parent && window.parent !== window));
   }
 
   function postToHostParent(payload) {
+    if (isCodexNativeRpc()) return;
     const mode = state.hostMode || window.__WORD_PREVIEW_HOST__ || '';
     if (window.parent && window.parent !== window && (mode === 'vscode' || mode === 'codex-app' || Boolean(window.sidecar))) {
       const msg = (mode === 'codex-app' && codexShellNonce && payload && typeof payload === 'object')
@@ -115,6 +127,10 @@
   const pendingCodexDispatches = new Map();
 
   function dispatchViaCodexApp(payload) {
+    const bridge = getCodexBridge();
+    if (bridge && typeof bridge.dispatchAgent === 'function') {
+      return Promise.resolve(bridge.dispatchAgent(payload));
+    }
     const requestId = `cdx_${Date.now().toString(36)}_${codexDispatchSeq++}`;
     return new Promise((resolveP) => {
       const timer = setTimeout(() => {
@@ -138,15 +154,20 @@
     const openBlocks = Object.values(state.blockTags || {}).filter((t) => t && t.status && t.status !== 'done').length;
     const openFigures = (state.figureTagItems || []).filter((t) => t && t.status && t.status !== 'done').length;
     const pendingProposals = (state.proposals || []).filter((p) => p && p.status === 'pending_review').length;
-    postToHostParent({
-      type: 'mdwp:context-update',
+    const ctxPayload = {
       filePath: state.filePath || '',
       fileName: state.filePath ? baseName(state.filePath) : '',
       openBlockCount: openBlocks,
       openFigureCount: openFigures,
       pendingProposalCount: pendingProposals,
       selection: activePaperSelection,
-    });
+    };
+    const bridge = getCodexBridge();
+    if (bridge && typeof bridge.updateModelContext === 'function') {
+      bridge.updateModelContext(ctxPayload);
+      return;
+    }
+    postToHostParent({ type: 'mdwp:context-update', ...ctxPayload });
   }
 
   function bindCodexSelectionSync() {
@@ -1199,6 +1220,11 @@
       toast('磁盘文件已被外部更新，已加载最新磁盘版本以防覆盖');
     }
     postToHostParent({ type: 'mdwp:file-opened', path: data.path });
+    const codexBridge = getCodexBridge();
+    if (codexBridge) {
+      if (typeof codexBridge.setTitle === 'function') codexBridge.setTitle(baseName(data.path));
+      emitCodexContextUpdate('');
+    }
     if (window.sidecar && window.sidecar.ui && typeof window.sidecar.ui.setTabTitle === 'function') {
       try { window.sidecar.ui.setTabTitle(`${baseName(data.path)} · PaperPane`); } catch {}
     }
@@ -1895,18 +1921,23 @@
 
       if ((state.bootId && st.bootId && st.bootId !== state.bootId) ||
           (state.assetVersion && st.assetVersion && st.assetVersion !== state.assetVersion)) {
-        if (state.filePath && (state.dirty || (paperEditor && paperEditor.isEditing()))) {
-          const ok = await saveFile({ silent: true, keepEditing: false }).catch(() => false);
-          if (!ok) return;
-        }
-        savePersistedScroll();
-        reloadScheduled = true;
-        toast('检测到侧栏插件已更新，已自动保存并正在刷新…');
-        setTimeout(() => {
+        if (isCodexNativeRpc()) {
+          if (st.bootId) state.bootId = st.bootId;
+          if (st.assetVersion) state.assetVersion = st.assetVersion;
+        } else {
+          if (state.filePath && (state.dirty || (paperEditor && paperEditor.isEditing()))) {
+            const ok = await saveFile({ silent: true, keepEditing: false }).catch(() => false);
+            if (!ok) return;
+          }
           savePersistedScroll();
-          location.reload();
-        }, 260);
-        return;
+          reloadScheduled = true;
+          toast('检测到侧栏插件已更新，已自动保存并正在刷新…');
+          setTimeout(() => {
+            savePersistedScroll();
+            location.reload();
+          }, 260);
+          return;
+        }
       }
 
       if (!state.filePath || !st.exists) return;
@@ -2163,7 +2194,7 @@
 
   async function loadRecentFiles() {
     try {
-      const res = await api('/api/files');
+      const res = await api(isCodexAppHost() ? '/api/files?host=codex-app' : '/api/files');
       const top = (res.files || []).slice(0, 6);
       if (!top.length) return;
       $('recentSection').classList.remove('hidden');
@@ -3622,6 +3653,7 @@
   }
 
   function connectEventStream() {
+    if (isCodexNativeRpc()) return;
     if (typeof EventSource === 'undefined') return;
     const tok = resolveClientToken();
     const qs = tok ? `?token=${encodeURIComponent(tok)}` : '';
@@ -3840,7 +3872,30 @@
       }
     });
     syncHostTheme();
-    if (isCodexAppHost()) {
+    const codexBridge = getCodexBridge();
+    if (codexBridge) {
+      if (typeof codexBridge.onHostContext === 'function') {
+        codexBridge.onHostContext((ctx) => {
+          if (ctx && (ctx.theme === 'dark' || ctx.theme === 'light')) {
+            document.documentElement.dataset.theme = ctx.theme;
+            document.documentElement.style.colorScheme = ctx.theme;
+          }
+          if (ctx && typeof ctx.occludingBottom === 'number' && Number.isFinite(ctx.occludingBottom)) {
+            document.documentElement.style.setProperty('--codex-occ-bottom', `${Math.max(0, Math.round(ctx.occludingBottom))}px`);
+          }
+          if (reviewQueue && typeof reviewQueue.setHostMode === 'function') {
+            reviewQueue.setHostMode('codex-app', (ctx && ctx.capabilities) || null);
+          }
+        });
+      }
+      if (typeof codexBridge.onOpenFile === 'function') {
+        codexBridge.onOpenFile((nextPath) => {
+          if (nextPath && !isSameFilePath(nextPath, state.filePath)) {
+            openFile(nextPath, false).catch((err) => toast(`打开文件失败: ${err.message}`, true));
+          }
+        });
+      }
+    } else if (isCodexAppHost()) {
       postToHostParent({ type: 'mdwp:codex-app-ready' });
     }
     if (window.sidecar && typeof window.sidecar.getWorkspaceUris === 'function') {
@@ -4098,8 +4153,13 @@
       $('chkAutoRefresh').checked = state.autoRefresh;
       syncWordToggleStates();
       renderPresetOptions();
-      const queryFile = urlQuery.get('file') || '';
-      const targetFile = queryFile || (noRestoreLastFile ? '' : ((boot.state && boot.state.lastFile) || boot.initialFile || ''));
+      const codexBridge = getCodexBridge();
+      const codexInit = (codexBridge && typeof codexBridge.waitInitialFile === 'function')
+        ? await codexBridge.waitInitialFile().catch(() => ({ filePath: '', noRestoreLast: false }))
+        : { filePath: '', noRestoreLast: false };
+      const queryFile = urlQuery.get('file') || codexInit.filePath || '';
+      const skipRestoreLast = noRestoreLastFile || Boolean(codexInit.noRestoreLast);
+      const targetFile = queryFile || (skipRestoreLast ? '' : ((boot.state && boot.state.lastFile) || boot.initialFile || ''));
       if (targetFile) {
         await openFile(targetFile, false, { restoreSavedScroll: true }).catch(() => { syncDocxUiBar(); setMode('welcome'); loadRecentFiles(); });
       } else {
