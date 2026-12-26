@@ -1767,7 +1767,8 @@ def _latex_to_omml_pandoc(latex_clean: str, display: bool, pandoc_exe: str) -> d
     if doc_root.find(f".//{W}drawing") is not None or doc_root.find(f".//{W}pict") is not None:
         raise _SecurityBlockedError("Pandoc 输出包含非公式图形对象（已拦截）")
     for t_el in doc_root.findall(f".//{W}t"):
-        if (t_el.text or "").strip() and not any(anc.tag == f"{M}oMath" for anc in t_el.iterancestors()):
+        cleaned_t = (t_el.text or "").strip(" \t\r\n\u00a0\u200b\u200c\u200d\u2060\ufeff")
+        if cleaned_t and not any(anc.tag == f"{M}oMath" for anc in t_el.iterancestors()):
             raise _SecurityBlockedError("Pandoc 输出包含脱离数学模式的非公式文本（已拦截）")
     oms = doc_root.findall(f".//{M}oMath")
     if not oms:
