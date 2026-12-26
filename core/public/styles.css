@@ -2160,40 +2160,104 @@ body.vscode-high-contrast .rr-tick-doing.is-active { background: #6ee7b7; box-sh
   border-bottom: 1px dotted rgba(100, 116, 139, 0.5);
 }
 .wys-math-pop {
-  padding: 8px 10px; border-radius: 8px;
-  border: 1px solid rgba(79, 70, 229, 0.32);
-  background: #f5f7ff; color: #18181b;
-  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.08);
+  padding: 9px 11px; border-radius: 9px;
+  border: 1.5px solid rgba(79, 70, 229, 0.36);
+  background: #f6f8ff; color: #18181b;
+  box-shadow: 0 6px 18px rgba(30, 27, 75, 0.10);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
   font-size: 12px; display: flex; flex-direction: column; gap: 7px;
-  text-indent: 0; text-align: left;
+  text-indent: 0; text-align: left; max-width: 100%; box-sizing: border-box;
 }
 .wys-mp-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.wys-mp-title { font-size: 11.5px; font-weight: 700; color: #3730a3; }
+.wys-mp-title { font-size: 11.5px; font-weight: 700; color: #312e81; line-height: 1.3; }
 .wys-mp-close {
   border: none; background: transparent; color: #64748b; cursor: pointer;
-  font-size: 12px; padding: 1px 5px; border-radius: 4px;
+  font-size: 12px; padding: 2px 6px; border-radius: 4px; flex-shrink: 0;
 }
 .wys-mp-close:hover { background: rgba(79, 70, 229, 0.12); color: #18181b; }
-.wys-mp-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.wys-mp-stage {
+  width: 100%; min-height: 44px; padding: 8px 12px; border-radius: 7px;
+  border: 1px solid #d5ddf8; background: #ffffff; color: #111111;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 17px; line-height: 1.5; cursor: text;
+  overflow-x: auto; overflow-y: hidden; max-width: 100%; box-sizing: border-box;
+  transition: border-color .12s, box-shadow .12s;
+}
+.wys-mp-stage:hover { border-color: #818cf8; }
+.wys-mp-stage.is-display {
+  min-height: 60px; padding: 12px 14px; font-size: 18px;
+}
+.wys-mp-stage math {
+  font-family: "Cambria Math", "STIX Two Math", "STIXTwoMath-Regular", "Latin Modern Math", "Apple Symbols", "Times New Roman", serif;
+  color: #111111;
+}
+.wys-mp-stage .paper-math-row { width: 100%; }
+.wys-mp-ribbon {
+  display: flex; flex-direction: column; gap: 4px;
+  padding: 5px 6px; border-radius: 7px;
+  background: #eef2ff; border: 1px solid rgba(79, 70, 229, 0.18);
+  max-width: 100%; box-sizing: border-box;
+}
+.wys-mp-rib-row {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 3px;
+}
+.wys-mp-sym-drawer {
+  padding-top: 4px; border-top: 1px dashed rgba(79, 70, 229, 0.22);
+}
+.wys-mp-sym-btn {
+  min-width: 26px; height: 24px; padding: 0 6px; border-radius: 5px;
+  border: 1px solid #d4dbf7; background: #ffffff; color: #1e1b4b;
+  font-family: "Cambria Math", "Times New Roman", "Segoe UI", sans-serif;
+  font-size: 12.5px; line-height: 1; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center;
+  transition: background .1s, border-color .1s, color .1s;
+}
+.wys-mp-sym-btn:hover {
+  background: #e0e7ff; border-color: #6366f1; color: #1e1b4b;
+}
+.wys-mp-sym-btn:active { background: #c7d2fe; }
+.wys-mp-sym-more {
+  margin-left: auto; height: 24px; padding: 0 8px; border-radius: 5px;
+  border: 1px solid rgba(79, 70, 229, 0.30); background: #ffffff; color: #3730a3;
+  font-size: 11px; font-weight: 600; line-height: 1; cursor: pointer; white-space: nowrap;
+  display: inline-flex; align-items: center; justify-content: center;
+  transition: background .12s, border-color .12s, color .12s;
+}
+.wys-mp-sym-more:hover,
+.wys-mp-sym-more.is-open {
+  background: #4f46e5; border-color: #4f46e5; color: #ffffff;
+}
 .wys-mp-input {
-  flex: 1 1 180px; min-width: 140px; height: 28px; padding: 0 8px;
-  border-radius: 6px; border: 1px solid #c7d2fe; background: #ffffff; color: #18181b;
-  font-family: "Cascadia Mono", Consolas, monospace; font-size: 12px; outline: none;
+  width: 100%; min-width: 0; height: 30px; padding: 0 9px; box-sizing: border-box;
+  border-radius: 6px; border: 1px solid #b8c4f4; background: #ffffff; color: #18181b;
+  font-family: "Cascadia Mono", Consolas, monospace; font-size: 12.5px; outline: none;
 }
-.wys-mp-input:focus { border-color: #4f46e5; box-shadow: 0 0 0 2px rgba(79, 70, 229, 0.16); }
-.wys-mp-preview {
-  padding: 4px 10px; border-radius: 6px; border: 1px solid #e2e8f0; background: #ffffff;
-  color: #111111; min-height: 28px; display: inline-flex; align-items: center;
-  font-size: 14px;
+.wys-mp-input:focus { border-color: #4f46e5; box-shadow: 0 0 0 2.5px rgba(79, 70, 229, 0.16); }
+.wys-mp-input:disabled { background: #f4f4f5; color: #71717a; cursor: wait; }
+.wys-mp-err {
+  padding: 5px 9px; border-radius: 6px; font-size: 11.5px; line-height: 1.45;
+  background: #fef2f2; border: 1px solid rgba(220, 38, 38, 0.32); color: #b91c1c;
+  word-break: break-word;
 }
-.wys-mp-docx-body { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.wys-mp-latex {
-  padding: 3px 7px; border-radius: 5px; background: #ffffff; border: 1px solid #e2e8f0;
-  color: #334155; font-family: "Cascadia Mono", Consolas, monospace; font-size: 11.5px;
-  word-break: break-all;
+.wys-mp-empty { font-size: 11.5px; color: #64748b; }
+.wys-mp-foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+.wys-mp-hint { font-size: 11px; color: #52525b; }
+.wys-mp-acts { display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.block-editor-box.is-docx-math-mode,
+.be-docx-math-editor {
+  padding: 9px 11px; border-radius: 9px;
+  border: 1.5px solid rgba(79, 70, 229, 0.36);
+  background: #f6f8ff; gap: 7px;
+  box-shadow: 0 4px 14px rgba(30, 27, 75, 0.08);
 }
-.wys-mp-empty { font-size: 11px; color: #94a3b8; }
-.wys-mp-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-.wys-mp-hint { font-size: 11px; color: #64748b; }
-.wys-mp-acts { display: inline-flex; align-items: center; gap: 5px; }
+.be-math-tag-pill {
+  padding: 1px 7px; border-radius: 99px;
+  background: #e0e7ff; border: 1px solid rgba(79, 70, 229, 0.28);
+  color: #312e81; font-size: 11px; font-weight: 600; white-space: nowrap;
+}
+.be-math-ta {
+  min-height: 58px; font-size: 12.5px; line-height: 1.55;
+  border-color: #b8c4f4; box-sizing: border-box;
+}
+.be-math-ta:focus { border-color: #4f46e5; box-shadow: 0 0 0 2.5px rgba(79, 70, 229, 0.16); }
+.be-math-ta:disabled { background: #f4f4f5; color: #71717a; cursor: wait; }

@@ -807,7 +807,7 @@
     if ($('mdEditor')) $('mdEditor').readOnly = isDocx;
     if ($('paperHintFoot')) {
       $('paperHintFoot').textContent = isDocx
-        ? '双击任意段落/标题/表格原地改写，单击可选中复制 · 公式/目录/域代码自动保护 · 软保护段双击可解锁 · 改前自动进历史'
+        ? '双击任意段落/标题/表格原地改写，单击可选中复制 · 公式可框内直改 · 目录/域代码自动保护 · 软保护段双击可解锁 · 改前自动进历史'
         : '双击任意段落/公式/表格原地编辑，单击可选中复制 · Ctrl+S 保存 · 改完实时同步原文件';
     }
   }
@@ -975,7 +975,13 @@
     if (prevMode !== mode) {
       captureContainerScroll(prevMode);
       if (prevMode === 'paper') {
-        if (paperEditor) paperEditor.commitActive(false);
+        if (paperEditor) {
+          if (typeof paperEditor.flushActiveCommit === 'function') {
+            paperEditor.flushActiveCommit().catch(() => {});
+          } else {
+            paperEditor.commitActive(false);
+          }
+        }
         if (outlineRail) outlineRail.closeAll();
       } else if (prevMode === 'preview') {
         ++previewRenderSeq;
@@ -1132,8 +1138,12 @@
     conflictForceArmedUntil = 0;
     try {
       if (state.filePath && !isSameFilePath(state.filePath, p)) {
-        if (state.docKind === 'docx' && paperEditor && paperEditor.isEditing()) {
-          paperEditor.commitActive(false);
+        if (state.docKind === 'docx' && paperEditor) {
+          if (typeof paperEditor.flushActiveCommit === 'function') {
+            await paperEditor.flushActiveCommit();
+          } else if (paperEditor.isEditing()) {
+            paperEditor.commitActive(false);
+          }
           await docxPatchChain.catch(() => {});
         } else if (state.dirty) {
           const savedOk = await saveFile({ silent: true, keepEditing: false }).catch(() => false);
@@ -1249,7 +1259,13 @@
     if (!state.filePath) { setMode('welcome'); loadRecentFiles(); return; }
     const prevPath = state.filePath;
     clearTimeout(autoSaveTimer);
-    if (paperEditor && paperEditor.isEditing()) paperEditor.commitActive(false);
+    if (paperEditor) {
+      if (typeof paperEditor.flushActiveCommit === 'function') {
+        await paperEditor.flushActiveCommit();
+      } else if (paperEditor.isEditing()) {
+        paperEditor.commitActive(false);
+      }
+    }
     if (state.docKind === 'docx') {
       await docxPatchChain.catch(() => {});
     } else if (state.dirty) {
@@ -1312,8 +1328,14 @@
   async function saveFile({ silent = false, keepEditing = false, force = false } = {}) {
     if (!state.filePath) { if (!silent) toast('请先打开一个文档文件', true); return false; }
     if (state.docKind === 'docx') {
-      if (paperEditor && paperEditor.isEditing()) paperEditor.commitActive(false);
-      else if (!silent) toast('Word 改动已实时原子写入原 .docx');
+      if (paperEditor && paperEditor.isEditing()) {
+        if (typeof paperEditor.flushActiveCommit === 'function') {
+          await paperEditor.flushActiveCommit();
+        } else {
+          paperEditor.commitActive(false);
+        }
+        await docxPatchChain.catch(() => {});
+      } else if (!silent) toast('Word 改动已实时原子写入原 .docx');
       return true;
     }
     clearTimeout(autoSaveTimer);
@@ -1532,6 +1554,7 @@
           presetId: state.presetId, enforceSpec: state.docxLockSpec,
           forceUnlock: Boolean(req.force),
           ...(req.extraOmmls ? { extraOmmls: req.extraOmmls } : {}),
+          ...(req.ommlXml ? { ommlXml: req.ommlXml } : {}),
         },
       });
       if (mySeq !== fileSessionSeq || !isSameFilePath(targetPath, state.filePath)) return;
@@ -1553,7 +1576,11 @@
         if (outlineRail) outlineRail.refresh();
       }
       updateMeta();
-      const opLabel = req.op === 'delete' ? '已删除该块' : (req.op === 'insert_after' ? '已按当前格式插入新段' : '已无损写回原 .docx');
+      const opLabel = req.op === 'delete'
+        ? '已删除该块'
+        : (req.op === 'insert_after'
+          ? '已按当前格式插入新段'
+          : (req.op === 'update_math' ? '已更新 Word 原生公式' : '已无损写回原 .docx'));
       toast(req._rebased ? '已自动同步 AI 最新修改并无损保存您的本段编辑' : opLabel);
     } catch (err) {
       if (err.status === 409 && mySeq === fileSessionSeq && isSameFilePath(targetPath, state.filePath)) {
@@ -1581,6 +1608,30 @@
             }
           }
           if (matchedBlk) {
+            let rebaseSafe = true;
+            if (req.op === 'update_math') {
+              rebaseSafe = typeof req.origOmmlXml === 'string'
+                && req.origOmmlXml.length > 0
+                && matchedBlk.ommlXml === req.origOmmlXml;
+            } else {
+              const hasExtraOmmls = Boolean(
+                (req.extraOmmls && Object.keys(req.extraOmmls).length > 0)
+                || (!updatedCurrent && req.updateCurrent && req.updateCurrent.extraOmmls
+                  && Object.keys(req.updateCurrent.extraOmmls).length > 0),
+              );
+              if (hasExtraOmmls) {
+                const origSeq = (!updatedCurrent && req.updateCurrent && Array.isArray(req.updateCurrent.origInlineOmmls))
+                  ? req.updateCurrent.origInlineOmmls
+                  : req.origInlineOmmls;
+                const freshSeq = (matchedBlk.inlineMaths || []).map((im) => String((im && im.ommlXml) || ''));
+                rebaseSafe = Array.isArray(origSeq)
+                  && origSeq.length === freshSeq.length
+                  && JSON.stringify(origSeq) === JSON.stringify(freshSeq);
+              }
+            }
+            if (!rebaseSafe) matchedBlk = null;
+          }
+          if (matchedBlk) {
             releasedBusy = true;
             docxPatchBusy = Math.max(0, docxPatchBusy - 1);
             const nextReq = updatedCurrent
@@ -1592,11 +1643,14 @@
           const conflictSource = isPreInsertConflict ? req.updateCurrent : req;
           const draftToRestore = isPreInsertConflict
             ? (typeof req.updateCurrent.text === 'string' ? req.updateCurrent.text : null)
-            : (req.op === 'update' && typeof req.text === 'string' ? req.text : null);
+            : (req.op === 'update' && typeof req.text === 'string'
+              ? req.text
+              : (req.op === 'update_math' && typeof req.latex === 'string' ? req.latex : null));
           const roleToRestore = isPreInsertConflict ? (req.updateCurrent.role || '') : (req.role || '');
           const forceToRestore = isPreInsertConflict ? Boolean(req.updateCurrent.force || req.force) : Boolean(req.force);
           const extraOmmlsToRestore = conflictSource && conflictSource.extraOmmls ? conflictSource.extraOmmls : null;
           const extraMathmlsToRestore = conflictSource && conflictSource.extraMathmls ? conflictSource.extraMathmls : null;
+          const extraLatexsToRestore = conflictSource && conflictSource.extraLatexs ? conflictSource.extraLatexs : null;
           let reopened = false;
           if (paperEditor && fresh.docx) {
             paperEditor.syncFromDocx(fresh.docx, { nextPath: targetPath, preset: getActivePreset(), highlightChanges: true });
@@ -1613,6 +1667,7 @@
                   forceUnlock: forceToRestore,
                   ...(extraOmmlsToRestore ? { extraOmmls: extraOmmlsToRestore } : {}),
                   ...(extraMathmlsToRestore ? { extraMathmls: extraMathmlsToRestore } : {}),
+                  ...(extraLatexsToRestore ? { extraLatexs: extraLatexsToRestore } : {}),
                   conflictBanner: 'AI 刚也修改了当前段落，你刚才编辑的内容已完整保留：再次点「完成」将保留你的版本（AI 版已进历史），或点「取消」改用 AI 版本。',
                 }));
               }
@@ -1652,7 +1707,13 @@
 
   async function applyCurrentSpecToDocx() {
     if (!state.filePath || state.docKind !== 'docx') return;
-    if (paperEditor && paperEditor.isEditing()) paperEditor.commitActive(false);
+    if (paperEditor) {
+      if (typeof paperEditor.flushActiveCommit === 'function') {
+        await paperEditor.flushActiveCommit();
+      } else if (paperEditor.isEditing()) {
+        paperEditor.commitActive(false);
+      }
+    }
     await docxPatchChain.catch(() => {});
     const preset = getActivePreset();
     toast(`正在按「${(preset && preset.name) || '当前规范'}」无损排版全篇 Word…`);
@@ -1748,12 +1809,24 @@
     const targetPath = state.filePath;
     if (state.mode === 'preview') captureContainerScroll('preview');
     state.rendering = true;
-    setMode('preview');
     $('btnModePreview').disabled = true;
-    showSkeleton();
 
     try {
-      if (state.dirty) {
+      if (paperEditor) {
+        if (typeof paperEditor.flushActiveCommit === 'function') {
+          await paperEditor.flushActiveCommit();
+        } else if (paperEditor.isEditing()) {
+          paperEditor.commitActive(false);
+        }
+        if (mySeq !== fileSessionSeq || myRenderSeq !== previewRenderSeq || !isSameFilePath(targetPath, state.filePath)) return;
+        if (state.docKind === 'docx' && paperEditor.isEditing()) return;
+      }
+      setMode('preview');
+      showSkeleton();
+      if (state.docKind === 'docx') {
+        await docxPatchChain.catch(() => {});
+        if (mySeq !== fileSessionSeq || myRenderSeq !== previewRenderSeq || state.mode !== 'preview' || !isSameFilePath(targetPath, state.filePath)) return;
+      } else if (state.dirty) {
         const savedOk = await saveFile({ silent: true, keepEditing: false });
         if (!savedOk || mySeq !== fileSessionSeq || !isSameFilePath(targetPath, state.filePath)) {
           return;
@@ -1883,7 +1956,12 @@
 
   async function doExport(openInWord) {
     if (!state.filePath) return toast('请先打开一个 .md 文件', true);
-    if (state.dirty) {
+    if (state.docKind === 'docx') {
+      if (paperEditor && typeof paperEditor.flushActiveCommit === 'function') {
+        await paperEditor.flushActiveCommit();
+      }
+      await docxPatchChain.catch(() => {});
+    } else if (state.dirty) {
       const savedOk = await saveFile({ silent: true, keepEditing: false });
       if (!savedOk) return;
     }
@@ -2349,7 +2427,14 @@
   function bindEvents() {
     $('btnModePaper').onclick = () => { if (state.filePath) setMode('paper'); else toast('请先选择一个 .md / .tex / .docx 文件'); };
     $('btnModeEdit').onclick = () => { if (state.filePath) setMode('edit'); else toast('请先选择一个 .md / .tex / .docx 文件'); };
-    $('btnModePreview').onclick = () => { if (paperEditor && paperEditor.isEditing()) paperEditor.commitActive(false); renderPreview(false); };
+    $('btnModePreview').onclick = async () => {
+      if (paperEditor) {
+        if (typeof paperEditor.flushActiveCommit === 'function') await paperEditor.flushActiveCommit();
+        else if (paperEditor.isEditing()) paperEditor.commitActive(false);
+      }
+      if (state.docKind === 'docx' && paperEditor && paperEditor.isEditing()) return;
+      renderPreview(false);
+    };
     $('btnForceRender').onclick = () => renderPreview(true);
     $('btnSave').onclick = () => saveFile().catch((e) => toast(e.message, true));
     if ($('btnReviewQueue')) $('btnReviewQueue').onclick = () => {
@@ -2532,8 +2617,15 @@
         }
       } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key === 'Enter') {
         e.preventDefault();
-        if (paperEditor && paperEditor.isEditing()) paperEditor.commitActive(false);
-        renderPreview(false);
+        const goPreview = async () => {
+          if (paperEditor) {
+            if (typeof paperEditor.flushActiveCommit === 'function') await paperEditor.flushActiveCommit();
+            else if (paperEditor.isEditing()) paperEditor.commitActive(false);
+          }
+          if (state.docKind === 'docx' && paperEditor && paperEditor.isEditing()) return;
+          renderPreview(false);
+        };
+        goPreview();
       } else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && state.mode !== 'paper') {
         e.preventDefault();
         renderPreview(false);
@@ -3936,6 +4028,10 @@
         onSaveBookmark: (payload) => saveBookmarkForFile(payload),
         onClearBookmark: (payload) => clearBookmarkForFile(payload && payload.mdPath ? payload.mdPath : state.filePath),
         onDocxPatch: (req) => handleDocxPatch(req),
+        onConvertDocxLatex: ({ latex, display, mathml }) => api('/api/docx/latex-to-omml', {
+          method: 'POST',
+          body: { latex, display: Boolean(display), ...(mathml ? { mathml } : {}) },
+        }),
         onReadOnlyNotice: (msg) => toast(msg || '该 Word 原生对象受保护（只读）'),
         onAcceptProposal: (p, overrideText) => acceptProposal(p, overrideText),
         onRejectProposal: (p, fb, auto) => rejectProposal(p, fb, auto),

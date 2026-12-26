@@ -1981,6 +1981,125 @@ async function testCodexMcpAppsAndPluginBundle(root) {
   console.log('PASS [18] Codex MCP Apps UI resources + script syntax + token redaction + cli-app CSP + TOML & bundle');
 }
 
+async function testDocxFormulaEditingAndLatexToOmml(root) {
+  const py = detectPython();
+  if (!py.ok) {
+    console.log('SKIP [19] Python/lxml unavailable for DOCX formula edit test');
+    return;
+  }
+  const workDir = join(root, 'work_docx_formula_edit');
+  const dataDir = join(root, 'data_docx_formula_edit');
+  mkdirSync(workDir, { recursive: true });
+  mkdirSync(dataDir, { recursive: true });
+  const docxPath = join(workDir, 'formula_edit.docx');
+  const mkPy = [
+    'import sys, zipfile',
+    'W="http://schemas.openxmlformats.org/wordprocessingml/2006/main"; M="http://schemas.openxmlformats.org/officeDocument/2006/math"',
+    'doc = (f\'<?xml version="1.0" encoding="UTF-8"?>\'',
+    ' f\'<w:document xmlns:w="{W}" xmlns:m="{M}"><w:body>\'',
+    ' \'<w:p><w:r><w:t>前置 </w:t></w:r><m:oMath><m:r><m:t>a+b</m:t></m:r></m:oMath><w:r><w:t> 与 </w:t></w:r><m:oMath><m:r><m:t>c+d</m:t></m:r></m:oMath><w:r><w:t> 后置。</w:t></w:r></w:p>\'',
+    ' \'<w:tbl><w:tr><w:tc><w:p><m:oMathPara><m:oMath><m:r><m:t>E=mc^2</m:t></m:r></m:oMath></m:oMathPara></w:p></w:tc><w:tc><w:p><w:r><w:t>(2-9)</w:t></w:r></w:p></w:tc></w:tr></w:tbl>\'',
+    ' \'<w:p><m:oMathPara><m:oMath><m:r><m:t>x=1</m:t></m:r></m:oMath></m:oMathPara></w:p>\'',
+    ' \'<w:p><m:oMathPara><m:oMath><m:r><m:t>a=1</m:t></m:r></m:oMath><m:oMath><m:r><m:t>b=2</m:t></m:r></m:oMath></m:oMathPara></w:p>\'',
+    ' \'</w:body></w:document>\')',
+    'with zipfile.ZipFile(sys.argv[1], "w") as z:',
+    ' z.writestr("[Content_Types].xml", \'<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>\')',
+    ' z.writestr("_rels/.rels", \'<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>\')',
+    ' z.writestr("word/document.xml", doc)',
+  ].join('\n');
+  const mk = spawnSync(py.command, [...py.prefixArgs, '-c', mkPy, docxPath], { encoding: 'utf8', windowsHide: true });
+  assert.equal(mk.status, 0, mk.stderr);
+
+  const srv = await startServer({ port: 0, dataDir, token: 'formula_tok_18', registerRuntime: false });
+  const hdr = { 'X-Sidecar-Token': srv.token, 'Content-Type': 'application/json' };
+  try {
+    const rBad = await fetch(`${srv.url}/api/docx/latex-to-omml`, { method: 'POST', headers: hdr, body: JSON.stringify({ latex: '   ' }) });
+    assert.equal(rBad.status, 400, 'Empty latex must return 400');
+    for (const badLatex of [
+      'x$ \\input{C:/Windows/win.ini} $y',
+      '\\input{foo.tex}',
+      '\\includegraphics{http://127.0.0.1:9/a.png}',
+      'x + y\\',
+      'x + y\\\\\\',
+    ]) {
+      const rEv = await fetch(`${srv.url}/api/docx/latex-to-omml`, {
+        method: 'POST', headers: hdr, body: JSON.stringify({ latex: badLatex, display: false }),
+      });
+      assert.equal(rEv.status, 400, `Breakout/LFI payload must return 400: ${badLatex}`);
+      const jEv = await rEv.json();
+      const errTxt = String(jEv.error || '');
+      assert.equal(jEv.ok, false);
+      assert.ok(!/\[fonts\]|\[extensions\]|win\.ini|c:[\\/]+windows/i.test(errTxt), `Leaked file content or path: ${errTxt}`);
+    }
+    const rMulti = await (await fetch(`${srv.url}/api/docx/latex-to-omml`, {
+      method: 'POST', headers: hdr, body: JSON.stringify({ latex: 'a = 1 \\\\ b = 2', display: true }),
+    })).json();
+    assert.equal(rMulti.ok, true, JSON.stringify(rMulti));
+    assert.ok(rMulti.ommlXml.includes('oMath') && rMulti.mathml.includes('<math'), JSON.stringify(rMulti));
+    const rConv = await (await fetch(`${srv.url}/api/docx/latex-to-omml`, {
+      method: 'POST', headers: hdr, body: JSON.stringify({ latex: '\\frac{\\alpha}{\\beta} + x^2', display: false }),
+    })).json();
+    assert.equal(rConv.ok, true, JSON.stringify(rConv));
+    assert.ok(rConv.ommlXml.includes('oMath') && rConv.mathml.includes('<math'), JSON.stringify(rConv));
+
+    const rOpen = await (await fetch(`${srv.url}/api/file?path=${encodeURIComponent(docxPath)}`, { headers: hdr })).json();
+    const pBlk = rOpen.docx.blocks[0];
+    const eqTbl = rOpen.docx.blocks.find((b) => b.type === 'math' && b.tag === '(2-9)');
+    const eqPara = rOpen.docx.blocks.find((b) => b.type === 'math' && !b.tag);
+    const eqMultiPara = rOpen.docx.blocks[3];
+    assert.ok(eqTbl && eqTbl.editable === false && eqTbl.mathEditable === true, JSON.stringify(eqTbl));
+    assert.ok(eqTbl.mathml.includes('<mrow>') && eqTbl.mathml.includes('</mrow>'), `Missing <mrow> wrap: ${eqTbl.mathml}`);
+    assert.ok(eqPara && eqPara.editable === false && eqPara.mathEditable === true, JSON.stringify(eqPara));
+    assert.ok(
+      eqMultiPara && eqMultiPara.latex.includes('\\begin{aligned}') && eqMultiPara.latex.includes('\\\\') && eqMultiPara.latex.includes('\\end{aligned}'),
+      `Multi-oMath oMathPara must round-trip with aligned env: ${JSON.stringify(eqMultiPara)}`,
+    );
+
+    // In-place override of ⟦公式1⟧ preserves ⟦公式2⟧ ("c+d") untouched!
+    const rInline = await (await fetch(`${srv.url}/api/docx/patch`, {
+      method: 'POST', headers: hdr,
+      body: JSON.stringify({
+        path: docxPath, baseHash: rOpen.contentHash, op: 'update', bodyIndex: pBlk.bodyIndex,
+        text: pBlk.raw, extraOmmls: { '⟦公式1⟧': rConv.ommlXml },
+      }),
+    })).json();
+    assert.equal(rInline.ok, true, JSON.stringify(rInline));
+    assert.equal(rInline.docx.blocks[0].inlineMaths.length, 2);
+    assert.ok(rInline.docx.blocks[0].inlineMaths[0].latex.includes('\\frac'), JSON.stringify(rInline.docx.blocks[0].inlineMaths));
+    assert.ok(rInline.docx.blocks[0].inlineMaths[1].latex.includes('c+d'), JSON.stringify(rInline.docx.blocks[0].inlineMaths));
+
+    // Display equation table surgical update_math preserves right-aligned "(2-9)" tag
+    const rDispConv = await (await fetch(`${srv.url}/api/docx/latex-to-omml`, {
+      method: 'POST', headers: hdr, body: JSON.stringify({ latex: '\\sum_{i=1}^{N} g_i = 1', display: true }),
+    })).json();
+    assert.equal(rDispConv.ok, true, JSON.stringify(rDispConv));
+    const rEqTbl = await (await fetch(`${srv.url}/api/docx/patch`, {
+      method: 'POST', headers: hdr,
+      body: JSON.stringify({ path: docxPath, baseHash: rInline.contentHash, op: 'update_math', bodyIndex: eqTbl.bodyIndex, ommlXml: rDispConv.ommlXml }),
+    })).json();
+    assert.equal(rEqTbl.ok, true, JSON.stringify(rEqTbl));
+    const eqTblAfter = rEqTbl.docx.blocks.find((b) => b.bodyIndex === eqTbl.bodyIndex);
+    assert.ok(eqTblAfter && eqTblAfter.tag === '(2-9)' && eqTblAfter.latex.includes('\\sum'), JSON.stringify(eqTblAfter));
+
+    // Standalone <m:oMathPara> update_math + XXE / blind update rejection
+    const rXxe = await fetch(`${srv.url}/api/docx/patch`, {
+      method: 'POST', headers: hdr,
+      body: JSON.stringify({ path: docxPath, baseHash: rEqTbl.contentHash, op: 'update_math', bodyIndex: eqPara.bodyIndex, ommlXml: '<!DOCTYPE x><m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"/>' }),
+    });
+    assert.ok(rXxe.status >= 400, 'XXE ommlXml must be rejected');
+    const rEqPara = await (await fetch(`${srv.url}/api/docx/patch`, {
+      method: 'POST', headers: hdr,
+      body: JSON.stringify({ path: docxPath, baseHash: rEqTbl.contentHash, op: 'update_math', bodyIndex: eqPara.bodyIndex, ommlXml: rConv.ommlXml }),
+    })).json();
+    assert.equal(rEqPara.ok, true, JSON.stringify(rEqPara));
+    const eqParaAfter = rEqPara.docx.blocks.find((b) => b.bodyIndex === eqPara.bodyIndex);
+    assert.ok(eqParaAfter && eqParaAfter.latex.includes('\\frac'), JSON.stringify(eqParaAfter));
+  } finally {
+    await srv.close();
+  }
+  console.log('PASS [19] DOCX LaTeX->OMML API + in-place ⟦公式k⟧ override + display equation table/para update_math + XXE guard');
+}
+
 async function main() {
   const root = mkdtempSync(join(tmpdir(), 'mdwp-composite-'));
   try {
@@ -2002,6 +2121,7 @@ async function main() {
     await testProgressBookmarkAndDocxOmmlCopyPaste(root);
     await testProposalSupersedeDismissAndClearStale(root);
     await testCodexMcpAppsAndPluginBundle(root);
+    await testDocxFormulaEditingAndLatexToOmml(root);
     console.log('ALL_COMPOSITE_SUITE_PASSED!');
   } finally {
     rmSync(root, { recursive: true, force: true });

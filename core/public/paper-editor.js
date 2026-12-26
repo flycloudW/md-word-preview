@@ -82,7 +82,7 @@
     }
   }
 
-  function renderDocxRichInline(raw, inlineMaths = null, bodyIndex = null, extraMathmls = null) {
+  function renderDocxRichInline(raw, inlineMaths = null, bodyIndex = null, extraMathmls = null, extraLatexs = null) {
     const mathMap = new Map();
     if (Array.isArray(inlineMaths)) {
       inlineMaths.forEach((im, arrIdx) => {
@@ -98,6 +98,12 @@
     if (extraMathmls && typeof extraMathmls === 'object') {
       for (const [tok, mml] of Object.entries(extraMathmls)) {
         if (tok && mml) pastedMap.set(tok, sanitizeDocxMathHtml(mml));
+      }
+    }
+    const pastedLatexMap = new Map();
+    if (extraLatexs && typeof extraLatexs === 'object') {
+      for (const [tok, tex] of Object.entries(extraLatexs)) {
+        if (tok && typeof tex === 'string' && tex.trim()) pastedLatexMap.set(tok, tex.trim());
       }
     }
     const s = String(raw || '');
@@ -146,12 +152,21 @@
         out += escHtml(tok.raw).replace(/\n/g, '<br/>');
       } else if (tok.kind === 'math') {
         const entry = mathMap.get(tok.idx);
-        out += entry
-          ? `<span class="paper-math-inline" data-math-src="${escHtml(entry.mathSrc)}" data-docx-omml-idx="${entry.ommlIdx}"${bodyAttr} title="选中 Ctrl+C 可无损复制原公式源码">${entry.mml}</span>`
-          : escHtml(tok.raw);
+        if (pastedMap.has(tok.raw)) {
+          const editedTex = pastedLatexMap.get(tok.raw);
+          const src = editedTex ? `$${editedTex}$` : (entry ? entry.mathSrc : tok.raw);
+          const idxAttr = entry ? ` data-docx-omml-idx="${entry.ommlIdx}"` : '';
+          out += `<span class="paper-math-inline" data-math-src="${escHtml(src)}"${idxAttr}${bodyAttr} title="已编辑的 Word 原生公式">${pastedMap.get(tok.raw)}</span>`;
+        } else {
+          out += entry
+            ? `<span class="paper-math-inline" data-math-src="${escHtml(entry.mathSrc)}" data-docx-omml-idx="${entry.ommlIdx}"${bodyAttr} title="选中 Ctrl+C 可无损复制原公式源码">${entry.mml}</span>`
+            : escHtml(tok.raw);
+        }
       } else if (tok.kind === 'pasted_math') {
+        const editedTex = pastedLatexMap.get(tok.raw);
+        const src = editedTex ? `$${editedTex}$` : tok.raw;
         out += pastedMap.has(tok.raw)
-          ? `<span class="paper-math-inline" data-math-src="${escHtml(tok.raw)}" title="已粘贴的 Word 原生公式">${pastedMap.get(tok.raw)}</span>`
+          ? `<span class="paper-math-inline" data-math-src="${escHtml(src)}" title="已粘贴的 Word 原生公式">${pastedMap.get(tok.raw)}</span>`
           : escHtml(tok.raw);
       } else if (tok.kind === 'open' && matchedOpen.has(i)) {
         out += DOCX_TAG_OPEN[tok.tag];
@@ -176,16 +191,16 @@
     return caretPos;
   }
 
-  function renderDocxPlain(text, caretPos = -1, inlineMaths = null, bodyIndex = null, extraMathmls = null) {
+  function renderDocxPlain(text, caretPos = -1, inlineMaths = null, bodyIndex = null, extraMathmls = null, extraLatexs = null) {
     const s = String(text || '');
     if (Number.isInteger(caretPos) && caretPos >= 0 && caretPos <= s.length) {
       const safePos = snapDocxCaretPos(s, caretPos);
       let sentinel = '\u0000DOCX_CARET\u0000';
       while (s.includes(sentinel)) sentinel = `\u0000${sentinel.slice(1, -1)}_\u0000`;
-      const rendered = renderDocxRichInline(`${s.slice(0, safePos)}${sentinel}${s.slice(safePos)}`, inlineMaths, bodyIndex, extraMathmls);
+      const rendered = renderDocxRichInline(`${s.slice(0, safePos)}${sentinel}${s.slice(safePos)}`, inlineMaths, bodyIndex, extraMathmls, extraLatexs);
       return rendered.replace(sentinel, () => CARET_HTML);
     }
-    return renderDocxRichInline(s, inlineMaths, bodyIndex, extraMathmls);
+    return renderDocxRichInline(s, inlineMaths, bodyIndex, extraMathmls, extraLatexs);
   }
 
   function renderDocxEscaped(text, caretPos = -1) {
@@ -196,7 +211,7 @@
     return escHtml(s).replace(/\n/g, '<br/>');
   }
 
-  function renderDocxBlockHtml(blk, caretPos = -1, extraMathmls = null) {
+  function renderDocxBlockHtml(blk, caretPos = -1, extraMathmls = null, extraLatexs = null) {
     if (blk.type === 'math' && blk.mathml) {
       const mml = sanitizeDocxMathHtml(blk.mathml);
       const mathSrc = blk.latex ? `$$\n${blk.latex}\n$$` : '';
@@ -225,7 +240,7 @@
       if (!blk.htmlPreview && !blk.hasRich && !hasInlineMaths && !hasExtraMaths && (caretPos < 0 || !DOCX_RICH_HINT_RE.test(String(rawText || '')))) {
         return renderDocxEscaped(rawText, caretPos);
       }
-      return renderDocxPlain(rawText, caretPos, im, bodyIdx, extraMathmls);
+      return renderDocxPlain(rawText, caretPos, im, bodyIdx, extraMathmls, extraLatexs);
     };
     if (blk.type === 'heading') {
       const lvl = Math.max(1, Math.min(4, Number(blk.level) || 2));
@@ -313,8 +328,8 @@
     });
   }
 
-  function renderDocBlockHtml(blk, isTex, caretPos = -1, autoEqNum = 0, isDocx = false, extraMathmls = null) {
-    if (isDocx) return renderDocxBlockHtml(blk, caretPos, extraMathmls);
+  function renderDocBlockHtml(blk, isTex, caretPos = -1, autoEqNum = 0, isDocx = false, extraMathmls = null, extraLatexs = null) {
+    if (isDocx) return renderDocxBlockHtml(blk, caretPos, extraMathmls, extraLatexs);
     if (isTex && window.TexParser) {
       const inlineCaptured = [];
       const wrappedRenderKatex = (tex, displayMode) => {
@@ -1096,6 +1111,17 @@
 
   const MAX_EXTRA_OMMLS_PER_BLOCK = 32;
 
+  function stripUnallocatedPastedMathTokens(text, extraOmmls) {
+    const s = String(text ?? '');
+    if (!s.includes('⟦粘贴公式')) return s;
+    const valid = extraOmmls && typeof extraOmmls === 'object' ? extraOmmls : null;
+    return s.replace(/⟦粘贴公式([1-9]\d*)⟧/g, (tok) => (
+      valid && Object.prototype.hasOwnProperty.call(valid, tok) && typeof valid[tok] === 'string' && valid[tok].trim()
+        ? tok
+        : ''
+    ));
+  }
+
   function resolveDocxPastePayload(e, existingText, block, extraOmmls, extraMathmls, docPath) {
     const cd = e && e.clipboardData;
     if (!cd) return null;
@@ -1207,7 +1233,177 @@
     }
   }
 
-  function buildEditorBox(block, callbacks, { isTex = false, isDocx = false, autoEqNum = 0, forceUnlock = false, extraOmmls = null, extraMathmls = null, docPath = '', clickPoint = null, onCopyFormula = null } = {}) {
+  function buildDocxDisplayMathEditor(block, callbacks, { onConvertDocxLatex = null, onTrackCommit = null } = {}) {
+    const wrap = document.createElement('div');
+    wrap.className = 'block-editor-box is-docx-math-mode be-docx-math-editor';
+    const locLabel = `Word 块 #${(block.bodyIndex ?? block.startLine) + 1}`;
+    const tagPillHtml = block.tag
+      ? `<span class="be-math-tag-pill">编号 ${escHtml(block.tag)}（自动保留）</span>`
+      : '';
+
+    const bar = document.createElement('div');
+    bar.className = 'block-editor-bar';
+    bar.innerHTML = `
+      <span class="block-editor-tag">Word 原生公式 · ${locLabel}</span>
+      ${tagPillHtml}
+      <div class="block-editor-actions">
+        <button type="button" class="be-btn be-primary" data-act="done" title="应用并写回 Word (Ctrl+Enter)">完成</button>
+        <button type="button" class="be-btn be-save" data-act="save" title="应用并保存到原 Word 文件 (Ctrl+S)">保存</button>
+        <button type="button" class="be-btn" data-act="cancel" title="放弃本次修改 (Esc)">取消</button>
+      </div>`;
+    bar.addEventListener('mousedown', (e) => e.preventDefault());
+
+    const origTex = String(block.latex || '').trim();
+    const stage = document.createElement('div');
+    stage.className = 'wys-mp-stage is-display';
+    stage.title = '点击聚焦公式输入框';
+
+    const ta = document.createElement('textarea');
+    ta.className = 'block-editor-ta mono be-math-ta';
+    ta.spellcheck = false;
+    ta.placeholder = '输入独立公式 LaTeX 表达式，例如 \\nabla \\cdot (\\varepsilon \\nabla \\varphi) = 0';
+    ta.value = String(block.latex || '');
+
+    const errEl = document.createElement('div');
+    errEl.className = 'wys-mp-err hidden';
+    errEl.setAttribute('role', 'alert');
+
+    const clearErr = () => { errEl.textContent = ''; errEl.classList.add('hidden'); };
+    const showErr = (msg) => { errEl.textContent = msg; errEl.classList.remove('hidden'); };
+
+    const updateDisplayPreview = () => {
+      const curTex = ta.value.trim();
+      if (!curTex) {
+        stage.innerHTML = '<span class="wys-mp-empty">（请输入独立公式 LaTeX 内容）</span>';
+        return;
+      }
+      if (curTex === origTex && block.mathml) {
+        const mml = sanitizeDocxMathHtml(block.mathml);
+        stage.innerHTML = block.tag
+          ? `<div class="paper-math-row"><span class="paper-math-spacer" aria-hidden="true"></span><div class="paper-math-core">${mml}</div><span class="paper-math-tag">${escHtml(block.tag)}</span></div>`
+          : `<div class="paper-math-core">${mml}</div>`;
+        return;
+      }
+      const rendered = renderKatex(curTex, true);
+      if (block.tag && !rendered.includes('paper-math-row')) {
+        stage.innerHTML = `<div class="paper-math-row"><span class="paper-math-spacer" aria-hidden="true"></span>${rendered}<span class="paper-math-tag">${escHtml(block.tag)}</span></div>`;
+      } else {
+        stage.innerHTML = rendered;
+      }
+    };
+
+    const onInputChanged = () => {
+      clearErr();
+      autoResize(ta);
+      updateDisplayPreview();
+    };
+    stage.addEventListener('mousedown', (e) => e.preventDefault());
+    stage.addEventListener('click', () => { if (!ta.disabled) ta.focus(); });
+    ta.addEventListener('input', onInputChanged);
+
+    const ribbon = (window.PaperPaneWysiwyg && typeof window.PaperPaneWysiwyg.buildMathSymbolRibbon === 'function')
+      ? window.PaperPaneWysiwyg.buildMathSymbolRibbon(ta, onInputChanged, { showMatrix: true })
+      : null;
+
+    const doneBtn = bar.querySelector('[data-act="done"]');
+    const saveBtn = bar.querySelector('[data-act="save"]');
+    let busy = false;
+    let activeSubmitPromise = null;
+    const submitMath = (saveNow = false, forceOverride = false) => {
+      if (busy && activeSubmitPromise) return activeSubmitPromise;
+      if (busy) return Promise.resolve(true);
+      const p = (async () => {
+        const nextTex = ta.value.trim();
+        if (!nextTex) {
+          showErr('独立公式内容不能为空');
+          ta.focus();
+          return false;
+        }
+        const override = Boolean(forceOverride || (callbacks.isConflictOverride && callbacks.isConflictOverride()));
+        if (nextTex === origTex && !override) {
+          callbacks.onCancel();
+          return false;
+        }
+        if (typeof onConvertDocxLatex !== 'function') {
+          showErr('当前环境未连接公式转换服务');
+          ta.focus();
+          return false;
+        }
+        busy = true;
+        if (doneBtn) { doneBtn.disabled = true; doneBtn.textContent = '转换中…'; }
+        if (saveBtn) saveBtn.disabled = true;
+        ta.disabled = true;
+        clearErr();
+        let mmlFallback = '';
+        if (window.temml && typeof window.temml.renderToString === 'function') {
+          try { mmlFallback = window.temml.renderToString(nextTex, { displayMode: true, xml: true, throwOnError: true }); } catch {}
+        }
+        try {
+          const res = await onConvertDocxLatex({ latex: nextTex, display: true, mathml: mmlFallback });
+          if (!wrap.isConnected) return false;
+          if (!res || res.ok === false || !res.ommlXml) {
+            throw new Error((res && res.error) || '公式转换失败');
+          }
+          callbacks.onCommitMath(res.ommlXml, nextTex, saveNow);
+          return true;
+        } catch (err) {
+          if (!wrap.isConnected) return false;
+          busy = false;
+          if (doneBtn) { doneBtn.disabled = false; doneBtn.textContent = '完成'; }
+          if (saveBtn) saveBtn.disabled = false;
+          ta.disabled = false;
+          showErr(`转换失败：${(err && err.message) ? err.message : String(err || '未知错误')}`);
+          ta.focus();
+          return false;
+        } finally {
+          if (activeSubmitPromise === p) activeSubmitPromise = null;
+        }
+      })();
+      if (busy) activeSubmitPromise = p;
+      if (typeof onTrackCommit === 'function') onTrackCommit(p);
+      return p;
+    };
+
+    bar.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-act]');
+      if (!btn) return;
+      if (btn.dataset.act === 'done') submitMath(false);
+      else if (btn.dataset.act === 'save') submitMath(true);
+      else if (btn.dataset.act === 'cancel') callbacks.onCancel();
+    });
+    ta.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key === 'Enter') {
+        e.preventDefault(); e.stopPropagation(); submitMath(false);
+      } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 's') {
+        e.preventDefault(); e.stopPropagation(); submitMath(true);
+      } else if (e.key === 'Escape') {
+        e.preventDefault(); e.stopPropagation(); callbacks.onCancel();
+      }
+    });
+
+    wrap.append(bar, stage);
+    if (ribbon) wrap.appendChild(ribbon);
+    wrap.append(ta, errEl);
+    updateDisplayPreview();
+    requestAnimationFrame(() => {
+      if (!wrap.isConnected) return;
+      autoResize(ta);
+      if (document.activeElement !== ta && !ta.disabled) ta.focus();
+    });
+    return {
+      wrap, ta, getRole: () => '', roleSel: null,
+      updateLivePreview: updateDisplayPreview,
+      syncFromExternalDraft: onInputChanged,
+      customCommit: submitMath,
+      autoFocusSync: true,
+    };
+  }
+
+  function buildEditorBox(block, callbacks, { isTex = false, isDocx = false, autoEqNum = 0, forceUnlock = false, extraOmmls = null, extraMathmls = null, extraLatexs = null, docPath = '', clickPoint = null, onCopyFormula = null, onConvertDocxLatex = null, onTrackCommit = null } = {}) {
+    if (isDocx && block.type === 'math' && block.mathEditable === true) {
+      return buildDocxDisplayMathEditor(block, callbacks, { onConvertDocxLatex, onTrackCommit });
+    }
     const wrap = document.createElement('div');
     wrap.className = 'block-editor-box';
 
@@ -1234,6 +1430,9 @@
       && typeof window.PaperPaneWysiwyg.analyzeBlockForWysiwyg === 'function'
       && window.PaperPaneWysiwyg.analyzeBlockForWysiwyg(block, { isDocx, isTex }),
     );
+    const docxMathBtnHtml = canWysiwyg
+      ? '<button type="button" class="be-fmt-btn" data-fmt="math" title="插入 Word 原生行内公式">∑</button>'
+      : '';
     const fmtGroupHtml = isRichTextBlock
       ? (isDocx
         ? `<span class="be-fmt-group" role="group" aria-label="段落快捷格式">
@@ -1241,6 +1440,7 @@
             <button type="button" class="be-fmt-btn" data-fmt="italic" title="斜体 (Ctrl+I)"><i>I</i></button>
             <button type="button" class="be-fmt-btn" data-fmt="sup" title="上标 (&lt;sup&gt;)">x<sup>2</sup></button>
             <button type="button" class="be-fmt-btn" data-fmt="sub" title="下标 (&lt;sub&gt;)">x<sub>2</sub></button>
+            ${docxMathBtnHtml}
           </span>`
         : `<span class="be-fmt-group" role="group" aria-label="段落快捷格式">
             <button type="button" class="be-fmt-btn" data-fmt="bold" title="加粗 (Ctrl+B)"><b>B</b></button>
@@ -1285,6 +1485,7 @@
 
     const liveExtraOmmls = extraOmmls || {};
     const liveExtraMathmls = extraMathmls || {};
+    const liveExtraLatexs = extraLatexs || {};
 
     let tableVisualWrap = null;
     let tableErrEl = null;
@@ -1318,7 +1519,7 @@
       const posHint = pos >= 0
         ? (block.type === 'math' ? ` · 光标在第 ${lineNo} 行` : ` · 光标位置已蓝线标出`)
         : '';
-      livePreview.innerHTML = `<div class="live-preview-label">实时排版预览${posHint}</div>${renderDocBlockHtml(fake, isTex, pos, autoEqNum, isDocx, liveExtraMathmls)}`;
+      livePreview.innerHTML = `<div class="live-preview-label">实时排版预览${posHint}</div>${renderDocBlockHtml(fake, isTex, pos, autoEqNum, isDocx, liveExtraMathmls, liveExtraLatexs)}`;
     }
 
     const triggerInputRefresh = () => {
@@ -1346,6 +1547,25 @@
       }
       const wrapOpts = { isDocx, isTex, blockType: block.type };
       if (isDocx) {
+        if (kind === 'math') {
+          if (wysCtrl && wysCtrl.syncFromRaw(ta.value, getRole())) {
+            clearTableErr();
+            wysiwygActive = true;
+            wrap.classList.add('is-wysiwyg-mode');
+            ta.classList.add('hidden');
+            livePreview.classList.add('hidden');
+            wysCtrl.el.classList.remove('hidden');
+            const modeBtn = bar.querySelector('[data-act="toggle-wysiwyg-mode"]');
+            if (modeBtn) modeBtn.textContent = '源码';
+            wysCtrl.focus();
+            wysCtrl.applyFormat('math');
+          } else if (wysErrEl) {
+            wysErrEl.textContent = '当前源码含未闭合标签或不受支持的 HTML，请先修正后再插入 Word 原生公式。';
+            wysErrEl.classList.remove('hidden');
+            ta.focus();
+          }
+          return;
+        }
         if (kind === 'bold') applyInlineWrap(ta, '<b>', '</b>', '加粗文字', wrapOpts);
         else if (kind === 'italic') applyInlineWrap(ta, '<i>', '</i>', '斜体文字', wrapOpts);
         else if (kind === 'sup') applyInlineWrap(ta, '<sup>', '</sup>', '2', wrapOpts);
@@ -1514,7 +1734,26 @@
         inlineMaths: block.inlineMaths || null,
         extraOmmls: liveExtraOmmls,
         extraMathmls: liveExtraMathmls,
+        extraLatexs: liveExtraLatexs,
         bodyIndex: block.bodyIndex ?? -1,
+        onConvertDocxLatex,
+        onAllocDocxMathToken: isDocx ? () => {
+          if (Object.keys(liveExtraOmmls).length >= MAX_EXTRA_OMMLS_PER_BLOCK) {
+            if (wysErrEl) {
+              wysErrEl.textContent = '单段最多支持同时修改/插入 32 个公式，请先点击「完成」保存后再继续';
+              wysErrEl.classList.remove('hidden');
+            }
+            return '';
+          }
+          return allocPastedMathToken(liveExtraOmmls, {}, ta.value);
+        } : null,
+        onError: (msg) => {
+          if (wysErrEl && msg) {
+            wysErrEl.textContent = msg;
+            wysErrEl.classList.remove('hidden');
+          }
+        },
+        onTrackCommit,
         onSyncToTextarea: (nextRaw) => {
           ta.value = nextRaw;
           if (callbacks.onLiveInput) callbacks.onLiveInput(ta.value);
@@ -1584,6 +1823,25 @@
         e.preventDefault(); e.stopPropagation(); callbacks.onCancel();
       }
     });
+
+    let committingBar = false;
+    const runBarCommit = (actionFn) => {
+      if (wysiwygActive && wysCtrl && typeof wysCtrl.flushPopBeforeCommit === 'function'
+          && ((typeof wysCtrl.isPopOpen === 'function' && wysCtrl.isPopOpen())
+            || (typeof wysCtrl.isPopCommitting === 'function' && wysCtrl.isPopCommitting()))) {
+        if (committingBar) return;
+        committingBar = true;
+        const p = Promise.resolve(wysCtrl.flushPopBeforeCommit()).then((ok) => {
+          if (!ok || !wrap.isConnected) return;
+          actionFn();
+        }).finally(() => {
+          committingBar = false;
+        });
+        if (typeof onTrackCommit === 'function') onTrackCommit(p);
+        return;
+      }
+      actionFn();
+    };
 
     let deleteArmed = false;
     let deleteArmTimer = null;
@@ -1670,10 +1928,10 @@
           btn.textContent = '源码';
           wysCtrl.focus();
         }
-      } else if (act === 'done') callbacks.onCommit(ta.value, false, getRole());
-      else if (act === 'save') callbacks.onCommit(ta.value, true, getRole());
+      } else if (act === 'done') runBarCommit(() => callbacks.onCommit(ta.value, false, getRole()));
+      else if (act === 'save') runBarCommit(() => callbacks.onCommit(ta.value, true, getRole()));
       else if (act === 'cancel') callbacks.onCancel();
-      else if (act === 'insert') callbacks.onInsertAfter(ta.value, getRole());
+      else if (act === 'insert') runBarCommit(() => callbacks.onInsertAfter(ta.value, getRole()));
       else if (act === 'delete') {
         if (!deleteArmed) {
           deleteArmed = true;
@@ -1720,11 +1978,16 @@
       updateLivePreview();
     };
 
+    const mathRibbonEl = (!isDocx && block.type === 'math' && window.PaperPaneWysiwyg && typeof window.PaperPaneWysiwyg.buildMathSymbolRibbon === 'function')
+      ? window.PaperPaneWysiwyg.buildMathSymbolRibbon(ta, triggerInputRefresh, { showMatrix: true })
+      : null;
+
     wrap.appendChild(bar);
     if (tableErrEl) wrap.appendChild(tableErrEl);
     if (wysErrEl) wrap.appendChild(wysErrEl);
     if (tableVisualWrap) wrap.appendChild(tableVisualWrap);
     if (wysCtrl) wrap.appendChild(wysCtrl.el);
+    if (mathRibbonEl) wrap.appendChild(mathRibbonEl);
     wrap.appendChild(ta);
     wrap.appendChild(livePreview);
     requestAnimationFrame(() => {
@@ -1738,7 +2001,7 @@
         ta.focus();
       }
     });
-    return { wrap, ta, getRole, roleSel, updateLivePreview, syncFromExternalDraft };
+    return { wrap, ta, getRole, roleSel, updateLivePreview, syncFromExternalDraft, wysCtrl };
   }
 
   const FIG_STATUS_META = {
@@ -1891,7 +2154,7 @@
       onTextChange, onLiveInput, onSaveRequest, onSaveFigureTag, onSaveBlockTag, onCopyPrompt,
       onCopyFormula,
       onSaveBookmark, onClearBookmark,
-      onDocxPatch, onReadOnlyNotice,
+      onDocxPatch, onConvertDocxLatex, onReadOnlyNotice,
       onAcceptProposal, onRejectProposal, onDismissProposal, onDiscussProposal, onOpenReviewDrawer,
       onStepProposal, onDispatchItem, onDispatchAll,
     } = opts;
@@ -1911,11 +2174,15 @@
     let activeGetRole = null;
     let activeUpdateLivePreview = null;
     let activeSyncFromDraft = null;
+    let activeCustomCommit = null;
+    let activeWysCtrl = null;
+    let pendingCommitPromise = null;
     let activeForceUnlock = false;
     let activeConflictOverride = false;
     let activeConflictBanner = '';
     let activeExtraOmmls = {};
     let activeExtraMathmls = {};
+    let activeExtraLatexs = {};
     let softUnlockIdx = -1;
     let pageTops = [0];
     let totalPages = 1;
@@ -2068,6 +2335,7 @@
 
     function isHardLockedDocxBlock(blk) {
       if (docKind !== 'docx' || !blk) return false;
+      if (blk.type === 'math' && blk.mathEditable === true) return false;
       if (blk.hardLocked === true) return true;
       if (blk.type === 'math' || blk.type === 'image' || blk.type === 'protected') return true;
       if (blk.softLocked === true && !blk.editable) return false;
@@ -2076,6 +2344,7 @@
 
     function isSoftLockedDocxBlock(blk) {
       if (docKind !== 'docx' || !blk) return false;
+      if (blk.type === 'math' && blk.mathEditable === true) return false;
       if (isHardLockedDocxBlock(blk)) return false;
       return blk.softLocked === true && !blk.editable;
     }
@@ -2424,6 +2693,7 @@
     function collectUsedExtraAssets(text) {
       const extraOmmls = {};
       const extraMathmls = {};
+      const extraLatexs = {};
       const s = String(text || '');
       for (const [tok, xml] of Object.entries(activeExtraOmmls)) {
         if (tok && typeof xml === 'string' && xml.trim() && s.includes(tok)) {
@@ -2431,12 +2701,27 @@
           if (typeof activeExtraMathmls[tok] === 'string' && activeExtraMathmls[tok]) {
             extraMathmls[tok] = activeExtraMathmls[tok];
           }
+          if (typeof activeExtraLatexs[tok] === 'string' && activeExtraLatexs[tok]) {
+            extraLatexs[tok] = activeExtraLatexs[tok];
+          }
         }
       }
       return {
         extraOmmls: Object.keys(extraOmmls).length ? extraOmmls : null,
         extraMathmls: Object.keys(extraMathmls).length ? extraMathmls : null,
+        extraLatexs: Object.keys(extraLatexs).length ? extraLatexs : null,
       };
+    }
+
+    function trackPendingCommit(promise) {
+      if (!promise || typeof promise.then !== 'function') return null;
+      const prev = pendingCommitPromise;
+      const wrapped = Promise.resolve(prev).catch(() => {}).then(() => promise);
+      const tracked = wrapped.finally(() => {
+        if (pendingCommitPromise === tracked) pendingCommitPromise = null;
+      });
+      pendingCommitPromise = tracked;
+      return tracked;
     }
 
     function clearActiveEditorState() {
@@ -2447,11 +2732,14 @@
       activeGetRole = null;
       activeUpdateLivePreview = null;
       activeSyncFromDraft = null;
+      activeCustomCommit = null;
+      activeWysCtrl = null;
       activeForceUnlock = false;
       activeConflictOverride = false;
       activeConflictBanner = '';
       activeExtraOmmls = {};
       activeExtraMathmls = {};
+      activeExtraLatexs = {};
     }
 
     function applyNewText(nextText, { saveNow = false, reopenIdx = -1, skipAutoSave = false } = {}) {
@@ -2476,6 +2764,10 @@
         origRaw: blk.raw ?? '',
         origRole: blk.role || '',
         origType: blk.type || '',
+        origOmmlXml: typeof blk.ommlXml === 'string' ? blk.ommlXml : '',
+        origInlineOmmls: Array.isArray(blk.inlineMaths)
+          ? blk.inlineMaths.map((im) => String((im && im.ommlXml) || ''))
+          : null,
         prevRaw: (idx > 0 && blocks[idx - 1] && typeof blocks[idx - 1].raw === 'string') ? blocks[idx - 1].raw : null,
         nextRaw: (idx + 1 < blocks.length && blocks[idx + 1] && typeof blocks[idx + 1].raw === 'string') ? blocks[idx + 1].raw : null,
       };
@@ -2483,6 +2775,32 @@
 
     function commitActive(saveNow = false, { skipAutoSave = false, forceOverwrite = false, reopenOverride = false } = {}) {
       if (activeIdx < 0 || !activeTa || !blocks[activeIdx]) return false;
+      if (typeof activeCustomCommit === 'function') {
+        const forceOverride = Boolean(activeConflictOverride || forceOverwrite || reopenOverride);
+        const p = Promise.resolve(activeCustomCommit(saveNow, forceOverride));
+        trackPendingCommit(p);
+        return true;
+      }
+      if (activeWysCtrl && typeof activeWysCtrl.flushPopBeforeCommit === 'function') {
+        const popOpen = Boolean(
+          (typeof activeWysCtrl.isPopOpen === 'function' && activeWysCtrl.isPopOpen())
+          || (typeof activeWysCtrl.isPopCommitting === 'function' && activeWysCtrl.isPopCommitting()),
+        );
+        if (popOpen) {
+          if (docKind === 'docx') {
+            const idxRef = activeIdx;
+            const wrapRef = activeWrap;
+            const ctrlRef = activeWysCtrl;
+            const p = Promise.resolve(ctrlRef.flushPopBeforeCommit()).then((ok) => {
+              if (!ok || activeIdx !== idxRef || activeWrap !== wrapRef) return false;
+              return commitActive(saveNow, { skipAutoSave, forceOverwrite, reopenOverride });
+            });
+            trackPendingCommit(p);
+            return true;
+          }
+          activeWysCtrl.flushPopBeforeCommit();
+        }
+      }
       const idx = activeIdx;
       const blk = blocks[idx];
       const val = activeTa.value;
@@ -2491,20 +2809,22 @@
       const conflictOverride = Boolean(activeConflictOverride || forceOverwrite || reopenOverride);
       if (docKind === 'docx') {
         const usedExtra = collectUsedExtraAssets(val);
+        const safeVal = stripUnallocatedPastedMathTokens(val, usedExtra.extraOmmls);
         const anchorMeta = buildDocxAnchorMeta(idx, blk);
         clearActiveEditorState();
-        const changed = val !== blk.raw || (role && role !== blk.role) || conflictOverride;
+        const changed = safeVal !== blk.raw || (role && role !== blk.role) || Boolean(usedExtra.extraOmmls) || conflictOverride;
         renderAll();
         if (changed && onDocxPatch) {
-          const op = !val.trim() ? 'delete' : 'update';
+          const op = !safeVal.trim() ? 'delete' : 'update';
           onDocxPatch({
             op,
             bodyIndex: blk.bodyIndex,
-            text: val,
+            text: safeVal,
             role,
             ...anchorMeta,
             ...(usedExtra.extraOmmls ? { extraOmmls: usedExtra.extraOmmls } : {}),
             ...(usedExtra.extraMathmls ? { extraMathmls: usedExtra.extraMathmls } : {}),
+            ...(usedExtra.extraLatexs ? { extraLatexs: usedExtra.extraLatexs } : {}),
             ...(force ? { force: true } : {}),
           });
         }
@@ -2522,7 +2842,10 @@
 
     function openBlockEditor(idx, { forceUnlock = false, clickPoint = null } = {}) {
       if (activeIdx === idx) return;
-      if (activeIdx >= 0) commitActive(false);
+      if (activeIdx >= 0) {
+        commitActive(false);
+        if (activeIdx >= 0) return;
+      }
       const blk = blocks[idx];
       if (!blk) return;
       if (docKind === 'docx') {
@@ -2546,12 +2869,30 @@
       activeConflictBanner = '';
       activeExtraOmmls = {};
       activeExtraMathmls = {};
+      activeExtraLatexs = {};
       node.classList.add('editing');
       node.removeAttribute('title');
       node.innerHTML = '';
       const isTex = isTexPath(filePath);
       const isDocx = docKind === 'docx';
-      const { wrap, ta, getRole, roleSel, updateLivePreview, syncFromExternalDraft } = buildEditorBox(blk, {
+      const {
+        wrap, ta, getRole, roleSel, updateLivePreview, syncFromExternalDraft, customCommit, autoFocusSync, wysCtrl,
+      } = buildEditorBox(blk, {
+        isConflictOverride: () => activeConflictOverride,
+        onCommitMath: (ommlXml, latex) => {
+          const anchorMeta = buildDocxAnchorMeta(idx, blk);
+          clearActiveEditorState();
+          renderAll();
+          if (onDocxPatch) {
+            onDocxPatch({
+              op: 'update_math',
+              bodyIndex: blk.bodyIndex,
+              ommlXml,
+              latex,
+              ...anchorMeta,
+            });
+          }
+        },
         onLiveInput: () => {
           if (!isDocx && onLiveInput) onLiveInput(getLiveContent());
         },
@@ -2562,20 +2903,22 @@
           );
           if (isDocx) {
             const usedExtra = collectUsedExtraAssets(val);
+            const safeVal = stripUnallocatedPastedMathTokens(val, usedExtra.extraOmmls);
             const anchorMeta = buildDocxAnchorMeta(idx, blk);
             clearActiveEditorState();
-            const changed = val !== blk.raw || (role && role !== blk.role) || conflictOverride;
+            const changed = safeVal !== blk.raw || (role && role !== blk.role) || Boolean(usedExtra.extraOmmls) || conflictOverride;
             renderAll();
             if (changed && onDocxPatch) {
-              const op = !val.trim() ? 'delete' : 'update';
+              const op = !safeVal.trim() ? 'delete' : 'update';
               onDocxPatch({
                 op,
                 bodyIndex: blk.bodyIndex,
-                text: val,
+                text: safeVal,
                 role,
                 ...anchorMeta,
                 ...(usedExtra.extraOmmls ? { extraOmmls: usedExtra.extraOmmls } : {}),
                 ...(usedExtra.extraMathmls ? { extraMathmls: usedExtra.extraMathmls } : {}),
+                ...(usedExtra.extraLatexs ? { extraLatexs: usedExtra.extraLatexs } : {}),
                 ...(force ? { force: true } : {}),
               });
             }
@@ -2600,22 +2943,24 @@
           const conflictOverride = activeConflictOverride;
           if (isDocx) {
             const usedExtra = collectUsedExtraAssets(val);
+            const safeVal = stripUnallocatedPastedMathTokens(val, usedExtra.extraOmmls);
             const anchorMeta = buildDocxAnchorMeta(idx, blk);
             clearActiveEditorState();
             renderAll();
             if (onDocxPatch) {
-              const changed = val !== blk.raw || (role && role !== blk.role) || conflictOverride;
+              const changed = safeVal !== blk.raw || (role && role !== blk.role) || Boolean(usedExtra.extraOmmls) || conflictOverride;
               onDocxPatch({
                 op: 'insert_after',
                 bodyIndex: blk.bodyIndex,
                 text: '在此输入新段落…',
                 ...anchorMeta,
                 updateCurrent: changed ? {
-                  text: val,
+                  text: safeVal,
                   role,
                   ...anchorMeta,
                   ...(usedExtra.extraOmmls ? { extraOmmls: usedExtra.extraOmmls } : {}),
                   ...(usedExtra.extraMathmls ? { extraMathmls: usedExtra.extraMathmls } : {}),
+                  ...(usedExtra.extraLatexs ? { extraLatexs: usedExtra.extraLatexs } : {}),
                   ...(force ? { force: true } : {}),
                 } : null,
                 reopenNext: true,
@@ -2658,9 +3003,12 @@
         forceUnlock: activeForceUnlock,
         extraOmmls: activeExtraOmmls,
         extraMathmls: activeExtraMathmls,
+        extraLatexs: activeExtraLatexs,
         docPath: filePath,
         clickPoint,
         onCopyFormula,
+        onConvertDocxLatex,
+        onTrackCommit: trackPendingCommit,
       });
       activeTa = ta;
       activeWrap = wrap;
@@ -2668,7 +3016,13 @@
       activeGetRole = getRole;
       activeUpdateLivePreview = updateLivePreview;
       activeSyncFromDraft = syncFromExternalDraft;
+      activeCustomCommit = customCommit || null;
+      activeWysCtrl = wysCtrl || null;
       node.appendChild(wrap);
+      if (autoFocusSync && ta) {
+        autoResize(ta);
+        ta.focus();
+      }
     }
 
     function getActiveEditSnapshot() {
@@ -2732,6 +3086,7 @@
       const selEnd = extra.selEnd !== undefined ? extra.selEnd : (obj.selEnd ?? null);
       const restoreExtraOmmls = extra.extraOmmls !== undefined ? extra.extraOmmls : obj.extraOmmls;
       const restoreExtraMathmls = extra.extraMathmls !== undefined ? extra.extraMathmls : obj.extraMathmls;
+      const restoreExtraLatexs = extra.extraLatexs !== undefined ? extra.extraLatexs : obj.extraLatexs;
 
       let targetIdx = -1;
       if (docKind === 'docx') {
@@ -2774,6 +3129,11 @@
       if (restoreExtraMathmls && typeof restoreExtraMathmls === 'object') {
         for (const [k, v] of Object.entries(restoreExtraMathmls)) {
           if (k && typeof v === 'string' && v) activeExtraMathmls[k] = v;
+        }
+      }
+      if (restoreExtraLatexs && typeof restoreExtraLatexs === 'object') {
+        for (const [k, v] of Object.entries(restoreExtraLatexs)) {
+          if (k && typeof v === 'string' && v) activeExtraLatexs[k] = v;
         }
       }
       const ta = activeTa;
@@ -3655,7 +4015,9 @@
           const { src } = parseDocImageMeta(blk.raw, isTex, blk);
           if (src) el.dataset.figRel = normRelKey(src);
         }
-        if (editable) {
+        if (isDocx && blk.type === 'math' && blk.mathEditable === true) {
+          el.title = '双击在框内编辑 Word 原生公式';
+        } else if (editable) {
           el.title = '双击编辑，单击可选中复制文字';
         } else if (softLocked) {
           el.title = blk.lockReason || blk.protectedReason || '此段含超链接或特殊内联，双击可确认解锁编辑';
@@ -4226,6 +4588,15 @@
       getLiveContent,
       isEditing() { return activeIdx >= 0; },
       commitActive,
+      async flushActiveCommit() {
+        commitActive(false);
+        let guard = 0;
+        while (pendingCommitPromise && guard < 8) {
+          guard++;
+          const p = pendingCommitPromise;
+          try { await p; } catch {}
+        }
+      },
       undo() {
         if (activeIdx >= 0 || !undoStack.length) return false;
         const prev = undoStack.pop();

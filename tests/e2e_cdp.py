@@ -1240,7 +1240,7 @@ def verify_table_editor_and_fmt_bar(cdp, work_dir: Path, base_url: str):
     }})()""")
     wait_for(cdp, "document.getElementById('fileNameLabel').textContent === 'table_fmt_sample.docx' && document.querySelectorAll('.paper-block').length >= 2")
     cdp.eval("document.querySelector('.paper-block.paper-type-paragraph').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))")
-    wait_for(cdp, "Boolean(document.querySelector('[data-act=\"toggle-wysiwyg-mode\"]')) && Boolean(document.querySelector('.be-fmt-btn[data-fmt=\"sup\"]')) && !document.querySelector('.be-fmt-btn[data-fmt=\"math\"]')")
+    wait_for(cdp, "Boolean(document.querySelector('[data-act=\"toggle-wysiwyg-mode\"]')) && Boolean(document.querySelector('.be-fmt-btn[data-fmt=\"sup\"]')) && Boolean(document.querySelector('.be-fmt-btn[data-fmt=\"math\"]'))")
     cdp.eval("document.querySelector('[data-act=\"toggle-wysiwyg-mode\"]').click()")
     wait_for(cdp, "!document.querySelector('.block-editor-ta').classList.contains('hidden')")
     cdp.eval("""(() => {
@@ -1488,46 +1488,71 @@ def verify_wysiwyg_and_bookmark_layout(cdp, work_dir):
     wait_for(cdp, "!document.querySelector('.block-editor-box') && document.getElementById('dirtyDot').classList.contains('hidden')")
     assert md_f.read_text(encoding="utf-8").startswith("# 所见即所得直改标题"), md_f.read_text(encoding="utf-8")
 
-    # 4. .docx WYSIWYG protects ⟦公式1⟧ as rendered MathML chip & keeps placeholder intact after bold + sup
+    # 4. .docx Word-style formula box: inline OMML edit + ribbon + insert new inline math + display equation table edit
     docx_w = work_dir / "wysiwyg_docx.docx"
     W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
     M = "http://schemas.openxmlformats.org/officeDocument/2006/math"
     with zipfile.ZipFile(docx_w, "w") as z:
         z.writestr("[Content_Types].xml", '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>')
         z.writestr("_rels/.rels", '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>')
-        z.writestr("word/document.xml", f'<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{W}" xmlns:m="{M}"><w:body><w:p><w:r><w:t>关键参数 </w:t></w:r><m:oMath><m:r><m:t>y=2x</m:t></m:r></m:oMath><w:r><w:t> 实测有效。</w:t></w:r></w:p></w:body></w:document>')
+        z.writestr("word/document.xml", f'<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{W}" xmlns:m="{M}"><w:body><w:p><w:r><w:t>关键参数 </w:t></w:r><m:oMath><m:r><m:t>y=2x</m:t></m:r></m:oMath><w:r><w:t> 与 </w:t></w:r><m:oMath><m:r><m:t>z=3</m:t></m:r></m:oMath><w:r><w:t> 实测有效。</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><m:oMathPara><m:oMath><m:r><m:t>E=mc^2</m:t></m:r></m:oMath></m:oMathPara></w:p></w:tc><w:tc><w:p><w:r><w:t>(2-9)</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>')
     cdp.eval(f"""(() => {{
       const bar = document.getElementById('pathInputBar');
       if (bar.classList.contains('hidden')) document.getElementById('btnTogglePathEdit').click();
       document.getElementById('filePathInput').value = {json.dumps(str(docx_w))};
       document.getElementById('btnOpenPath').click();
     }})()""")
-    wait_for(cdp, "document.getElementById('fileNameLabel').textContent === 'wysiwyg_docx.docx' && document.querySelectorAll('.paper-block').length >= 1")
+    wait_for(cdp, "document.getElementById('fileNameLabel').textContent === 'wysiwyg_docx.docx' && document.querySelectorAll('.paper-block').length >= 2")
     cdp.eval("document.querySelector('.paper-block.paper-type-paragraph').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))")
-    wait_for(cdp, "Boolean(document.querySelector('.be-wysiwyg-surface .wys-docx-math-chip math'))")
+    wait_for(cdp, "document.querySelectorAll('.be-wysiwyg-surface .wys-docx-math-chip math').length === 2")
     cdp.eval("document.querySelector('.be-wysiwyg-surface .wys-docx-math-chip').click()")
-    wait_for(cdp, "Boolean(document.querySelector('.wys-math-pop:not(.hidden)')) && document.querySelector('.wys-math-pop').textContent.includes('⟦公式1⟧')")
-    cdp.eval("document.querySelector('.wys-math-pop .wys-mp-close').click()")
-    wait_for(cdp, "document.querySelector('.wys-math-pop').classList.contains('hidden')")
+    wait_for(cdp, "Boolean(document.querySelector('.wys-math-pop:not(.hidden) .wys-mp-input')) && Boolean(document.querySelector('.wys-math-pop .wys-mp-ribbon')) && document.activeElement === document.querySelector('.wys-math-pop .wys-mp-input')")
+    cdp.eval("document.querySelector('.wys-math-pop .wys-mp-sym-more')?.click()")
+    time.sleep(0.18)
+    cdp.shot(SHOT_DIR / "18_docx_inline_formula_box.png")
     cdp.eval("""(() => {
-      const surf = document.querySelector('.be-wysiwyg-surface');
-      const w = document.createTreeWalker(surf, NodeFilter.SHOW_TEXT);
-      let n;
-      while ((n = w.nextNode())) {
-        const idx = n.nodeValue.indexOf('实测有效');
-        if (idx >= 0) {
-          const r = document.createRange();
-          r.setStart(n, idx); r.setEnd(n, idx + 4);
-          const sel = window.getSelection();
-          sel.removeAllRanges(); sel.addRange(r);
-          break;
-        }
-      }
-      document.querySelector('.be-fmt-btn[data-fmt="bold"]').click();
+      const inp = document.querySelector('.wys-math-pop .wys-mp-input');
+      inp.value = '\\\\frac{\\\\alpha}{\\\\beta} + x^2';
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('.wys-math-pop .wys-mp-acts .be-primary').click();
     })()""")
-    wait_for(cdp, "document.querySelector('.block-editor-ta').value.includes('⟦公式1⟧') && document.querySelector('.block-editor-ta').value.includes('<b>实测有效</b>')")
+    wait_for(cdp, "document.querySelector('.wys-math-pop').classList.contains('hidden') && Boolean(document.querySelector('.be-wysiwyg-surface .wys-docx-math-chip mfrac'))")
+    # Save WITHOUT changing surrounding text (val === blk.raw!) -> must persist updated OMML while keeping ⟦公式2⟧ intact
     cdp.eval("document.querySelector('.block-editor-bar [data-act=\"done\"]').click()")
-    wait_for(cdp, "!document.querySelector('.block-editor-box') && document.querySelector('.paper-block strong, .paper-block b')?.textContent === '实测有效'")
+    wait_for(cdp, "!document.querySelector('.block-editor-box') && Boolean(document.querySelector('.paper-block.paper-type-paragraph mfrac'))")
+    with zipfile.ZipFile(docx_w, "r") as z:
+        dxml = z.read("word/document.xml").decode("utf-8")
+        assert "<m:f>" in dxml and "z=3" in dxml, f"Expected updated <m:f> and intact z=3 in docx: {dxml[:400]}"
+    # Insert brand-new inline OMML formula via ∑ and click 「完成」 directly while popover is open (auto-flush, zero stray token!)
+    cdp.eval("document.querySelector('.paper-block.paper-type-paragraph').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))")
+    wait_for(cdp, "Boolean(document.querySelector('.be-fmt-btn[data-fmt=\"math\"]'))")
+    cdp.eval("document.querySelector('.be-fmt-btn[data-fmt=\"math\"]').click()")
+    wait_for(cdp, "Boolean(document.querySelector('.wys-math-pop:not(.hidden) .wys-mp-input'))")
+    cdp.eval("""(() => {
+      const inp = document.querySelector('.wys-math-pop .wys-mp-input');
+      inp.value = 'g(r) \\\\in [0,1]';
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('.block-editor-bar [data-act="done"]').click();
+    })()""")
+    wait_for(cdp, "!document.querySelector('.block-editor-box') && document.querySelectorAll('.paper-block.paper-type-paragraph .paper-math-inline math').length === 3")
+    with zipfile.ZipFile(docx_w, "r") as z:
+        dxml_ins = z.read("word/document.xml").decode("utf-8")
+        assert "⟦粘贴公式" not in dxml_ins and dxml_ins.count("<m:oMath") >= 4, f"Stray token or missing inserted oMath: {dxml_ins[:500]}"
+    # Double-click display equation table (2-9) -> Word-style display formula editor preserves (2-9)
+    cdp.eval("document.querySelector('.paper-block.paper-type-math').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))")
+    wait_for(cdp, "Boolean(document.querySelector('.be-docx-math-editor .be-math-ta')) && document.querySelector('.be-math-tag-pill')?.textContent.includes('(2-9)') && Boolean(document.querySelector('.be-docx-math-editor .wys-mp-ribbon'))")
+    time.sleep(0.18)
+    cdp.shot(SHOT_DIR / "19_docx_display_formula_box.png")
+    cdp.eval("""(() => {
+      const ta = document.querySelector('.be-docx-math-editor .be-math-ta');
+      ta.value = '\\\\sum_{i=1}^{N} g_i = 1';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('.block-editor-bar [data-act="done"]').click();
+    })()""")
+    wait_for(cdp, "!document.querySelector('.block-editor-box') && document.querySelector('.paper-block.paper-type-math .paper-math-tag')?.textContent === '(2-9)' && (document.querySelector('.paper-block.paper-type-math math')?.textContent || '').includes('∑')")
+    with zipfile.ZipFile(docx_w, "r") as z:
+        dxml2 = z.read("word/document.xml").decode("utf-8")
+        assert "<m:nary>" in dxml2 and "(2-9)" in dxml2, f"Expected updated <m:nary> and preserved (2-9): {dxml2[:500]}"
     print("WYSIWYG_AND_BOOKMARK_LAYOUT_E2E_PASSED")
 
 

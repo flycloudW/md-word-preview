@@ -238,31 +238,37 @@
   }
 
   function lookupDocxMathInfo(token, ctx) {
+    let base = { mathml: '', latex: '', ommlXml: '', bodyIndex: -1, placeholder: token };
     const ims = Array.isArray(ctx.inlineMaths) ? ctx.inlineMaths : [];
     for (let i = 0; i < ims.length; i++) {
       const im = ims[i];
       if (!im) continue;
       const ph = im.placeholder || im.token || `⟦公式${im.idx || (i + 1)}⟧`;
       if (ph === token) {
-        return {
+        base = {
           mathml: ctx.sanitizeDocxMathHtml(im.mathml || ''),
           latex: String(im.latex || ''),
           ommlXml: String(im.ommlXml || ''),
           bodyIndex: ctx.bodyIndex,
           placeholder: ph,
         };
+        break;
       }
     }
-    if (ctx.extraMathmls && typeof ctx.extraMathmls[token] === 'string') {
+    const hasOwn = Object.prototype.hasOwnProperty;
+    const hasExtraMml = Boolean(ctx.extraMathmls && hasOwn.call(ctx.extraMathmls, token) && typeof ctx.extraMathmls[token] === 'string');
+    const hasExtraOmml = Boolean(ctx.extraOmmls && hasOwn.call(ctx.extraOmmls, token) && typeof ctx.extraOmmls[token] === 'string');
+    const hasExtraLatex = Boolean(ctx.extraLatexs && hasOwn.call(ctx.extraLatexs, token) && typeof ctx.extraLatexs[token] === 'string');
+    if (hasExtraMml || hasExtraOmml || hasExtraLatex) {
       return {
-        mathml: ctx.sanitizeDocxMathHtml(ctx.extraMathmls[token]),
-        latex: '',
-        ommlXml: (ctx.extraOmmls && ctx.extraOmmls[token]) || '',
-        bodyIndex: -1,
-        placeholder: token,
+        mathml: hasExtraMml ? ctx.sanitizeDocxMathHtml(ctx.extraMathmls[token]) : base.mathml,
+        latex: hasExtraLatex ? ctx.extraLatexs[token] : base.latex,
+        ommlXml: hasExtraOmml ? ctx.extraOmmls[token] : base.ommlXml,
+        bodyIndex: hasExtraOmml ? -1 : base.bodyIndex,
+        placeholder: base.placeholder || token,
       };
     }
-    return { mathml: '', latex: '', ommlXml: '', bodyIndex: -1, placeholder: token };
+    return base;
   }
 
   function makeDocxMathChip(token, ctx) {
@@ -273,8 +279,9 @@
     sp.dataset.wysKind = 'docx-math';
     sp.dataset.wysToken = token;
     if (info.latex) sp.dataset.wysLatex = info.latex;
-    sp.title = `Word 原生公式 ${token}（受保护，点击可查看或复制）`;
+    sp.title = `Word 原生公式 ${token}（点击在框内直接编辑或复制）`;
     if (info.mathml) sp.innerHTML = info.mathml;
+    else if (info.latex) sp.innerHTML = ctx.renderInlineMathHtml(info.latex);
     else sp.textContent = token;
     return sp;
   }
@@ -1112,7 +1119,115 @@
     return out.trim();
   }
 
-  function createMathPopover(ctx, { onSync, onFocusAfterChip, onCopyDocxChip }) {
+  const MATH_RIBBON_STRUCTS = [
+    { label: 'a/b', tpl: '\\frac{«»}{}', title: '分式 \\frac{}{}' },
+    { label: 'x²', tpl: '^{«»}', title: '上标 ^{}' },
+    { label: 'x₂', tpl: '_{«»}', title: '下标 _{}' },
+    { label: 'xᵢⁿ', tpl: '_{«»}^{}', title: '上下标 _{}^{}' },
+    { label: '√x', tpl: '\\sqrt{«»}', title: '根号 \\sqrt{}' },
+    { label: '( )', tpl: '\\left( «» \\right)', title: '自适应括号' },
+    { label: '∑', tpl: '\\sum_{i=1}^{N} ', title: '求和 \\sum' },
+    { label: '∫', tpl: '\\int_{«»}^{} ', title: '积分 \\int' },
+    { label: 'x̂', tpl: '\\hat{«»}', title: '尖帽 \\hat{}' },
+    { label: 'x̄', tpl: '\\bar{«»}', title: '上划线 \\bar{}' },
+    { label: '‖·‖', tpl: '\\left\\| «» \\right\\|', title: '范数 \\left\\| \\right\\|' },
+  ];
+  const MATH_RIBBON_MATRIX = { label: '[⋮]', tpl: '\\begin{bmatrix} a & b \\\\ c & d \\end{bmatrix}', title: '矩阵 bmatrix' };
+  const MATH_RIBBON_SYMBOLS = [
+    ['α', '\\alpha'], ['β', '\\beta'], ['γ', '\\gamma'], ['δ', '\\delta'],
+    ['ε', '\\varepsilon'], ['θ', '\\theta'], ['λ', '\\lambda'], ['μ', '\\mu'],
+    ['π', '\\pi'], ['ρ', '\\rho'], ['σ', '\\sigma'], ['φ', '\\varphi'],
+    ['ω', '\\omega'], ['Δ', '\\Delta'], ['Σ', '\\Sigma'], ['Ω', '\\Omega'],
+    ['∂', '\\partial'], ['∇', '\\nabla'], ['∈', '\\in'], ['≤', '\\le'],
+    ['≥', '\\ge'], ['≠', '\\ne'], ['≈', '\\approx'], ['×', '\\times'],
+    ['·', '\\cdot'], ['±', '\\pm'], ['∞', '\\infty'], ['→', '\\to'],
+    ['\\mathrm{}', '\\mathrm{«»}'],
+  ];
+
+  function insertMathTemplate(inp, tpl, onAfterInsert) {
+    if (!inp || inp.disabled) return;
+    const val = String(inp.value || '');
+    const start = typeof inp.selectionStart === 'number' ? inp.selectionStart : val.length;
+    const end = typeof inp.selectionEnd === 'number' ? inp.selectionEnd : start;
+    const sel = val.slice(start, end);
+    const after = val.slice(end);
+    const markerIdx = tpl.indexOf('«»');
+    let inserted;
+    let caretPos;
+    if (markerIdx >= 0) {
+      inserted = tpl.slice(0, markerIdx) + sel + tpl.slice(markerIdx + 2);
+      if (/\\[A-Za-z]+$/.test(inserted) && /^[A-Za-z]/.test(after)) inserted += ' ';
+      caretPos = sel ? (start + inserted.length) : (start + markerIdx);
+    } else {
+      inserted = tpl;
+      if (/\\[A-Za-z]+$/.test(inserted) && /^[A-Za-z]/.test(after)) inserted += ' ';
+      caretPos = start + inserted.length;
+    }
+    inp.value = val.slice(0, start) + inserted + after;
+    inp.focus();
+    try { inp.setSelectionRange(caretPos, caretPos); } catch {}
+    if (typeof onAfterInsert === 'function') onAfterInsert();
+  }
+
+  function buildMathSymbolRibbon(inp, onAfterInsert, { showMatrix = false } = {}) {
+    const ribbon = document.createElement('div');
+    ribbon.className = 'wys-mp-ribbon';
+    ribbon.setAttribute('role', 'toolbar');
+    ribbon.setAttribute('aria-label', '公式结构与符号快捷插入');
+
+    const mainRow = document.createElement('div');
+    mainRow.className = 'wys-mp-rib-row';
+    const mkBtn = (label, tpl, title) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'wys-mp-sym-btn';
+      btn.textContent = label;
+      btn.title = title || tpl;
+      btn.addEventListener('mousedown', (e) => e.preventDefault());
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        insertMathTemplate(inp, tpl, onAfterInsert);
+      });
+      return btn;
+    };
+
+    for (const item of MATH_RIBBON_STRUCTS) {
+      mainRow.appendChild(mkBtn(item.label, item.tpl, item.title));
+    }
+    if (showMatrix) {
+      mainRow.appendChild(mkBtn(MATH_RIBBON_MATRIX.label, MATH_RIBBON_MATRIX.tpl, MATH_RIBBON_MATRIX.title));
+    }
+
+    const symRow = document.createElement('div');
+    symRow.className = 'wys-mp-rib-row wys-mp-sym-drawer hidden';
+    for (const [lbl, tpl] of MATH_RIBBON_SYMBOLS) {
+      symRow.appendChild(mkBtn(lbl, tpl, tpl));
+    }
+
+    const moreBtn = document.createElement('button');
+    moreBtn.type = 'button';
+    moreBtn.className = 'wys-mp-sym-more';
+    moreBtn.textContent = 'αβ 符号 ▾';
+    moreBtn.setAttribute('aria-expanded', 'false');
+    moreBtn.title = '展开或收起常用希腊字母与运算符号';
+    moreBtn.addEventListener('mousedown', (e) => e.preventDefault());
+    moreBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const collapsed = symRow.classList.toggle('hidden');
+      moreBtn.textContent = collapsed ? 'αβ 符号 ▾' : 'αβ 符号 ▴';
+      moreBtn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+      moreBtn.classList.toggle('is-open', !collapsed);
+      if (inp && !inp.disabled) inp.focus();
+    });
+    mainRow.appendChild(moreBtn);
+    ribbon.appendChild(mainRow);
+    ribbon.appendChild(symRow);
+    return ribbon;
+  }
+
+  function createMathPopover(ctx, { onSync, onFocusAfterChip, onCopyDocxChip, onConvertDocxLatex, hasTokenInSurface }) {
     const pop = document.createElement('div');
     pop.className = 'wys-math-pop hidden';
     pop.tabIndex = -1;
@@ -1123,6 +1238,30 @@
     let activeChip = null;
     let origTex = '';
     let isNewChip = false;
+    let activeCommitPromise = null;
+    let activeCommitToken = null;
+    let activeCommitFn = null;
+    let activeInp = null;
+    let activeChipKind = '';
+
+    const cleanupUnusedDocxToken = (token) => {
+      if (!token) return;
+      if (typeof hasTokenInSurface === 'function' && hasTokenInSurface(token)) return;
+      if (ctx.extraOmmls) delete ctx.extraOmmls[token];
+      if (ctx.extraMathmls) delete ctx.extraMathmls[token];
+      if (ctx.extraLatexs) delete ctx.extraLatexs[token];
+    };
+
+    const focusMathInput = (inp, selectAll) => {
+      inp.focus();
+      if (selectAll) inp.select();
+      requestAnimationFrame(() => {
+        if (inp.isConnected && !pop.classList.contains('hidden') && document.activeElement !== inp) {
+          inp.focus();
+          if (selectAll) inp.select();
+        }
+      });
+    };
 
     const close = ({ revert = false, focusSurface = false } = {}) => {
       const chipRef = activeChip;
@@ -1131,29 +1270,32 @@
       activeChip = null;
       origTex = '';
       isNewChip = false;
+      activeCommitFn = null;
+      activeInp = null;
+      activeChipKind = '';
       if (chipRef) chipRef.classList.remove('is-active');
       pop.classList.add('hidden');
       pop.textContent = '';
 
       let needsSync = false;
-      if (chipRef && chipRef.dataset && chipRef.dataset.wysKind === 'math') {
+      const kind = chipRef && chipRef.dataset ? chipRef.dataset.wysKind : '';
+      if (kind === 'math') {
         if (revert) {
           if (wasNew) {
-            if (chipRef.parentNode) {
-              chipRef.parentNode.removeChild(chipRef);
-              needsSync = true;
-            }
+            if (chipRef.parentNode) { chipRef.parentNode.removeChild(chipRef); needsSync = true; }
           } else {
             chipRef.dataset.wysTex = savedOrig;
             chipRef.innerHTML = ctx.renderInlineMathHtml(savedOrig);
             needsSync = true;
           }
-        } else if (!String(chipRef.dataset.wysTex || '').trim()) {
-          if (chipRef.parentNode) {
-            chipRef.parentNode.removeChild(chipRef);
-            needsSync = true;
-          }
+        } else if (!String(chipRef.dataset.wysTex || '').trim() && chipRef.parentNode) {
+          chipRef.parentNode.removeChild(chipRef);
+          needsSync = true;
         }
+      } else if (kind === 'docx-math' && wasNew) {
+        const tok = String(chipRef.dataset.wysToken || '');
+        if (chipRef.parentNode) { chipRef.parentNode.removeChild(chipRef); needsSync = true; }
+        cleanupUnusedDocxToken(tok);
       }
       if (needsSync) onSync();
       if (focusSurface && onFocusAfterChip) {
@@ -1166,15 +1308,12 @@
       if (e.key === 'Escape' && !pop.classList.contains('hidden')) {
         e.preventDefault();
         e.stopPropagation();
-        const isMath = Boolean(activeChip && activeChip.dataset && activeChip.dataset.wysKind === 'math');
-        close({ revert: isMath, focusSurface: true });
+        close({ revert: true, focusSurface: true });
       }
     });
 
     const closeIfDetached = () => {
-      if (activeChip && !activeChip.isConnected) {
-        close({ revert: false, focusSurface: false });
-      }
+      if (activeChip && !activeChip.isConnected) close({ revert: false, focusSurface: false });
     };
 
     const openForMathChip = (chip, { isNew = false } = {}) => {
@@ -1189,31 +1328,38 @@
       head.className = 'wys-mp-head';
       const title = document.createElement('span');
       title.className = 'wys-mp-title';
-      title.textContent = '∑ 行内公式编辑（实时排版，不展开整段源码）';
+      title.textContent = '∑ 行内公式编辑';
       const btnClose = document.createElement('button');
       btnClose.type = 'button';
       btnClose.className = 'wys-mp-close';
       btnClose.textContent = '✕';
       btnClose.title = '取消并恢复原公式 (Esc)';
       btnClose.onclick = () => close({ revert: true, focusSurface: true });
-      head.appendChild(title);
-      head.appendChild(btnClose);
-      pop.appendChild(head);
+      head.append(title, btnClose);
 
-      const row = document.createElement('div');
-      row.className = 'wys-mp-row';
+      const stage = document.createElement('div');
+      stage.className = 'wys-mp-stage';
+      stage.title = '点击聚焦公式输入框';
+      stage.innerHTML = origTex ? ctx.renderInlineMathHtml(origTex) : '<span class="wys-mp-empty">（输入 LaTeX 表达式）</span>';
+
       const inp = document.createElement('input');
       inp.type = 'text';
       inp.className = 'wys-mp-input';
       inp.spellcheck = false;
       inp.placeholder = '输入 LaTeX 表达式，如 \\alpha + \\beta';
       inp.value = origTex;
-      const preview = document.createElement('div');
-      preview.className = 'wys-mp-preview';
-      preview.innerHTML = ctx.renderInlineMathHtml(origTex);
-      row.appendChild(inp);
-      row.appendChild(preview);
-      pop.appendChild(row);
+      stage.addEventListener('mousedown', (e) => e.preventDefault());
+      stage.addEventListener('click', () => inp.focus());
+
+      const delim = (chip.dataset && chip.dataset.wysDelim) || '$';
+      const onInputChanged = () => {
+        const nextTex = sanitizeMathInput(inp.value, delim);
+        stage.innerHTML = nextTex ? ctx.renderInlineMathHtml(nextTex) : '<span class="wys-mp-empty">（空公式将移除）</span>';
+        chip.dataset.wysTex = nextTex;
+        chip.innerHTML = nextTex ? ctx.renderInlineMathHtml(nextTex) : '<span class="wys-mp-empty">∅</span>';
+        onSync();
+      };
+      const ribbon = buildMathSymbolRibbon(inp, onInputChanged);
 
       const foot = document.createElement('div');
       foot.className = 'wys-mp-foot';
@@ -1227,48 +1373,38 @@
       btnDel.className = 'be-btn be-danger';
       btnDel.textContent = '删除公式';
       btnDel.onclick = () => {
+        isNewChip = false;
         if (chip.parentNode) chip.parentNode.removeChild(chip);
-        close({ revert: false, focusSurface: false });
+        close({ revert: false, focusSurface: true });
         onSync();
       };
       const btnOk = document.createElement('button');
       btnOk.type = 'button';
       btnOk.className = 'be-btn be-primary';
       btnOk.textContent = '更新公式';
-      const delim = (chip.dataset && chip.dataset.wysDelim) || '$';
-      const commitChip = () => {
+      const commitChip = ({ focusSurface = true } = {}) => {
         const nextTex = sanitizeMathInput(inp.value, delim);
+        isNewChip = false;
         if (!nextTex) {
           if (chip.parentNode) chip.parentNode.removeChild(chip);
-          close({ revert: false, focusSurface: true });
           onSync();
+          close({ revert: false, focusSurface });
           return;
         }
         chip.dataset.wysTex = nextTex;
         chip.innerHTML = ctx.renderInlineMathHtml(nextTex);
         onSync();
-        close({ revert: false, focusSurface: true });
+        close({ revert: false, focusSurface });
       };
-      btnOk.onclick = commitChip;
-      acts.appendChild(btnDel);
-      acts.appendChild(btnOk);
-      foot.appendChild(hint);
-      foot.appendChild(acts);
-      pop.appendChild(foot);
+      activeChipKind = 'math';
+      activeInp = inp;
+      activeCommitFn = commitChip;
+      btnOk.onclick = () => commitChip();
+      acts.append(btnDel, btnOk);
+      foot.append(hint, acts);
+      pop.append(head, stage, ribbon, inp, foot);
 
-      inp.addEventListener('input', () => {
-        const nextTex = sanitizeMathInput(inp.value, delim);
-        preview.innerHTML = nextTex ? ctx.renderInlineMathHtml(nextTex) : '<span class="wys-mp-empty">（空公式将移除）</span>';
-        if (nextTex) {
-          chip.dataset.wysTex = nextTex;
-          chip.innerHTML = ctx.renderInlineMathHtml(nextTex);
-          onSync();
-        } else {
-          chip.dataset.wysTex = '';
-          chip.innerHTML = '<span class="wys-mp-empty">∅</span>';
-          onSync();
-        }
-      });
+      inp.addEventListener('input', onInputChanged);
       inp.addEventListener('keydown', (e) => {
         if (e.isComposing || e.keyCode === 229) return;
         if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); commitChip(); }
@@ -1276,68 +1412,231 @@
       });
 
       pop.classList.remove('hidden');
-      requestAnimationFrame(() => { inp.focus(); if (isNew) inp.select(); });
+      focusMathInput(inp, isNew);
     };
 
-    const openForDocxChip = (chip) => {
+    const openForDocxChip = (chip, { isNew = false, initialLatex = '' } = {}) => {
       if (activeChip && activeChip !== chip) close({ revert: false, focusSurface: false });
       activeChip = chip;
+      isNewChip = Boolean(isNew);
       chip.classList.add('is-active');
       const token = String(chip.dataset.wysToken || '');
       const info = lookupDocxMathInfo(token, ctx);
+      const origLatex = isNew ? String(initialLatex || chip.dataset.wysLatex || '') : String(info.latex || '');
+      origTex = origLatex;
       pop.textContent = '';
 
       const head = document.createElement('div');
       head.className = 'wys-mp-head';
       const title = document.createElement('span');
       title.className = 'wys-mp-title';
-      title.textContent = `Word 原生公式 ${token}（自动保护编号）`;
+      title.textContent = `∑ Word 原生公式 ${token}（实时改写，自动保护编号）`;
       const btnClose = document.createElement('button');
       btnClose.type = 'button';
       btnClose.className = 'wys-mp-close';
       btnClose.textContent = '✕';
-      btnClose.onclick = () => close({ revert: false, focusSurface: true });
-      head.appendChild(title);
-      head.appendChild(btnClose);
-      pop.appendChild(head);
+      btnClose.title = '取消 (Esc)';
+      btnClose.onclick = () => close({ revert: true, focusSurface: true });
+      head.append(title, btnClose);
 
-      const body = document.createElement('div');
-      body.className = 'wys-mp-docx-body';
-      const pv = document.createElement('div');
-      pv.className = 'wys-mp-preview';
-      if (info.mathml) pv.innerHTML = info.mathml;
-      else pv.textContent = token;
-      body.appendChild(pv);
-      if (info.latex) {
-        const code = document.createElement('code');
-        code.className = 'wys-mp-latex';
-        code.textContent = `$${info.latex}$`;
-        body.appendChild(code);
-      }
-      pop.appendChild(body);
+      const stage = document.createElement('div');
+      stage.className = 'wys-mp-stage';
+      stage.title = '点击聚焦公式输入框';
+      if (!isNew && info.mathml) stage.innerHTML = info.mathml;
+      else if (origLatex) stage.innerHTML = ctx.renderInlineMathHtml(origLatex);
+      else stage.innerHTML = '<span class="wys-mp-empty">（输入 LaTeX 表达式）</span>';
+
+      const inp = document.createElement('input');
+      inp.type = 'text';
+      inp.className = 'wys-mp-input';
+      inp.spellcheck = false;
+      inp.placeholder = '输入 LaTeX 表达式，如 \\alpha + \\beta';
+      inp.value = origLatex;
+      stage.addEventListener('mousedown', (e) => e.preventDefault());
+      stage.addEventListener('click', () => { if (!inp.disabled) inp.focus(); });
+
+      const errEl = document.createElement('div');
+      errEl.className = 'wys-mp-err hidden';
+      errEl.setAttribute('role', 'alert');
+
+      const onInputChanged = () => {
+        errEl.classList.add('hidden');
+        errEl.textContent = '';
+        const nextTex = sanitizeMathInput(inp.value, '$');
+        if (nextTex) {
+          stage.innerHTML = ctx.renderInlineMathHtml(nextTex);
+        } else {
+          stage.innerHTML = '<span class="wys-mp-empty">（清空并应用将删除该公式）</span>';
+        }
+      };
+      const ribbon = buildMathSymbolRibbon(inp, onInputChanged);
 
       const foot = document.createElement('div');
       foot.className = 'wys-mp-foot';
       const hint = document.createElement('span');
       hint.className = 'wys-mp-hint';
-      hint.textContent = 'Word 原生 OMML 公式受保护；复制后可跨段无损粘贴';
+      hint.textContent = 'Enter 转 Word 原生公式 · Esc 取消';
       const acts = document.createElement('div');
       acts.className = 'wys-mp-acts';
       if ((info.latex || info.ommlXml) && onCopyDocxChip) {
         const btnCopy = document.createElement('button');
         btnCopy.type = 'button';
-        btnCopy.className = 'be-btn be-primary';
+        btnCopy.className = 'be-btn';
         btnCopy.textContent = '📋 复制公式';
         btnCopy.onclick = () => {
-          onCopyDocxChip(info);
+          onCopyDocxChip(lookupDocxMathInfo(token, ctx));
           close({ revert: false, focusSurface: true });
         };
         acts.appendChild(btnCopy);
       }
-      foot.appendChild(hint);
-      foot.appendChild(acts);
-      pop.appendChild(foot);
+      const btnDel = document.createElement('button');
+      btnDel.type = 'button';
+      btnDel.className = 'be-btn be-danger';
+      btnDel.textContent = '删除公式';
+      btnDel.onclick = () => {
+        isNewChip = false;
+        if (chip.parentNode) chip.parentNode.removeChild(chip);
+        cleanupUnusedDocxToken(token);
+        onSync();
+        close({ revert: false, focusSurface: true });
+      };
+      const btnOk = document.createElement('button');
+      btnOk.type = 'button';
+      btnOk.className = 'be-btn be-primary';
+      btnOk.textContent = '更新公式';
+
+      let busy = false;
+      const commitDocxChip = ({ focusSurface = true } = {}) => {
+        if (busy && activeCommitPromise) return activeCommitPromise;
+        if (busy) return Promise.resolve(false);
+        const runToken = {};
+        activeCommitToken = runToken;
+        const p = (async () => {
+          try {
+            const nextTex = sanitizeMathInput(inp.value, '$');
+            if (!nextTex) {
+              isNewChip = false;
+              if (chip.parentNode) chip.parentNode.removeChild(chip);
+              cleanupUnusedDocxToken(token);
+              onSync();
+              close({ revert: false, focusSurface });
+              return true;
+            }
+            if (!isNew && nextTex === origLatex && origLatex !== '') {
+              close({ revert: false, focusSurface });
+              return true;
+            }
+            if (typeof onConvertDocxLatex !== 'function') {
+              errEl.textContent = '当前环境未连接公式转换服务';
+              errEl.classList.remove('hidden');
+              inp.focus();
+              return false;
+            }
+            busy = true;
+            btnOk.disabled = true;
+            btnOk.textContent = '转换中…';
+            btnDel.disabled = true;
+            inp.disabled = true;
+            errEl.classList.add('hidden');
+            errEl.textContent = '';
+            let mmlFallback = '';
+            if (window.temml && typeof window.temml.renderToString === 'function') {
+              try { mmlFallback = window.temml.renderToString(nextTex, { displayMode: false, xml: true, throwOnError: true }); } catch {}
+            }
+            const res = await onConvertDocxLatex({ latex: nextTex, display: false, mathml: mmlFallback });
+            if (activeChip !== chip || !chip.isConnected) return false;
+            if (!res || res.ok === false || !res.ommlXml) {
+              throw new Error((res && res.error) || '公式转换失败');
+            }
+            if (ctx.extraOmmls) ctx.extraOmmls[token] = res.ommlXml;
+            if (ctx.extraMathmls) ctx.extraMathmls[token] = res.mathml || mmlFallback || '';
+            if (ctx.extraLatexs) ctx.extraLatexs[token] = nextTex;
+            chip.dataset.wysLatex = nextTex;
+            chip.innerHTML = (res.mathml ? ctx.sanitizeDocxMathHtml(res.mathml) : '') || ctx.renderInlineMathHtml(nextTex);
+            isNewChip = false;
+            onSync();
+            close({ revert: false, focusSurface });
+            return true;
+          } catch (err) {
+            if (activeChip !== chip || !chip.isConnected) return false;
+            busy = false;
+            btnOk.disabled = false;
+            btnOk.textContent = '更新公式';
+            btnDel.disabled = false;
+            inp.disabled = false;
+            errEl.textContent = `转换失败：${(err && err.message) ? err.message : String(err || '未知错误')}`;
+            errEl.classList.remove('hidden');
+            inp.focus();
+            return false;
+          } finally {
+            if (activeCommitToken === runToken) {
+              activeCommitToken = null;
+              activeCommitPromise = null;
+            }
+          }
+        })();
+        if (activeCommitToken === runToken) activeCommitPromise = p;
+        return p;
+      };
+
+      activeChipKind = 'docx-math';
+      activeInp = inp;
+      activeCommitFn = commitDocxChip;
+      btnOk.onclick = () => { commitDocxChip(); };
+      acts.append(btnDel, btnOk);
+      foot.append(hint, acts);
+      pop.append(head, stage, ribbon, inp, errEl, foot);
+
+      inp.addEventListener('input', onInputChanged);
+      inp.addEventListener('keydown', (e) => {
+        if (e.isComposing || e.keyCode === 229) return;
+        if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); commitDocxChip(); }
+        else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close({ revert: true, focusSurface: true }); }
+      });
+
       pop.classList.remove('hidden');
+      focusMathInput(inp, isNew);
+    };
+
+    const isOpen = () => !pop.classList.contains('hidden');
+
+    const flushBeforeCommit = () => {
+      if (activeCommitPromise) {
+        return activeCommitPromise.then(() => !isOpen(), () => !isOpen());
+      }
+      if (!isOpen() || !activeChip) return Promise.resolve(true);
+      if (activeChipKind === 'math') {
+        if (typeof activeCommitFn === 'function') {
+          activeCommitFn({ focusSurface: false });
+        } else {
+          close({ revert: false, focusSurface: false });
+        }
+        return Promise.resolve(true);
+      }
+      if (activeChipKind === 'docx-math') {
+        const rawVal = activeInp ? String(activeInp.value || '').trim() : '';
+        if (!rawVal) {
+          if (!isNewChip && origTex === '') {
+            close({ revert: false, focusSurface: false });
+            return Promise.resolve(true);
+          }
+          const chipRef = activeChip;
+          const tok = String((chipRef && chipRef.dataset && chipRef.dataset.wysToken) || '');
+          isNewChip = false;
+          if (chipRef && chipRef.parentNode) chipRef.parentNode.removeChild(chipRef);
+          cleanupUnusedDocxToken(tok);
+          onSync();
+          close({ revert: false, focusSurface: false });
+          return Promise.resolve(true);
+        }
+        if (typeof activeCommitFn === 'function') {
+          return Promise.resolve(activeCommitFn({ focusSurface: false })).then(
+            (ok) => Boolean(ok) && !isOpen(),
+            () => false,
+          );
+        }
+      }
+      return Promise.resolve(!isOpen());
     };
 
     return {
@@ -1346,7 +1645,9 @@
       openForDocxChip,
       close,
       closeIfDetached,
-      isOpen: () => !pop.classList.contains('hidden'),
+      flushBeforeCommit,
+      isOpen,
+      isCommitting: () => Boolean(activeCommitPromise),
     };
   }
 
@@ -1354,14 +1655,20 @@
     const {
       block, isDocx = false, isTex = false, initialRole = '',
       renderInlineMathHtml, sanitizeDocxMathHtml,
-      inlineMaths = null, extraOmmls = null, extraMathmls = null, bodyIndex = -1, docPath = '',
-      onSyncToTextarea, onCommit, onCancel, onCopyDocxChip, onCopyDocxSelection, onDocxPaste,
+      inlineMaths = null, extraOmmls = null, extraMathmls = null, extraLatexs = null,
+      bodyIndex = -1, docPath = '',
+      onSyncToTextarea, onCommit, onCancel, onCopyDocxChip, onCopyDocxSelection,
+      onDocxPaste, onConvertDocxLatex = null, onAllocDocxMathToken = null,
+      onError = null, onTrackCommit = null,
     } = opts;
 
     let meta = analyzeBlockForWysiwyg(block, { isDocx, isTex });
     if (!meta) return null;
 
-    const ctx = { renderInlineMathHtml, sanitizeDocxMathHtml, inlineMaths, extraOmmls, extraMathmls, bodyIndex };
+    const ctx = {
+      renderInlineMathHtml, sanitizeDocxMathHtml, inlineMaths,
+      extraOmmls, extraMathmls, extraLatexs, bodyIndex,
+    };
     let curRole = initialRole || (block.role || '');
 
     const isEffectiveHeading = () => {
@@ -1411,6 +1718,14 @@
       onSync: syncNow,
       onFocusAfterChip: focusAfterChip,
       onCopyDocxChip,
+      onConvertDocxLatex,
+      hasTokenInSurface: (token) => {
+        const chips = surface.querySelectorAll('.wys-docx-math-chip');
+        for (let i = 0; i < chips.length; i++) {
+          if (chips[i].dataset && chips[i].dataset.wysToken === token) return true;
+        }
+        return false;
+      },
     });
 
     const populateSurface = (m) => {
@@ -1425,6 +1740,12 @@
     populateSurface(meta);
 
     surface.addEventListener('input', syncNow);
+    surface.addEventListener('mousedown', (e) => {
+      const chip = e.target && e.target.closest ? e.target.closest('.wys-chip') : null;
+      if (chip && surface.contains(chip) && (chip.dataset.wysKind === 'math' || chip.dataset.wysKind === 'docx-math')) {
+        e.preventDefault();
+      }
+    });
     surface.addEventListener('click', (e) => {
       const chip = e.target && e.target.closest ? e.target.closest('.wys-chip') : null;
       if (!chip || !surface.contains(chip)) {
@@ -1442,16 +1763,36 @@
       }
     });
 
+    let committingFromKey = false;
+    const flushAndCommitFromKey = (saveNow) => {
+      if (!mathPop.isOpen() && !mathPop.isCommitting()) {
+        syncNow();
+        onCommit(saveNow);
+        return;
+      }
+      if (committingFromKey) return;
+      committingFromKey = true;
+      const p = Promise.resolve(mathPop.flushBeforeCommit()).then((ok) => {
+        if (ok && surface.isConnected) {
+          syncNow();
+          onCommit(saveNow);
+        }
+      }).finally(() => {
+        committingFromKey = false;
+      });
+      if (typeof onTrackCommit === 'function') onTrackCommit(p);
+    };
+
     surface.addEventListener('keydown', (e) => {
       if (e.isComposing || e.keyCode === 229) return;
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) {
         const k = e.key.toLowerCase();
         if (k === 'b') { e.preventDefault(); e.stopPropagation(); applyFormat('bold'); return; }
         if (k === 'i') { e.preventDefault(); e.stopPropagation(); applyFormat('italic'); return; }
-        if (k === 's') { e.preventDefault(); e.stopPropagation(); mathPop.close(); syncNow(); onCommit(true); return; }
+        if (k === 's') { e.preventDefault(); e.stopPropagation(); flushAndCommitFromKey(true); return; }
       }
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key === 'Enter') {
-        e.preventDefault(); e.stopPropagation(); mathPop.close(); syncNow(); onCommit(false); return;
+        e.preventDefault(); e.stopPropagation(); flushAndCommitFromKey(false); return;
       }
       if (e.key === 'Escape') {
         e.preventDefault(); e.stopPropagation();
@@ -1613,6 +1954,24 @@
         range.insertNode(chip);
         syncNow();
         mathPop.openForMathChip(chip, { isNew: !selTex });
+      } else if (kind === 'math' && isDocx && typeof onAllocDocxMathToken === 'function') {
+        const range = getSafeRangeInSurface(surface);
+        const selTex = sanitizeMathInput(range.toString(), '$');
+        const initTex = selTex || 'x';
+        const token = onAllocDocxMathToken();
+        if (!token) {
+          if (typeof onError === 'function') {
+            onError('单段最多支持同时修改/插入 32 个公式，请先点击「完成」保存后再继续');
+          }
+          return;
+        }
+        range.deleteContents();
+        const chip = makeDocxMathChip(token, ctx);
+        chip.dataset.wysLatex = initTex;
+        chip.innerHTML = ctx.renderInlineMathHtml(initTex);
+        range.insertNode(chip);
+        syncNow();
+        mathPop.openForDocxChip(chip, { isNew: true, initialLatex: initTex });
       }
     };
 
@@ -1679,6 +2038,9 @@
       syncFromRaw,
       updateRoleClass,
       focus,
+      isPopOpen: () => mathPop.isOpen(),
+      isPopCommitting: () => mathPop.isCommitting(),
+      flushPopBeforeCommit: () => mathPop.flushBeforeCommit(),
       closePop: () => mathPop.close({ revert: false, focusSurface: false }),
       getSerialized: () => serializeSurfaceToRaw(surface, meta, { isHeading: isEffectiveHeading() }),
       getSourceText: () => serializeSurfaceToRaw(surface, meta, { keepEmptyAffixes: true, isHeading: isEffectiveHeading() }),
@@ -1687,6 +2049,7 @@
 
   window.PaperPaneWysiwyg = {
     analyzeBlockForWysiwyg,
+    buildMathSymbolRibbon,
     createWysiwygController,
     serializeSurfaceToRaw,
   };

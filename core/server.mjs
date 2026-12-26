@@ -251,6 +251,8 @@ export async function startServer(options = {}) {
   const bootId = sha1Hex(`${process.pid}:${Date.now()}:${Math.random()}`).slice(0, 12);
   const inFlightMap = new Map();
   const docMutexMap = new Map();
+  const latexOmmlCache = new Map();
+  const LATEX_OMML_CACHE_MAX = 128;
   const fileLockKey = (p) => (process.platform === 'linux' ? resolve(String(p)) : resolve(String(p)).toLowerCase());
   const getInFlightFor = (p) => inFlightMap.get(fileLockKey(p)) || 0;
   const getTotalInFlight = () => { let s = 0; for (const v of inFlightMap.values()) s += v; return s; };
@@ -865,7 +867,7 @@ export async function startServer(options = {}) {
         if (entries.length > 32) {
           return sendJson(res, 400, { ok: false, error: 'extraOmmls 条目数超过上限（最多 32 项）' });
         }
-        const extraKeyRe = /^⟦粘贴公式([1-9]\d?)⟧$/;
+        const extraKeyRe = /^⟦(?:粘贴)?公式([1-9]\d?)⟧$/;
         cleanExtraOmmls = {};
         for (const [k, v] of entries) {
           if (!extraKeyRe.test(k) || typeof v !== 'string') {
@@ -876,6 +878,16 @@ export async function startServer(options = {}) {
           }
           cleanExtraOmmls[k] = v;
         }
+      }
+      let cleanOmmlXml = '';
+      if (body.op === 'update_math') {
+        if (typeof body.ommlXml !== 'string' || !body.ommlXml.trim()) {
+          return sendJson(res, 400, { ok: false, error: 'update_math 缺少有效的 ommlXml 字符串' });
+        }
+        if (Buffer.byteLength(body.ommlXml, 'utf8') > 65536) {
+          return sendJson(res, 400, { ok: false, error: 'ommlXml 超过 64KB 安全上限' });
+        }
+        cleanOmmlXml = body.ommlXml;
       }
       return await withDocMutex(abs, () => withInFlight(abs, async () => {
         const prevBuf = readFileSync(abs);
@@ -901,6 +913,7 @@ export async function startServer(options = {}) {
           enforceSpec: Boolean(body.enforceSpec),
           forceUnlock: Boolean(body.forceUnlock),
           ...(cleanExtraOmmls && Object.keys(cleanExtraOmmls).length ? { extraOmmls: cleanExtraOmmls } : {}),
+          ...(cleanOmmlXml ? { ommlXml: cleanOmmlXml } : {}),
         }));
         if (patched && patched.conflict) {
           return sendJson(res, 409, { ok: false, ...patched });
@@ -918,6 +931,51 @@ export async function startServer(options = {}) {
           historyCount: hc, historyStamp: history.getHistoryStamp(abs), assetsStamp: `docx:${nextHash.slice(0, 12)}`,
         });
       }));
+    }
+
+    if (method === 'POST' && p === '/api/docx/latex-to-omml') {
+      const body = await readJson(req, 256 * 1024);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return sendJson(res, 400, { ok: false, error: '请求体必须为 JSON 对象' });
+      }
+      if (typeof body.latex !== 'string') {
+        return sendJson(res, 400, { ok: false, error: '缺少字符串类型的 latex 参数' });
+      }
+      if (body.latex.includes('\0')) {
+        return sendJson(res, 400, { ok: false, error: 'latex 参数包含非法空字节' });
+      }
+      const latex = body.latex.trim();
+      if (!latex || latex.length > 4096) {
+        return sendJson(res, 400, { ok: false, error: 'latex 长度必须在 1~4096 字符之间' });
+      }
+      const display = Boolean(body.display);
+      const mathml = typeof body.mathml === 'string' ? body.mathml : '';
+      if (mathml && Buffer.byteLength(mathml, 'utf8') > 65536) {
+        return sendJson(res, 400, { ok: false, error: 'mathml 超过 64KB 安全上限' });
+      }
+      const cacheKey = `${display ? 'D' : 'I'}:${latex}:${mathml ? sha1Hex(mathml).slice(0, 12) : ''}`;
+      const cached = latexOmmlCache.get(cacheKey);
+      if (cached) {
+        latexOmmlCache.delete(cacheKey);
+        latexOmmlCache.set(cacheKey, cached);
+        return sendJson(res, 200, cached);
+      }
+      try {
+        const result = await bridge.runPython('docx_bridge.py', ['latex-to-omml'], JSON.stringify({ latex, display, mathml }), 30000);
+        if (!result || result.ok !== true || typeof result.ommlXml !== 'string' || !result.ommlXml) {
+          return sendJson(res, 400, { ok: false, error: (result && result.error) || 'LaTeX 转 Word 公式失败' });
+        }
+        const payload = { ok: true, ...result };
+        if (latexOmmlCache.has(cacheKey)) latexOmmlCache.delete(cacheKey);
+        latexOmmlCache.set(cacheKey, payload);
+        while (latexOmmlCache.size > LATEX_OMML_CACHE_MAX) {
+          const oldestKey = latexOmmlCache.keys().next().value;
+          latexOmmlCache.delete(oldestKey);
+        }
+        return sendJson(res, 200, payload);
+      } catch (err) {
+        return sendJson(res, 400, { ok: false, error: err.message || String(err) });
+      }
     }
 
     if (method === 'POST' && p === '/api/docx/apply-spec') {

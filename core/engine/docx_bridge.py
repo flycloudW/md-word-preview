@@ -10,7 +10,10 @@ import json
 import os
 import posixpath
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 from lxml import etree
@@ -116,7 +119,9 @@ def _tokenize_math_text(txt: str) -> str:
         else:
             out.append(f"<mi>{html.escape(ch)}</mi>")
             i += 1
-    return "".join(out)
+    if not out:
+        return ""
+    return out[0] if len(out) == 1 else f"<mrow>{''.join(out)}</mrow>"
 
 
 def _omml_node_to_mml(el, depth: int = 0) -> str:
@@ -201,13 +206,15 @@ def _omml_node_to_mml(el, depth: int = 0) -> str:
 
 def omml_to_mathml(el, display_block: bool = True) -> str:
     inner = _omml_node_to_mml(el)
+    if inner and inner != "<mrow/>" and not (inner.startswith("<mrow>") and inner.endswith("</mrow>")):
+        inner = f"<mrow>{inner}</mrow>"
     disp = ' display="block"' if display_block else ""
     return f'<math xmlns="http://www.w3.org/1998/Math/MathML"{disp}>{inner}</math>'
 
 
 MAX_EXTRA_OMML_BYTES = 65536
 MAX_EXTRA_OMML_ITEMS = 32
-EXTRA_OMML_KEY_RE = re.compile(r"^⟦粘贴公式([1-9]\d?)⟧\Z")
+EXTRA_OMML_KEY_RE = re.compile(r"^⟦(?:粘贴)?公式([1-9]\d?)⟧\Z")
 _LATEX_CMD_END_RE = re.compile(r"\\[A-Za-z]+\Z")
 
 _OMML_UNICODE_TO_LATEX = {
@@ -360,7 +367,8 @@ def _omml_node_to_latex(el, depth: int = 0) -> str:
     if loc == "oMathPara":
         maths = [ch for ch in el if _local(ch.tag) == "oMath"]
         if len(maths) > 1:
-            return " \\\\ ".join(_omml_node_to_latex(m, depth + 1).strip() for m in maths)
+            rows = [_omml_node_to_latex(m, depth + 1).strip() for m in maths]
+            return "\\begin{aligned} " + " \\\\ ".join(rows) + " \\end{aligned}"
         return _omml_children_latex(el, depth + 1)
     if loc in ("oMath", "e", "box", "borderBox", "phant"):
         return _omml_children_latex(el, depth + 1)
@@ -899,6 +907,7 @@ def parse_docx(docx_path: str) -> dict:
                         "ommlXml": _serialize_omml_xml(eq_om),
                         "tag": tag_txt,
                         "editable": False,
+                        "mathEditable": True,
                         "softLocked": False,
                         "hardLocked": True,
                         "lockReason": eq_tbl_reason,
@@ -940,6 +949,7 @@ def parse_docx(docx_path: str) -> dict:
                     "latex": _omml_to_latex(omath_para),
                     "ommlXml": _serialize_omml_xml(omath_para),
                     "editable": False,
+                    "mathEditable": True,
                     "softLocked": False,
                     "hardLocked": True,
                     "lockReason": om_reason,
@@ -1542,6 +1552,266 @@ def _parse_extra_ommls(raw_extra) -> dict:
     return out
 
 
+MAX_LATEX_CHARS = 4096
+_OFFICE_XSLT_CACHE = {}
+_FORBIDDEN_TEX_MACRO_RE = re.compile(
+    r"\\(?:input|include|includeonly|includegraphics|verbatiminput|lstinputlisting|"
+    r"bibliography|addbibresource|import|subimport|openin|openout|read|write|"
+    r"immediate|catcode|usepackage|documentclass|directlua|newwrite|newread|csname)\b"
+)
+_STDERR_PATH_RES = (
+    re.compile(r"(?:file|https?|ftp)://[^\s\"'<>)\]}]+", re.I),
+    re.compile(r"\"[^\"\r\n]*[\\/][^\"\r\n]*\""),
+    re.compile(r"'[^'\r\n]*[\\/][^'\r\n]*'"),
+    re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"'<>|)\]},;]+"),
+    re.compile(r"\\\\[^\s\"'<>|)\]},;]+"),
+    re.compile(r"(?<![A-Za-z0-9_:/])/(?:[A-Za-z0-9._~-]+(?:/[A-Za-z0-9._~-]+)+)"),
+)
+
+
+def _validate_latex_math_input(latex_clean: str) -> None:
+    i, n = 0, len(latex_clean)
+    while i < n:
+        ch = latex_clean[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                raise ValueError("公式 LaTeX 末尾不允许存在未配对的反斜杠")
+            i += 2
+            continue
+        if ch == "$":
+            raise ValueError("公式 LaTeX 不允许包含未转义的 $ 符号（如需字面美元符号请使用 \\$）")
+        i += 1
+    m = _FORBIDDEN_TEX_MACRO_RE.search(latex_clean)
+    if m:
+        raise ValueError(f"公式 LaTeX 包含被禁止的宏命令: {m.group(0)}")
+
+
+def _has_top_level_line_break(latex_clean: str) -> bool:
+    i, n, env_depth = 0, len(latex_clean), 0
+    while i < n:
+        if latex_clean[i] != "\\":
+            i += 1
+            continue
+        if i + 1 < n and latex_clean[i + 1] == "\\":
+            if env_depth == 0:
+                return True
+            i += 2
+            continue
+        if latex_clean.startswith("\\begin{", i):
+            end_b = latex_clean.find("}", i + 7)
+            if end_b != -1:
+                env_depth += 1
+                i = end_b + 1
+                continue
+        if latex_clean.startswith("\\end{", i):
+            end_b = latex_clean.find("}", i + 5)
+            if end_b != -1:
+                env_depth = max(0, env_depth - 1)
+                i = end_b + 1
+                continue
+        i += 2
+    return False
+
+
+def _sanitize_pandoc_stderr(stderr_txt: str, temp_dir: str = "") -> str:
+    txt = str(stderr_txt or "").strip()
+    if not txt:
+        return ""
+    if temp_dir:
+        for variant in {temp_dir, temp_dir.replace("\\", "/")}:
+            txt = re.sub(
+                re.escape(variant) + r"[^\s\"'<>|)\]},;]*",
+                "<path>",
+                txt,
+                flags=re.I if os.name == "nt" else 0,
+            )
+    for rx in _STDERR_PATH_RES:
+        txt = rx.sub("<path>", txt)
+    return re.sub(r"\s+", " ", txt).strip()[:240]
+
+
+def _find_pandoc_exe() -> str:
+    found = shutil.which("pandoc")
+    if found and os.path.isfile(found):
+        return found
+    candidates = [
+        os.path.join(sys.base_prefix, "Library", "bin", "pandoc.exe"),
+        os.path.join(sys.prefix, "Library", "bin", "pandoc.exe"),
+        r"C:\Program Files\Pandoc\pandoc.exe",
+        os.path.expandvars(r"%LOCALAPPDATA%\Pandoc\pandoc.exe"),
+        "/opt/homebrew/bin/pandoc",
+        "/usr/local/bin/pandoc",
+    ]
+    for cand in candidates:
+        if cand and os.path.isfile(cand):
+            return cand
+    return ""
+
+
+def _find_office_mml2omml_xsl() -> str:
+    candidates = [
+        r"C:\Program Files\Microsoft Office\root\Office16\MML2OMML.XSL",
+        r"C:\Program Files (x86)\Microsoft Office\root\Office16\MML2OMML.XSL",
+        r"C:\Program Files\Microsoft Office\Office16\MML2OMML.XSL",
+        r"C:\Program Files (x86)\Microsoft Office\Office16\MML2OMML.XSL",
+        r"C:\Program Files\Microsoft Office\root\Office15\MML2OMML.XSL",
+        r"C:\Program Files (x86)\Microsoft Office\root\Office15\MML2OMML.XSL",
+        r"C:\Program Files\Microsoft Office\Office15\MML2OMML.XSL",
+        r"C:\Program Files (x86)\Microsoft Office\Office15\MML2OMML.XSL",
+    ]
+    for cand in candidates:
+        if os.path.isfile(cand):
+            return cand
+    return ""
+
+
+def _combine_omaths(oms: list):
+    if len(oms) == 1:
+        return copy.deepcopy(oms[0])
+    wrap = etree.Element(f"{M}oMath", nsmap={"m": M_NS, "w": W_NS})
+    eq_arr = etree.SubElement(wrap, f"{M}eqArr")
+    for item in oms:
+        row_e = etree.SubElement(eq_arr, f"{M}e")
+        for ch in list(item):
+            row_e.append(copy.deepcopy(ch))
+    return wrap
+
+
+def _finalize_omml_result(om, latex_clean: str, display: bool, engine: str) -> dict:
+    _strip_bookmarks(om)
+    etree.cleanup_namespaces(om)
+    _validate_omml_subtree(om, "latex_to_omml")
+    omml_xml = _serialize_omml_xml(om)
+    if not omml_xml:
+        raise ValueError("转换后的 Word 公式 XML 为空或超过 64KB 安全上限")
+    return {
+        "ok": True,
+        "ommlXml": omml_xml,
+        "mathml": omml_to_mathml(om, display),
+        "latex": latex_clean,
+        "roundtripLatex": _omml_to_latex(om),
+        "engine": engine,
+    }
+
+
+def _latex_to_omml_pandoc(latex_clean: str, display: bool, pandoc_exe: str) -> dict:
+    pandoc_latex = latex_clean
+    if display and _has_top_level_line_break(latex_clean):
+        pandoc_latex = f"\\begin{{aligned}}\n{latex_clean}\n\\end{{aligned}}"
+    tex_src = f"$$\n{pandoc_latex}\n$$\n" if display else f"${pandoc_latex}$\n"
+    with tempfile.TemporaryDirectory(prefix="pp_omml_") as td:
+        out_docx = os.path.join(td, "formula.docx")
+        run_kw = {
+            "input": tex_src.encode("utf-8"),
+            "cwd": td,
+            "capture_output": True,
+            "timeout": 10,
+            "shell": False,
+        }
+        if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+            run_kw["creationflags"] = subprocess.CREATE_NO_WINDOW
+        proc = subprocess.run(
+            [pandoc_exe, "--sandbox", "--from=latex", "--to=docx", "-o", out_docx],
+            **run_kw,
+        )
+        stderr_raw = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+        stderr_safe = _sanitize_pandoc_stderr(stderr_raw, td)
+        if proc.returncode != 0 or not os.path.isfile(out_docx):
+            detail = stderr_safe or f"退出码 {proc.returncode}"
+            raise ValueError(f"Pandoc 解析 LaTeX 失败: {detail}")
+        if "Could not load include file" in stderr_raw or "Could not fetch resource" in stderr_raw:
+            raise ValueError(f"Pandoc 沙箱已拦截外部文件或资源访问: {stderr_safe}")
+        with zipfile.ZipFile(out_docx, "r") as zin:
+            if "word/document.xml" not in zin.namelist():
+                raise ValueError("Pandoc 输出缺少 word/document.xml")
+            doc_root = _parse_xml_safe(_read_zip_capped(zin, "word/document.xml"))
+    if doc_root.find(f".//{W}drawing") is not None or doc_root.find(f".//{W}pict") is not None:
+        raise ValueError("Pandoc 输出包含非公式图形对象（已拦截）")
+    for t_el in doc_root.findall(f".//{W}t"):
+        if (t_el.text or "").strip() and not any(anc.tag == f"{M}oMath" for anc in t_el.iterancestors()):
+            raise ValueError("Pandoc 输出包含脱离数学模式的非公式文本（已拦截）")
+    oms = doc_root.findall(f".//{M}oMath")
+    if not oms:
+        detail = stderr_safe or "未生成有效 <m:oMath> 节点"
+        raise ValueError(f"Pandoc 未能将 LaTeX 转为 Word 公式: {detail}")
+    return _finalize_omml_result(_combine_omaths(oms), latex_clean, display, "pandoc")
+
+
+def _mathml_to_omml_office_xsl(mathml_fallback: str, latex_clean: str, display: bool, xsl_path: str) -> dict:
+    raw_bytes = mathml_fallback.strip().encode("utf-8")
+    if len(raw_bytes) > MAX_EXTRA_OMML_BYTES:
+        raise ValueError("MathML 回退内容超过 64KB 安全上限")
+    upper_bytes = raw_bytes.upper()
+    if b"<!DOCTYPE" in upper_bytes or b"<!ENTITY" in upper_bytes:
+        raise ValueError("MathML 含非法 DOCTYPE/ENTITY 声明（已拦截 XXE）")
+    try:
+        mml_root = etree.fromstring(raw_bytes, parser=_EXTRA_OMML_PARSER)
+    except etree.XMLSyntaxError as exc:
+        raise ValueError(f"MathML 语法非法: {exc}") from exc
+    transform = _OFFICE_XSLT_CACHE.get(xsl_path)
+    if transform is None:
+        xsl_doc = etree.parse(xsl_path, parser=SAFE_XML_PARSER)
+        transform = etree.XSLT(xsl_doc, access_control=etree.XSLTAccessControl.DENY_ALL)
+        _OFFICE_XSLT_CACHE[xsl_path] = transform
+    res = transform(mml_root)
+    res_root = res.getroot() if res is not None else None
+    if res_root is None:
+        raise ValueError("Office MML2OMML.XSL 转换结果为空")
+    if res_root.tag == f"{M}oMath":
+        om = copy.deepcopy(res_root)
+    elif res_root.tag == f"{M}oMathPara":
+        oms = res_root.findall(f"{M}oMath")
+        if not oms:
+            raise ValueError("Office MML2OMML.XSL 输出缺少 <m:oMath>")
+        om = _combine_omaths(oms)
+    else:
+        oms = res_root.findall(f".//{M}oMath")
+        if not oms:
+            raise ValueError(f"Office MML2OMML.XSL 输出不含 <m:oMath>（根节点 {res_root.tag}）")
+        om = _combine_omaths(oms)
+    return _finalize_omml_result(om, latex_clean, display, "office_xsl")
+
+
+def latex_to_omml(latex: str, display: bool = False, mathml_fallback: str = "") -> dict:
+    if not isinstance(latex, str):
+        raise ValueError("公式 LaTeX 必须为字符串")
+    if "\x00" in latex:
+        raise ValueError("公式 LaTeX 包含非法空字节")
+    latex_clean = latex.strip()
+    if not latex_clean:
+        raise ValueError("公式 LaTeX 内容不能为空")
+    if len(latex_clean) > MAX_LATEX_CHARS:
+        raise ValueError(f"公式 LaTeX 长度超过 {MAX_LATEX_CHARS} 字符安全上限")
+    _validate_latex_math_input(latex_clean)
+    mml_str = mathml_fallback if isinstance(mathml_fallback, str) else ""
+
+    pandoc_exe = _find_pandoc_exe()
+    pandoc_err = ""
+    if pandoc_exe:
+        try:
+            return _latex_to_omml_pandoc(latex_clean, bool(display), pandoc_exe)
+        except subprocess.TimeoutExpired:
+            pandoc_err = "Pandoc 转换超时（>10s）"
+        except Exception as exc:
+            pandoc_err = str(exc)
+
+    xsl_path = _find_office_mml2omml_xsl()
+    xsl_err = ""
+    if xsl_path and mml_str.strip():
+        try:
+            return _mathml_to_omml_office_xsl(mml_str, latex_clean, bool(display), xsl_path)
+        except Exception as exc:
+            xsl_err = str(exc)
+
+    if pandoc_err:
+        msg = f"LaTeX 转 Word 公式失败，请检查 LaTeX 语法是否正确（{pandoc_err}）"
+        if xsl_err:
+            msg += f"；Office MML2OMML 回退失败（{xsl_err}）"
+        raise ValueError(msg)
+    detail = f"（回退失败：{xsl_err}）" if xsl_err else ""
+    raise ValueError(f"未检测到 Pandoc 且无法使用 Office MML2OMML 回退转换{detail}，请安装 Pandoc 或检查 LaTeX 语法后重试")
+
+
 INLINE_TAG_TOKEN_RE = re.compile(r"(⟦公式(\d+)⟧|⟦粘贴公式([1-9]\d?)⟧|<(/)?(b|i|sup|sub)>)")
 
 
@@ -1902,7 +2172,12 @@ def _replace_p_runs_preserving_props(
                 _append_text_run(p, ev[1], dom_rpr, bold=b, italic=itl, vert_align=va)
             elif ev[0] == "math":
                 mi, raw_tok, (b, itl, va) = ev[1], ev[2], ev[3]
-                if 1 <= mi <= len(orig_maths):
+                if extra_ommls and raw_tok in extra_ommls:
+                    node = copy.deepcopy(extra_ommls[raw_tok])
+                    _strip_bookmarks(node)
+                    used_maths.add(mi)
+                    p.append(node)
+                elif 1 <= mi <= len(orig_maths):
                     node = copy.deepcopy(orig_maths[mi - 1])
                     if mi in used_maths:
                         _strip_bookmarks(node)
@@ -1960,6 +2235,19 @@ def _make_new_paragraph(body, ref_idx: int, text: str, role: str, spec: dict, st
     if spec:
         _apply_role_spec_to_p(new_p, role or "paragraph", spec, style_ids)
     return new_p
+
+
+def _replace_omath_in_para(omp, new_om):
+    insert_at = None
+    for ch in list(omp):
+        if _local(ch.tag) == "oMath":
+            if insert_at is None:
+                insert_at = list(omp).index(ch)
+            omp.remove(ch)
+    if insert_at is None:
+        omp.append(new_om)
+    else:
+        omp.insert(insert_at, new_om)
 
 
 def patch_docx(docx_path: str, payload: dict, *, force=None) -> dict:
@@ -2057,6 +2345,32 @@ def patch_docx(docx_path: str, payload: dict, *, force=None) -> dict:
                 _apply_tbl_spec(target, spec)
         else:
             raise ValueError(f"不支持修改该类型节点: {loc}")
+    elif op == "update_math":
+        omml_xml = payload.get("ommlXml")
+        if not isinstance(omml_xml, str) or not omml_xml.strip():
+            raise ValueError("update_math 缺少有效的 ommlXml 参数")
+        new_om = _parse_extra_ommls({"⟦公式1⟧": omml_xml})["⟦公式1⟧"]
+        if loc == "p":
+            omp = target.find(f"{M}oMathPara")
+            if omp is None:
+                raise ValueError("该段落不含可原地替换的 Word 独立公式 <m:oMathPara>")
+            _replace_omath_in_para(omp, new_om)
+        elif loc == "tbl":
+            if len(target.findall(f"{W}tr")) != 1:
+                raise ValueError("该表格不是可原地替换的单行 Word 公式表")
+            omp = target.find(f".//{M}oMathPara")
+            if omp is not None:
+                _replace_omath_in_para(omp, new_om)
+            else:
+                om = target.find(f".//{M}oMath")
+                if om is None:
+                    raise ValueError("该表格不是可原地替换的 Word 公式表")
+                parent = om.getparent()
+                idx_in_parent = list(parent).index(om)
+                parent.remove(om)
+                parent.insert(idx_in_parent, new_om)
+        else:
+            raise ValueError("该块不是可原地替换的 Word 原生公式块")
     else:
         raise ValueError(f"未知操作类型: {op}")
 
@@ -2380,6 +2694,16 @@ if __name__ == "__main__":
             out = extract_text(sys.argv[2])
         elif cmd == "read-media":
             out = read_media(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "")
+        elif cmd == "latex-to-omml":
+            payload = json.loads(sys.stdin.read() or "{}")
+            if not isinstance(payload, dict):
+                raise ValueError("latex-to-omml 输入必须为 JSON 对象")
+            raw_mml = payload.get("mathml", "")
+            if raw_mml is None:
+                raw_mml = ""
+            if not isinstance(raw_mml, str):
+                raise ValueError("mathml 参数必须为字符串")
+            out = latex_to_omml(payload.get("latex"), bool(payload.get("display", False)), raw_mml)
         else:
             raise ValueError(f"Unknown command: {cmd}")
         print(json.dumps(out, ensure_ascii=False))
