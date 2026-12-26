@@ -783,14 +783,14 @@ def verify_close_dark_drop_and_review(cdp: CDP, work_dir: Path, base_url: str):
     })()""")
     assert copied_formula.startswith("$") and "\\mathbf{w}" in copied_formula and copied_formula.endswith("$"), f"Formula copy failed: {copied_formula!r}"
 
-    # Progress bookmark: mark block -> ribbon + breadcrumb jump pill -> verify highlight & no error toast -> cancel cleanly
+    # Progress bookmark: mark block -> ribbon + bottom badge jump pill (next to pending tags, top crumb stays clean) -> verify highlight & cancel cleanly
     cdp.eval("document.querySelectorAll('.paper-block')[1].querySelector('.blk-bm-btn').click()")
-    wait_for(cdp, "Boolean(document.querySelector('.bm-ribbon')) && Boolean(document.querySelector('.ol-bm-pill:not(.hidden)'))")
-    cdp.eval("document.querySelector('.ol-bm-pill').click()")
+    wait_for(cdp, "Boolean(document.querySelector('.bm-ribbon')) && Boolean(document.querySelector('#paperPageBadge .pb-bm-pill')) && Boolean(document.querySelector('#outlineBookmarkPill.hidden'))")
+    cdp.eval("document.querySelector('#paperPageBadge .pb-bm-pill').click()")
     wait_for(cdp, "document.querySelectorAll('.paper-block')[1].classList.contains('prop-jump-highlight')")
     assert cdp.eval("!(document.getElementById('toast') && document.getElementById('toast').textContent.includes('未在当前视图找到'))"), "Bookmark jump unexpectedly showed missing-block toast"
     cdp.eval("document.querySelector('.bm-ribbon .bm-btn-clear').click()")
-    wait_for(cdp, "!document.querySelector('.bm-ribbon') && Boolean(document.querySelector('.ol-bm-pill.hidden'))")
+    wait_for(cdp, "!document.querySelector('.bm-ribbon') && !document.querySelector('#paperPageBadge .pb-bm-pill')")
 
     # Stage G: Subagent model picker (26px topbar height, live pull, custom add/remove, rail sync, Escape focus restore)
     btn_h = cdp.eval("Math.round(document.getElementById('btnAgentModel').getBoundingClientRect().height)")

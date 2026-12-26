@@ -2006,8 +2006,23 @@
       const revTxt = revN
         ? ` <span class="pb-review-pill" title="点击跳转到待验收提案">· ✦ ${revN} 待验收</span>`
         : '';
+      let bmTxt = '';
+      if (currentBookmark && typeof currentBookmark === 'object') {
+        const headingTxt = String(currentBookmark.heading || '').trim();
+        const shortHeading = headingTxt
+          ? (headingTxt.length > 14 ? `${headingTxt.slice(0, 13).trimEnd()}…` : headingTxt)
+          : '此处';
+        const timeStr = formatBookmarkTime(currentBookmark.updatedAt || currentBookmark.savedAt || currentBookmark.createdAt);
+        const bmTitle = [
+          timeStr ? `上次改到这里（${timeStr}）` : '上次改到这里',
+          headingTxt ? `章节：${headingTxt}` : '',
+          currentBookmark.note ? `备忘：${String(currentBookmark.note).trim()}` : '',
+          currentBookmark.snippet ? `摘录：${String(currentBookmark.snippet).trim()}` : '',
+        ].filter(Boolean).join('\n');
+        bmTxt = ` <button type="button" class="pb-bm-pill" title="${escHtml(bmTitle)}" aria-label="跳转到上次修改位置">📍 上次改到 ${escHtml(shortHeading)}</button>`;
+      }
       const modeBtnHtml = `<button type="button" class="pb-mode-toggle${a4PagedMode ? ' is-paged' : ''}" title="切换视觉 A4 分页纸面或连续纸面">${a4PagedMode ? '📄 A4分页' : '📜 连续'}</button>`;
-      const nextHtml = `<span class="pb-num">第 ${cur} / ${totalPages} 页</span>${modeBtnHtml}${revTxt}${figTxt}${warnTxt}`;
+      const nextHtml = `<span class="pb-num">第 ${cur} / ${totalPages} 页</span>${modeBtnHtml}${revTxt}${figTxt}${bmTxt}${warnTxt}`;
       if (nextHtml !== lastPageBadgeHtml) {
         pageBadgeEl.innerHTML = nextHtml;
         lastPageBadgeHtml = nextHtml;
@@ -3555,6 +3570,7 @@
         else el.appendChild(ribbon);
       } finally {
         if (vpAnchor) restoreViewportAnchor(vpAnchor);
+        updatePageBadge();
       }
     }
 
@@ -3827,6 +3843,12 @@
       pageBadgeEl.addEventListener('click', (e) => {
         if (e.target.closest('.pb-mode-toggle')) {
           setA4PagedMode(!a4PagedMode);
+          return;
+        }
+        if (e.target.closest('.pb-bm-pill')) {
+          if (!scrollToBookmark() && onReadOnlyNotice) {
+            onReadOnlyNotice('未在当前视图找到上次书签位置（对应段落可能已被删改）');
+          }
           return;
         }
         if (e.target.closest('.pb-review-pill') && onOpenReviewDrawer) {

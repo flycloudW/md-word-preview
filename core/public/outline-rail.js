@@ -452,34 +452,17 @@
       if (destroyed) return;
       bookmark = (bm && typeof bm === 'object') ? bm : null;
       onBookmarkJump = typeof onJump === 'function' ? onJump : null;
-      if (!bookmark) {
-        crumb.bmPill.classList.add('hidden');
-        crumb.bmPill.textContent = '';
-        crumb.bmPill.title = '';
-      } else {
-        ensureBmPillFallbackStyle();
-        const headingTxt = String(bookmark.heading || '').trim();
-        const shortHeading = headingTxt ? truncateSeg(headingTxt, 14) : '此处';
-        crumb.bmPill.textContent = `📍 上次改到 ${shortHeading}`;
-        const timeStr = formatBookmarkMetaTime(bookmark.updatedAt || bookmark.savedAt || bookmark.createdAt);
-        const parts = [
-          timeStr ? `上次改到这里（${timeStr}）` : '上次改到这里',
-          headingTxt ? `章节：${headingTxt}` : '',
-          bookmark.note ? `备忘：${String(bookmark.note).trim()}` : '',
-          bookmark.snippet ? `摘录：${String(bookmark.snippet).trim()}` : '',
-        ].filter(Boolean);
-        crumb.bmPill.title = parts.join('\n');
-        crumb.bmPill.classList.remove('hidden');
-      }
+      crumb.bmPill.classList.add('hidden');
+      crumb.bmPill.textContent = '';
+      crumb.bmPill.title = '';
       syncRailState();
     }
 
     function syncRailState() {
       const hasHeadings = headings.length > 0;
-      const hasBookmark = Boolean(bookmark);
       const openNow = hasHeadings && (hoverOpen || popoverPinned);
       rail.railEl.classList.toggle('hidden', !hasHeadings);
-      crumb.bar.classList.toggle('hidden', !hasHeadings && !hasBookmark);
+      crumb.bar.classList.toggle('hidden', !hasHeadings);
       crumb.btn.classList.toggle('hidden', !hasHeadings);
       crumb.badge.classList.toggle('hidden', !hasHeadings);
       rail.railEl.classList.toggle('is-open', openNow);

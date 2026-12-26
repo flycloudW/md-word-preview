@@ -1059,6 +1059,19 @@ body.vscode-high-contrast .ext-badge-docx { background: rgba(52, 211, 153, 0.14)
   border-color: var(--wp-accent); color: var(--wp-accent-hover);
 }
 .pb-mode-toggle:focus-visible { outline: 2px solid var(--wp-accent); outline-offset: 1px; }
+.pb-bm-pill {
+  height: 20px; max-width: 175px; padding: 0 7px; border-radius: 99px;
+  border: 1px solid var(--wp-accent-border);
+  background: var(--wp-accent-soft); color: var(--wp-accent);
+  font-family: inherit; font-size: 10.5px; font-weight: 600; line-height: 1;
+  display: inline-flex; align-items: center; gap: 2px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  cursor: pointer; transition: background .12s ease, border-color .12s ease, color .12s ease;
+}
+.pb-bm-pill:hover {
+  border-color: var(--wp-accent); color: var(--wp-accent-hover);
+}
+.pb-bm-pill:focus-visible { outline: 2px solid var(--wp-accent); outline-offset: 1px; }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) .paper-page { --page-border-color: rgba(0, 0, 0, 0.45); }
   :root:not([data-theme="light"]) .pb-gap {
