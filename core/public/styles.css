@@ -631,15 +631,22 @@ body.vscode-high-contrast .ext-badge-docx { background: rgba(52, 211, 153, 0.14)
 
 /* === 仿 Word 纸面块编辑模式 === */
 .paper-canvas {
-  flex: 1; overflow: auto; background: var(--wp-canvas); padding: 18px 14px 56px;
+  flex: 1; overflow-y: auto; overflow-x: hidden; background: var(--wp-canvas); padding: 18px 14px 56px;
   display: block;
 }
 .paper-page {
-  --page-pad-x: clamp(20px, 6.2%, 68px);
+  --page-pad-x: clamp(20px, 9.8%, 116px);
+  --page-pad-top: 32px;
+  --page-pad-bottom: 30px;
+  --page-border-color: rgba(16, 24, 40, 0.09);
   width: min(100%, 794px); min-height: 920px; height: auto; margin: 0 auto;
   background: #ffffff; color: #111111; border-radius: 3px;
-  border: 1px solid rgba(16, 24, 40, 0.06); box-shadow: var(--wp-shadow-page);
-  padding: 26px var(--page-pad-x) 36px; overflow-x: clip;
+  border: 1px solid var(--page-border-color); box-shadow: var(--wp-shadow-page);
+  padding: var(--page-pad-top) var(--page-pad-x) var(--page-pad-bottom);
+  overflow-x: visible;
+}
+.paper-page.is-continuous-mode {
+  overflow-x: clip;
 }
 .paper-running-header {
   text-align: center; font-family: "Times New Roman", "SimSun", "Songti SC", "Noto Serif CJK SC", serif; font-size: 12px;
@@ -851,7 +858,7 @@ body.vscode-high-contrast .ext-badge-docx { background: rgba(52, 211, 153, 0.14)
   font-size: 11.5px; line-height: 1.5; font-weight: 500;
 }
 
-.paper-h { margin: 0; font-weight: 700; color: #18181b; }
+.paper-h { margin: 0; font-weight: 700; color: #18181b; word-break: break-word; }
 .paper-h1 { font-family: var(--paper-font-h1); font-size: var(--paper-h1-size); text-align: var(--paper-h1-align); margin: 10px 0 14px; }
 .paper-h2 { font-family: var(--paper-font-h2); font-size: var(--paper-h2-size); text-align: var(--paper-h2-align); margin: 14px 0 6px; }
 .paper-h3 { font-family: var(--paper-font-h3); font-size: var(--paper-h3-size); text-align: var(--paper-h3-align); margin: 10px 0 4px; }
@@ -978,23 +985,51 @@ body.vscode-high-contrast .ext-badge-docx { background: rgba(52, 211, 153, 0.14)
 
 /* 纯视觉 A4 分页断层与右下角页码（不写入 .md 源码） */
 .paper-page-break {
-  margin: 14px calc(var(--page-pad-x) * -1 - 2px) 12px;
+  margin: 0 calc(var(--page-pad-x-px, var(--page-pad-x)) * -1);
+  background: transparent;
   user-select: none; pointer-events: none;
 }
-.pb-footer, .paper-final-footer {
-  text-align: center; font-family: "Times New Roman", "SimSun", serif; font-size: 12px;
-  color: #333333; padding: 14px var(--page-pad-x) 18px; background: #ffffff;
-  user-select: none; pointer-events: none;
+.pb-spacer {
+  background: #ffffff;
+  width: 100%;
+}
+.pb-footer {
+  text-align: center; font-family: "Times New Roman", "SimSun", "Songti SC", "Noto Serif CJK SC", serif;
+  font-size: 12px; line-height: 1.4; color: #3f3f46; background: #ffffff;
+  min-height: calc(var(--page-pad-bottom, 30px) + 18px);
+  padding: 12px var(--page-pad-x-px, var(--page-pad-x)) max(12px, calc(var(--page-pad-bottom, 30px) * 0.55));
+  letter-spacing: 0.04em; user-select: none; pointer-events: none;
+}
+.paper-final-footer {
+  text-align: center; font-family: "Times New Roman", "SimSun", "Songti SC", "Noto Serif CJK SC", serif;
+  font-size: 12px; line-height: 1.4; color: #3f3f46; background: #ffffff;
+  min-height: 22px; padding: 24px 0 4px; margin-top: 8px;
+  letter-spacing: 0.04em; user-select: none; pointer-events: none;
 }
 .pb-gap {
-  height: 22px; background: var(--wp-canvas);
-  box-shadow: inset 0 7px 9px -7px rgba(0, 0, 0, 0.28), inset 0 -7px 9px -7px rgba(0, 0, 0, 0.22);
+  position: relative; height: 28px; margin: 0 -1px;
+  background: var(--wp-canvas);
+  border-top: 1px solid var(--page-border-color, rgba(16, 24, 40, 0.10));
+  border-bottom: 1px solid var(--page-border-color, rgba(16, 24, 40, 0.10));
+  box-shadow:
+    inset 0 8px 10px -6px rgba(16, 24, 40, 0.22),
+    inset 0 -5px 8px -6px rgba(16, 24, 40, 0.14);
+  display: flex; align-items: center; justify-content: center;
+}
+.pb-gap-label {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+  font-size: 10.5px; font-weight: 500; line-height: 1; letter-spacing: 0.03em;
+  color: var(--wp-text-secondary); padding: 3px 9px; border-radius: 99px;
+  background: var(--wp-surface-subtle); border: 1px solid var(--wp-border);
 }
 .pb-header {
-  text-align: center; font-family: "Times New Roman", "SimSun", serif; font-size: 12px;
-  color: #444444; background: #ffffff;
-  padding: 22px 0 6px; margin: 0 var(--page-pad-x) 18px;
-  border-bottom: 0.75px solid #222222; letter-spacing: 0.02em;
+  text-align: center; font-family: "Times New Roman", "SimSun", "Songti SC", "Noto Serif CJK SC", serif;
+  font-size: 12px; color: #444444; background: #ffffff;
+  padding: var(--page-pad-top, 32px) 0 6px;
+  margin: 0 var(--page-pad-x-px, var(--page-pad-x)) 22px;
+  border-bottom: 0.75px solid #222222;
+  min-height: calc(var(--page-pad-top, 32px) + 22px);
+  letter-spacing: 0.02em;
 }
 .paper-page-badge {
   position: absolute; right: 12px; bottom: 38px; z-index: 25;
@@ -1005,6 +1040,38 @@ body.vscode-high-contrast .ext-badge-docx { background: rgba(52, 211, 153, 0.14)
   color: var(--wp-text); font-size: 11.5px; font-weight: 600;
   display: inline-flex; align-items: center; justify-content: flex-end; flex-wrap: wrap;
   gap: 4px; user-select: none;
+}
+.pb-mode-toggle {
+  margin-left: 2px; height: 20px; padding: 0 7px; border-radius: 99px;
+  border: 1px solid var(--wp-border-strong);
+  background: var(--wp-surface-subtle); color: var(--wp-text-secondary);
+  font-family: inherit; font-size: 10.5px; font-weight: 600; line-height: 1;
+  display: inline-flex; align-items: center; gap: 3px; white-space: nowrap;
+  cursor: pointer; transition: background .12s ease, border-color .12s ease, color .12s ease;
+}
+.pb-mode-toggle:hover {
+  background: var(--wp-surface-hover); border-color: var(--wp-accent-border); color: var(--wp-text);
+}
+.pb-mode-toggle.is-paged {
+  background: var(--wp-accent-soft); border-color: var(--wp-accent-border); color: var(--wp-accent);
+}
+.pb-mode-toggle.is-paged:hover {
+  border-color: var(--wp-accent); color: var(--wp-accent-hover);
+}
+.pb-mode-toggle:focus-visible { outline: 2px solid var(--wp-accent); outline-offset: 1px; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .paper-page { --page-border-color: rgba(0, 0, 0, 0.45); }
+  :root:not([data-theme="light"]) .pb-gap {
+    box-shadow: inset 0 9px 12px -5px rgba(0, 0, 0, 0.65), inset 0 -6px 10px -5px rgba(0, 0, 0, 0.48);
+  }
+}
+:root[data-theme="dark"] .paper-page,
+body.vscode-dark .paper-page,
+body.vscode-high-contrast .paper-page { --page-border-color: rgba(0, 0, 0, 0.45); }
+:root[data-theme="dark"] .pb-gap,
+body.vscode-dark .pb-gap,
+body.vscode-high-contrast .pb-gap {
+  box-shadow: inset 0 9px 12px -5px rgba(0, 0, 0, 0.65), inset 0 -6px 10px -5px rgba(0, 0, 0, 0.48);
 }
 .pb-warn-pill {
   color: var(--wp-amber); cursor: pointer; font-weight: 600;

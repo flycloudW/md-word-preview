@@ -1041,6 +1041,27 @@
     sheetEl.style.setProperty('--paper-h1-align', (p.h1 && p.h1.align) || 'center');
     sheetEl.style.setProperty('--paper-h2-align', (p.h2 && p.h2.align) || 'left');
     sheetEl.style.setProperty('--paper-h3-align', (p.h3 && p.h3.align) || 'left');
+
+    const PX_PER_CM = 794 / 21.0;
+    const ml = Math.max(0.8, Math.min(5.0, Number(p.margin_left_cm) || 3.17));
+    const mr = Math.max(0.8, Math.min(5.0, Number(p.margin_right_cm) || 3.17));
+    const mt = Math.max(0.5, Math.min(6.0, Number(p.margin_top_cm) || 2.54));
+    const mb = Math.max(0.5, Math.min(6.0, Number(p.margin_bottom_cm) || 2.54));
+    const avgXCm = (ml + mr) / 2;
+    const padXMaxPx = Math.round(Math.max(24, Math.min(126, avgXCm * PX_PER_CM)));
+    const padXPct = Math.max(4.5, Math.min(11.5, (avgXCm / 21.0) * 65)).toFixed(2);
+    const padTopPx = Math.round(Math.max(18, Math.min(48, mt * PX_PER_CM * 0.35)));
+    const padBotPx = Math.round(Math.max(16, Math.min(44, mb * PX_PER_CM * 0.32)));
+    const pageTarget = (sheetEl.closest && sheetEl.closest('.paper-page')) || sheetEl;
+    pageTarget.style.setProperty('--page-pad-x', `clamp(20px, ${padXPct}%, ${padXMaxPx}px)`);
+    pageTarget.style.setProperty('--page-pad-top', `${padTopPx}px`);
+    pageTarget.style.setProperty('--page-pad-bottom', `${padBotPx}px`);
+    if (typeof getComputedStyle === 'function') {
+      const padL = parseFloat(getComputedStyle(pageTarget).paddingLeft);
+      if (Number.isFinite(padL) && padL > 0) {
+        pageTarget.style.setProperty('--page-pad-x-px', `${padL.toFixed(2)}px`);
+      }
+    }
   }
 
   function autoResize(ta) {
@@ -1486,6 +1507,7 @@
         block,
         isDocx,
         isTex,
+        docPath,
         initialRole: curRole,
         renderInlineMathHtml: (tex) => renderKatex(tex, false),
         sanitizeDocxMathHtml,
@@ -1916,8 +1938,32 @@
     let openBlockTagIdx = -1;
     let paginateTimer = null;
     let scrollRaf = 0;
+    const A4_PAGED_STORAGE_KEY = 'pp_a4_paged_v1';
+    const readSavedA4PagedMode = () => {
+      try { return localStorage.getItem(A4_PAGED_STORAGE_KEY) !== '0'; } catch { return true; }
+    };
+    const writeSavedA4PagedMode = (val) => {
+      try { localStorage.setItem(A4_PAGED_STORAGE_KEY, val ? '1' : '0'); } catch {}
+    };
+    let a4PagedMode = readSavedA4PagedMode();
     const undoStack = [];
     const imgCache = new Map();
+
+    function syncPagedModeClass() {
+      const pageEl = sheetEl && sheetEl.closest ? sheetEl.closest('.paper-page') : null;
+      if (pageEl) pageEl.classList.toggle('is-continuous-mode', !a4PagedMode);
+    }
+
+    function syncResolvedPagePadX() {
+      const pageEl = sheetEl && sheetEl.closest ? sheetEl.closest('.paper-page') : null;
+      if (!pageEl || typeof getComputedStyle !== 'function') return;
+      const padL = parseFloat(getComputedStyle(pageEl).paddingLeft);
+      if (Number.isFinite(padL) && padL > 0) {
+        pageEl.style.setProperty('--page-pad-x-px', `${padL.toFixed(2)}px`);
+      }
+    }
+
+    syncPagedModeClass();
 
     function clearImgCache() {
       for (const u of imgCache.values()) URL.revokeObjectURL(u);
@@ -1925,8 +1971,8 @@
     }
 
     function getPageBodyHeightPx() {
-      const mt = Number(currentPreset && currentPreset.margin_top_cm) || 3.0;
-      const mb = Number(currentPreset && currentPreset.margin_bottom_cm) || 3.0;
+      const mt = Number(currentPreset && currentPreset.margin_top_cm) || 2.54;
+      const mb = Number(currentPreset && currentPreset.margin_bottom_cm) || 2.54;
       const usableMm = Math.max(150, 297 - (mt + mb) * 10);
       const baseH = (usableMm / 25.4) * 96 - 12;
       const sheetW = sheetEl.clientWidth || 567;
@@ -1934,9 +1980,11 @@
       return Math.round(baseH * narrowScale);
     }
 
+    let lastPageBadgeHtml = '';
+
     function updatePageBadge() {
       if (!pageBadgeEl) return;
-      if (!blocks.length) { pageBadgeEl.classList.add('hidden'); return; }
+      if (!blocks.length) { lastPageBadgeHtml = ''; pageBadgeEl.classList.add('hidden'); return; }
       const probeY = container.scrollTop + Math.min(220, container.clientHeight * 0.32);
       let cur = 1;
       for (let i = 0; i < pageTops.length; i++) {
@@ -1958,7 +2006,12 @@
       const revTxt = revN
         ? ` <span class="pb-review-pill" title="点击跳转到待验收提案">· ✦ ${revN} 待验收</span>`
         : '';
-      pageBadgeEl.innerHTML = `<span class="pb-num">第 ${cur} / ${totalPages} 页</span>${revTxt}${figTxt}${warnTxt}`;
+      const modeBtnHtml = `<button type="button" class="pb-mode-toggle${a4PagedMode ? ' is-paged' : ''}" title="切换视觉 A4 分页纸面或连续纸面">${a4PagedMode ? '📄 A4分页' : '📜 连续'}</button>`;
+      const nextHtml = `<span class="pb-num">第 ${cur} / ${totalPages} 页</span>${modeBtnHtml}${revTxt}${figTxt}${warnTxt}`;
+      if (nextHtml !== lastPageBadgeHtml) {
+        pageBadgeEl.innerHTML = nextHtml;
+        lastPageBadgeHtml = nextHtml;
+      }
       pageBadgeEl.classList.remove('hidden');
     }
 
@@ -2125,19 +2178,18 @@
       return Boolean(el);
     }
 
-    function paginatePaper() {
+    function paginatePaper(opts = {}) {
+      clearTimeout(paginateTimer);
+      if (!container || container.clientHeight <= 0 || !sheetEl || sheetEl.clientWidth <= 0) return;
+      syncResolvedPagePadX();
       if (activeIdx >= 0 || openTagIdx >= 0 || openBlockTagIdx >= 0 || softUnlockIdx >= 0 || bookmarkNoteOpen) return;
-      const vpAnchor = pendingAnchorLock || captureViewportAnchor();
+      const vpAnchor = (opts && opts.vpAnchor) || pendingAnchorLock || captureViewportAnchor();
+      syncPagedModeClass();
       sheetEl.querySelectorAll('[data-visual-only="1"]').forEach((n) => n.remove());
       const nodes = Array.from(sheetEl.querySelectorAll('.paper-block'));
       if (!nodes.length) { totalPages = 1; pageTops = [0]; updatePageBadge(); return; }
 
       const limitH = getPageBodyHeightPx();
-      const evenHeader = (currentPreset && currentPreset.header_text) || chapterHeaderText || '学位论文';
-      const oddHeader = chapterHeaderText || evenHeader;
-      let curPage = 1;
-      let accH = 0;
-
       const contentHeightOf = (node) => {
         let h = node.getBoundingClientRect().height;
         node.querySelectorAll('[data-fig-ui="1"], [data-blk-ui="1"]:not(.blk-tag-btn), [data-prop-ui="1"], [data-bm-ui="1"]:not(.blk-bm-btn), .soft-unlock-bar').forEach((ui) => {
@@ -2145,37 +2197,96 @@
         });
         return Math.max(16, h);
       };
-
-      for (let i = 0; i < nodes.length; i++) {
-        const el = nodes[i];
+      const computeGroupH = (i, h) => {
         const blk = blocks[i];
         const nextEl = nodes[i + 1];
         const nextBlk = blocks[i + 1];
-        const h = contentHeightOf(el);
-        let groupH = h;
-        if (blk && blk.type === 'heading' && nextEl) groupH = h + Math.min(contentHeightOf(nextEl), 84);
-        else if (blk && blk.type === 'image' && nextBlk && nextBlk.type === 'caption' && nextEl) groupH = h + contentHeightOf(nextEl);
+        if (blk && blk.type === 'heading' && nextEl) return h + Math.min(contentHeightOf(nextEl), 84);
+        if (blk && blk.type === 'image' && nextBlk && nextBlk.type === 'caption' && nextEl) return h + contentHeightOf(nextEl);
+        if (blk && blk.type === 'caption' && nextBlk && nextBlk.type === 'table' && nextEl) return h + contentHeightOf(nextEl);
+        return h;
+      };
+      const shouldKeepAttached = (i, pageBlockCount) => (
+        pageBlockCount === 1
+        && i > 0
+        && blocks[i - 1]
+        && blocks[i - 1].type === 'caption'
+        && blocks[i]
+        && blocks[i].type === 'table'
+      );
 
-        if (accH > 0 && accH + groupH > limitH) {
+      if (!a4PagedMode) {
+        let curPage = 1;
+        let accH = 0;
+        let pageBlockCount = 0;
+        const pageStartNodes = [];
+        for (let i = 0; i < nodes.length; i++) {
+          const el = nodes[i];
+          const h = contentHeightOf(el);
+          const groupH = computeGroupH(i, h);
+          if (accH > 0 && accH + groupH > limitH && !shouldKeepAttached(i, pageBlockCount)) {
+            curPage++;
+            accH = 0;
+            pageBlockCount = 0;
+            pageStartNodes.push(el);
+          }
+          el.dataset.page = String(curPage);
+          accH += h;
+          pageBlockCount++;
+        }
+        if (vpAnchor) restoreViewportAnchor(vpAnchor);
+        totalPages = curPage;
+        const baseTop = container.getBoundingClientRect().top;
+        pageTops = [0];
+        pageStartNodes.forEach((el) => {
+          pageTops.push(Math.max(0, Math.round(el.getBoundingClientRect().top - baseTop + container.scrollTop - 10)));
+        });
+        checkMathOverflow();
+        updatePageBadge();
+        return;
+      }
+
+      const evenHeader = (currentPreset && currentPreset.header_text) || chapterHeaderText || '学位论文';
+      const oddHeader = chapterHeaderText || evenHeader;
+      const showPageNum = !(currentPreset && (currentPreset.show_page_number === false || currentPreset.page_number === false));
+      let curPage = 1;
+      let accH = 0;
+      let pageBlockCount = 0;
+
+      for (let i = 0; i < nodes.length; i++) {
+        const el = nodes[i];
+        const h = contentHeightOf(el);
+        const groupH = computeGroupH(i, h);
+
+        if (accH > 0 && accH + groupH > limitH && !shouldKeepAttached(i, pageBlockCount)) {
           const nextPage = curPage + 1;
+          const remH = Math.max(0, Math.min(Math.round(limitH * 0.55), Math.round(limitH - accH)));
+          const spacerHtml = remH > 4 ? `<div class="pb-spacer" style="height:${remH}px"></div>` : '';
+          const footTxt = showPageNum ? `- ${curPage} -` : '';
+          const hdrTxt = nextPage % 2 === 0 ? evenHeader : oddHeader;
           const brk = document.createElement('div');
           brk.className = 'paper-page-break';
           brk.setAttribute('data-visual-only', '1');
           brk.dataset.nextPage = String(nextPage);
-          const hdrTxt = nextPage % 2 === 0 ? evenHeader : oddHeader;
-          brk.innerHTML = `<div class="pb-footer">${curPage}</div><div class="pb-gap"></div><div class="pb-header">${escHtml(hdrTxt)}</div>`;
+          brk.innerHTML = `${spacerHtml}<div class="pb-footer">${footTxt}</div><div class="pb-gap"><span class="pb-gap-label">第 ${curPage} 页 · 第 ${nextPage} 页</span></div><div class="pb-header">${escHtml(hdrTxt)}</div>`;
           sheetEl.insertBefore(brk, el);
           curPage = nextPage;
           accH = 0;
+          pageBlockCount = 0;
         }
         el.dataset.page = String(curPage);
         accH += h;
+        pageBlockCount++;
       }
 
       const endFoot = document.createElement('div');
       endFoot.className = 'paper-final-footer';
       endFoot.setAttribute('data-visual-only', '1');
-      endFoot.textContent = String(curPage);
+      if (curPage === 1 && accH < limitH) {
+        const shortGap = Math.max(8, Math.min(Math.round(limitH * 0.72), Math.round(limitH - accH)));
+        endFoot.style.marginTop = `${shortGap}px`;
+      }
+      endFoot.textContent = showPageNum ? `- ${curPage} -` : '';
       sheetEl.appendChild(endFoot);
       if (vpAnchor) restoreViewportAnchor(vpAnchor);
 
@@ -2188,6 +2299,23 @@
       });
       checkMathOverflow();
       updatePageBadge();
+    }
+
+    function setA4PagedMode(next) {
+      const vpAnchor = pendingAnchorLock || captureViewportAnchor();
+      a4PagedMode = Boolean(next);
+      writeSavedA4PagedMode(a4PagedMode);
+      syncPagedModeClass();
+      if (activeIdx >= 0 || openTagIdx >= 0 || openBlockTagIdx >= 0 || softUnlockIdx >= 0 || bookmarkNoteOpen) {
+        if (!a4PagedMode) {
+          sheetEl.querySelectorAll('[data-visual-only="1"]').forEach((n) => n.remove());
+        }
+        if (vpAnchor) restoreViewportAnchor(vpAnchor);
+        updatePageBadge();
+        return a4PagedMode;
+      }
+      paginatePaper({ vpAnchor });
+      return a4PagedMode;
     }
 
     function schedulePaginate(delay = 40) {
@@ -3686,11 +3814,21 @@
     }, { passive: true });
 
     if (typeof ResizeObserver !== 'undefined') {
-      new ResizeObserver(() => schedulePaginate(120)).observe(container);
+      const ro = new ResizeObserver(() => {
+        syncResolvedPagePadX();
+        schedulePaginate(120);
+      });
+      ro.observe(container);
+      const pageEl = sheetEl && sheetEl.closest ? sheetEl.closest('.paper-page') : null;
+      if (pageEl && pageEl !== container) ro.observe(pageEl);
     }
 
     if (pageBadgeEl) {
       pageBadgeEl.addEventListener('click', (e) => {
+        if (e.target.closest('.pb-mode-toggle')) {
+          setA4PagedMode(!a4PagedMode);
+          return;
+        }
         if (e.target.closest('.pb-review-pill') && onOpenReviewDrawer) {
           onOpenReviewDrawer();
           return;
@@ -4061,6 +4199,8 @@
       restoreViewportAnchor,
       clearPendingAnchorLock,
       getPageCount() { return totalPages; },
+      isA4PagedMode() { return a4PagedMode; },
+      setA4PagedMode,
       getLiveContent,
       isEditing() { return activeIdx >= 0; },
       commitActive,

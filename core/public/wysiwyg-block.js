@@ -921,6 +921,7 @@
       pruneEmptyInline(beforeFrag);
       pruneEmptyInline(afterFrag);
       unwrapMatchingDescendants(midFrag, aliases);
+      pruneEmptyInline(midFrag);
 
       const hasBefore = hasMeaningfulContent(beforeFrag);
       const hasAfter = hasMeaningfulContent(afterFrag);
@@ -942,7 +943,23 @@
       }
       const midFirst = midFrag.firstChild;
       const midLast = midFrag.lastChild;
-      rep.appendChild(midFrag);
+      let midNode = midFrag;
+      if (midFirst) {
+        let anc = range.commonAncestorContainer;
+        while (anc && anc !== existing) {
+          if (
+            anc.nodeType === 1 &&
+            !(anc.classList && anc.classList.contains('wys-chip')) &&
+            !aliases.includes(String(anc.tagName || '').toUpperCase())
+          ) {
+            const wrapEl = anc.cloneNode(false);
+            wrapEl.appendChild(midNode);
+            midNode = wrapEl;
+          }
+          anc = anc.parentNode;
+        }
+      }
+      rep.appendChild(midNode);
       if (hasAfter) {
         const afterEl = existing.cloneNode(false);
         afterEl.appendChild(afterFrag);
@@ -1337,7 +1354,7 @@
     const {
       block, isDocx = false, isTex = false, initialRole = '',
       renderInlineMathHtml, sanitizeDocxMathHtml,
-      inlineMaths = null, extraOmmls = null, extraMathmls = null, bodyIndex = -1,
+      inlineMaths = null, extraOmmls = null, extraMathmls = null, bodyIndex = -1, docPath = '',
       onSyncToTextarea, onCommit, onCancel, onCopyDocxChip, onCopyDocxSelection, onDocxPaste,
     } = opts;
 
@@ -1482,10 +1499,11 @@
               ommlXml: info.ommlXml || '',
             });
           }
+          const safeDocPath = String(docPath || '');
           if (items.length > 0) {
-            try { cd.setData('application/x-paperpane-docx-math', JSON.stringify({ plainText, items })); } catch {}
+            try { cd.setData('application/x-paperpane-docx-math', JSON.stringify({ plainText, docPath: safeDocPath, items })); } catch {}
           }
-          if (onCopyDocxSelection) onCopyDocxSelection({ plainText, items });
+          if (onCopyDocxSelection) onCopyDocxSelection({ plainText, docPath: safeDocPath, items });
         }
       }
       if (isCut) {

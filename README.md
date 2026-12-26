@@ -55,6 +55,8 @@
 
 ### 核心特性（`v2.4.0`）
 - **全新 Modern Studio 极简双主题 UI & 交互式引导**：采用清冷瓷白 / 深空黑曜中性基调配单主色靛蓝，两层顶栏无缝收口、带框即开启的 Word 风格开关、去重合并的单卡段内审阅提案，彻底隔离宿主深色模式 CSS 变量冲突；首次启动自带交互式新手引导，点击顶栏 `?` 可随时重开。
+- **所见即所得纸面直改 + 行内公式芯片**：双击正文或标题直接在排版字面上插光标编辑（`wysiwyg-block.js`），点击行内公式弹出迷你 LaTeX 编辑浮层，`.docx` 原生 `⟦公式k⟧` 以受保护芯片呈现并支持无损跨段粘贴，同时支持随时一键切「源码」兜底。
+- **多页 A4 视觉分页纸面 + 视口块锚点防偏移**：按预设页边距将论文切分为独立 A4 纸张卡片，自动带页眉、`- k -` 页脚页码与图表/表题防拆页，右下角支持一键切换 `A4分页 / 连续`；AI 推提案、自己改完提交及刷新页面均基于视口块锚点像素级锁定原阅读位置。
 - **预览区无损复制原公式 & Word 跨段原生公式粘贴**：在 `.md` / `.tex` / `.docx` 纸面预览中划选公式（或文字与公式混合选区）按 `Ctrl+C`，或点击独立公式右上角 `📋 复制公式`，即可直接复制原始 LaTeX 源码（`$...$` / `\(...\)` / `$$...$$` / `\begin{equation}`），粘贴回编辑区不丢格式；`.docx` 进一步支持将任意段落的原生 `<m:oMath>` 跨段无损粘贴到其他段落并实时预览。
 - **单文档「📍 改到这里」进度书签 & 双边缘极简导航**：摒弃冗余定稿标签（采纳 AI 提案后自动清理原待改标签，始终保持纸面干净）；支持给任意段落一键标记 `📍 改到这里` 并写一句下次继续的备忘，下次打开在顶部极简面包屑栏一键 `📍 上次改到...` 跳回；左侧提供极简目录刻度条 + 面包屑搜索，右侧提供极简审阅刻度条 + `1/N ↑↓` 步进跳转，不额外弹出占屏侧栏面板。
 - **主对话 & 1-to-1 子代理统一渲染态段内提案 + 原地微调 + 键盘巡检**：无论是主对话改稿还是 1-to-1 并发子代理改稿，均通过 `submit_revision_proposal` 在原文下方浮出**渲染态红绿 Diff**（带公式与格式实时排版，支持 `渲染对比 | 改后预览 | 源码` 三态切换），标注条同样支持公式渲染；除 `✓ 采纳修改 / 不修改 / 打回重改 / 主对话细聊` 外，支持点击 **`微调`** 原地改几个字并看实时渲染预览后直接采纳，配合 **`Alt+J/K`**（或刻度条展开时 `J/K`）高效键盘批量审阅；顶栏与右边缘支持实时拉取宿主可用模型或自定义模型 ID。
@@ -71,7 +73,7 @@ paper-pane/ (package: md-word-preview)
 │   ├── server.mjs             # --port 0/3789 · --file · --data-dir · SSE /api/events
 │   ├── lib/                   # bridge · env · figure-tags · block-tags · bookmarks · proposals · history · agent-models · runtime-registry
 │   ├── engine/                # docx_bridge.py (OOXML 手术刀) · latex_template.py · render_word.py · format_builder.py
-│   └── public/                # Modern Studio 纸面与可视表格编辑器 · 双边缘极简刻度条 · 渲染态段内审阅与微调 · 论文格式体检 · 按块回退时光机 · 交互式引导 · 离线 Temml/KaTeX
+│   └── public/                # 所见即所得块编辑 (wysiwyg-block.js) · 多页 A4 视觉分页与可视表格编辑 · 双边缘极简刻度条 · 渲染态段内审阅与微调 · 论文格式体检 · 按块回退时光机 · 交互式引导 · 离线 Temml/KaTeX
 ├── mcp/server.mjs             # 零依赖标准 stdio MCP（16 项工具：预览联动 / 图段标签 / 统一段内提案与失效锚点清理 / 改前快照 / .docx 手术刀改写）
 ├── adapters/
 │   ├── vscode-ext/            # 1 个 .vsix 通吃 VS Code / Cursor / Windsurf / Trae
@@ -158,6 +160,8 @@ A local-first **Markdown (`.md`), LaTeX (`.tex`), and Word (`.docx`)** live pape
 
 ### Key Features (`v2.4.0`)
 - **Modern Studio Dual-Theme UI & Interactive Onboarding**: Crisp porcelain-light and deep-obsidian-dark neutral palettes anchored by a single indigo accent, seamless two-tier header, Word-style bordered active toggles, deduplicated single-card inline review proposals, full isolation from host IDE dark-mode CSS variable conflicts, and an interactive first-run onboarding tour (re-openable anytime via `?` in the header).
+- **WYSIWYG Direct Paper Editing & Inline Formula Chips**: Double-click any paragraph or heading to edit directly on the rendered typography (`wysiwyg-block.js`); click inline equations to open a live mini LaTeX editor popover; `.docx` native `⟦公式k⟧` equations stay protected as chips with lossless cross-paragraph paste, plus one-click fallback to `源码` (Source) mode anytime.
+- **Multi-Page Visual A4 Pagination & Viewport Block Anchor Lock**: Paginates papers by preset margins into standalone A4 sheet cards with headers, `- k -` page-number footers, and figure/table-caption keep-together rules, with a bottom-right `A4分页 / 连续` one-click toggle; locks your reading position to the pixel across AI proposal pushes, local edits, and reloads via viewport block anchoring.
 - **Lossless Preview Formula Copy & Cross-Paragraph `.docx` OMML Paste**: Select any equation (or mixed text + equation range) in `.md` / `.tex` / `.docx` paper preview and press `Ctrl+C`, or click `📋 复制公式` on display equations, to copy the exact raw LaTeX source (`$...$` / `\(...\)` / `$$...$$` / `\begin{equation}`). In `.docx`, copy native `<m:oMath>` equations from any paragraph and paste them losslessly across paragraphs with live Cambria Math preview.
 - **Single-Doc `📍 改到这里` Progress Bookmark & Dual Minimalist Edge Rails**: Retires redundant finalized tags (accepting an AI proposal automatically clears its pending tag to keep the paper uncluttered). Pin a single `📍 改到这里` progress bookmark with a note for next time on any paragraph, then jump straight back via the top breadcrumb pill (`📍 上次改到...`) next session. Minimalist left outline rail (with breadcrumb search) and right review rail (with `1/N ↑↓` stepping) keep navigation effortless without popping out space-hogging drawers.
 - **Unified Rendered Inline Proposals + Tweak-Before-Accept + Keyboard Review**: Whether edits come from main chat or parallel 1-to-1 subagents, `submit_revision_proposal` stages a **rendered red-green diff** directly under the target block with live Cambria Math & `.docx` native MathML (`渲染对比 | 改后预览 | 源码` modes; tag banners render math too). Click **`微调`** to fine-tune an AI proposal inline with live rendered preview before accepting, and step rapidly across proposals with **`Alt+J/K`** (or `J/K` when the review rail is open); live-fetch available host models (`agentapi`, `vscode.lm`, Codex config) or add a custom model ID right from the header.

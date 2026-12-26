@@ -1644,6 +1644,128 @@ def verify_scroll_anchor_stability(cdp, work_dir, base_url):
     print("SCROLL_ANCHOR_STABILITY_E2E_PASSED")
 
 
+def verify_a4_visual_pagination(cdp, work_dir):
+    doc = work_dir / "a4_pagination_sample.md"
+    parts = [
+        "# 多页 A4 视觉分页测试\n",
+        "本章节用于验证纸面视图按学校规范自动切分为独立 A4 纸张卡片，并在跨页边界处正确保护表题与表格不被拆散。\n",
+    ]
+    for i in range(1, 12):
+        parts.append(f"## 2.{i} 建模推导第 {i} 节\n\n" + (f"第 {i} 节示例学术论述内容，包含行内公式 $\\alpha_{i} + \\beta_{i} = 1$ 与正文段落排版测试。" * 4) + "\n")
+    parts.append(
+        "表 2-1 不同算法定量指标对比\n\n"
+        "| 方法 | 相对误差 | 相关系数 | 耗时 (ms) |\n"
+        "| :---: | :---: | :---: | :---: |\n"
+        "| 基线方法 A | 0.284 | 0.861 | 19.2 |\n"
+        "| 基线方法 B | 0.251 | 0.884 | 21.5 |\n"
+        "| 迭代方法 C | 0.219 | 0.905 | 17.8 |\n"
+        "| 迭代方法 D | 0.193 | 0.922 | 16.4 |\n"
+        "| 混合方法 E | 0.171 | 0.939 | 14.9 |\n"
+        "| 混合方法 F | 0.158 | 0.948 | 13.1 |\n"
+        "| 改进方法 G | 0.142 | 0.958 | 11.4 |\n\n"
+        "表 2-1 后紧接的总结段落，验证第二页与后续页码的独立 A4 纸张展示。\n"
+    )
+    for i in range(12, 20):
+        parts.append(f"## 2.{i} 实验分析第 {i} 节\n\n" + (f"第 {i} 节实验结果分析正文，用于延伸至多页并校验页脚页码与分页切换防偏移。" * 4) + "\n")
+    doc.write_text("\n".join(parts), encoding="utf-8")
+
+    cdp.eval(f"""(() => {{
+      const bar = document.getElementById('pathInputBar');
+      if (bar.classList.contains('hidden')) document.getElementById('btnTogglePathEdit').click();
+      document.getElementById('filePathInput').value = {json.dumps(str(doc))};
+      document.getElementById('btnOpenPath').click();
+    }})()""")
+    wait_for(
+        cdp,
+        "document.getElementById('fileNameLabel')?.textContent === 'a4_pagination_sample.md'"
+        " && document.querySelectorAll('.paper-page-break').length >= 2"
+        " && Boolean(document.querySelector('.paper-final-footer'))"
+        " && Boolean(document.querySelector('#paperPageBadge .pb-mode-toggle'))",
+    )
+
+    # Verify independent A4 break structure (- 1 - footer, gap label, running header, >180px table caption keep-with-next, no horiz overflow)
+    a4_chk = cdp.eval("""(() => {
+      const sc = document.getElementById('paperCanvas');
+      const brk = document.querySelector('.paper-page-break');
+      const foot = brk ? brk.querySelector('.pb-footer')?.textContent.trim() : '';
+      const gapLbl = brk ? brk.querySelector('.pb-gap-label')?.textContent.trim() : '';
+      const hdr = brk ? brk.querySelector('.pb-header')?.textContent.trim() : '';
+      const cap = Array.from(document.querySelectorAll('.paper-block.paper-type-caption')).find(n => n.textContent.includes('表 2-1'));
+      const tbl = document.querySelector('.paper-block.paper-type-table');
+      return {
+        foot,
+        gapLbl,
+        hdr,
+        capPage: cap ? cap.dataset.page : '',
+        tblPage: tbl ? tbl.dataset.page : '',
+        tblH: tbl ? Math.round(tbl.getBoundingClientRect().height) : 0,
+        noHorizOverflow: sc ? (sc.scrollWidth <= sc.clientWidth + 2) : false,
+        toggleTxt: document.querySelector('#paperPageBadge .pb-mode-toggle')?.textContent.trim() || '',
+      };
+    })()""")
+    assert a4_chk["foot"] == "- 1 -" and "第 1 页" in a4_chk["gapLbl"] and a4_chk["hdr"], a4_chk
+    assert a4_chk["tblH"] > 180 and a4_chk["capPage"] and a4_chk["capPage"] == a4_chk["tblPage"], f"Tall caption+table split across pages: {a4_chk}"
+    assert a4_chk["noHorizOverflow"], f"Unexpected horizontal overflow in A4 mode: {a4_chk}"
+
+    # Verify hidden-view paginatePaper guard (Important 3): changing preset while in Source mode must NOT collapse pages or lose scroll
+    cdp.eval("""(() => {
+      const sc = document.getElementById('paperCanvas');
+      sc.scrollTop = Math.round((sc.scrollHeight - sc.clientHeight) * 0.65);
+      window.__preHideTop = sc.scrollTop;
+    })()""")
+    cdp.eval("document.getElementById('btnModeEdit').click()")
+    wait_for(cdp, "document.getElementById('editorView').classList.contains('active')")
+    cdp.eval("""(() => {
+      const sel = document.getElementById('presetSelect');
+      window.__preHidePreset = sel.value;
+      const alt = Array.from(sel.options).find(o => o.value !== sel.value);
+      if (alt) { sel.value = alt.value; sel.dispatchEvent(new Event('change', { bubbles: true })); }
+    })()""")
+    time.sleep(0.18)
+    cdp.eval("document.getElementById('btnModePaper').click()")
+    wait_for(cdp, "document.getElementById('paperView').classList.contains('active') && document.querySelectorAll('.paper-page-break').length >= 2 && document.getElementById('paperCanvas').scrollTop > 500")
+    cdp.eval("""(() => {
+      const sel = document.getElementById('presetSelect');
+      if (window.__preHidePreset) { sel.value = window.__preHidePreset; sel.dispatchEvent(new Event('change', { bubbles: true })); }
+    })()""")
+    time.sleep(0.12)
+
+    # Scroll cleanly to Page 1 -> Page 2 boundary and capture visual screenshot for inspection
+    cdp.eval("""(() => {
+      const sc = document.getElementById('paperCanvas');
+      const brk = document.querySelector('.paper-page-break');
+      if (sc && brk) sc.scrollTop = Math.max(0, Math.round(brk.offsetTop - 220));
+    })()""")
+    time.sleep(0.25)
+    cdp.shot(SHOT_DIR / "17_a4_visual_pagination.png")
+
+    # Toggle A4 -> Continuous -> A4 while preserving current reading block anchor
+    before_toggle = cdp.eval("""(() => {
+      const sc = document.getElementById('paperCanvas');
+      const blk = document.querySelector('.paper-block[data-idx="14"]');
+      sc.scrollTop = Math.max(0, Math.round(blk.offsetTop - 100));
+      return { top: Math.round(blk.getBoundingClientRect().top - sc.getBoundingClientRect().top) };
+    })()""")
+    cdp.eval("document.querySelector('#paperPageBadge .pb-mode-toggle').click()")
+    wait_for(cdp, "document.querySelectorAll('.paper-page-break').length === 0 && document.querySelector('.paper-page').classList.contains('is-continuous-mode') && localStorage.getItem('pp_a4_paged_v1') === '0'")
+    after_cont = cdp.eval("""(() => {
+      const sc = document.getElementById('paperCanvas');
+      const blk = document.querySelector('.paper-block[data-idx="14"]');
+      return { top: Math.round(blk.getBoundingClientRect().top - sc.getBoundingClientRect().top) };
+    })()""")
+    assert abs(after_cont["top"] - before_toggle["top"]) <= 16, f"A4->Continuous shifted anchor: {before_toggle} vs {after_cont}"
+
+    cdp.eval("document.querySelector('#paperPageBadge .pb-mode-toggle').click()")
+    wait_for(cdp, "document.querySelectorAll('.paper-page-break').length >= 2 && !document.querySelector('.paper-page').classList.contains('is-continuous-mode') && localStorage.getItem('pp_a4_paged_v1') === '1'")
+    after_a4 = cdp.eval("""(() => {
+      const sc = document.getElementById('paperCanvas');
+      const blk = document.querySelector('.paper-block[data-idx="14"]');
+      return { top: Math.round(blk.getBoundingClientRect().top - sc.getBoundingClientRect().top) };
+    })()""")
+    assert abs(after_a4["top"] - before_toggle["top"]) <= 16, f"Continuous->A4 shifted anchor: {before_toggle} vs {after_a4}"
+    print("A4_VISUAL_PAGINATION_E2E_PASSED")
+
+
 def main():
     assert SAMPLE_MD.exists(), f"Missing sample fixture: {SAMPLE_MD}"
     assert EDGE_BIN.exists(), f"Missing browser binary: {EDGE_BIN}"
@@ -1675,6 +1797,7 @@ def main():
         verify_scroll_sync(cdp, work_dir)
         verify_wysiwyg_and_bookmark_layout(cdp, work_dir)
         verify_scroll_anchor_stability(cdp, work_dir, base_url)
+        verify_a4_visual_pagination(cdp, work_dir)
         verify_real_word_render(base_url, work_dir)
 
         assert len(cdp.errors) == 0, f"Console/JS errors: {cdp.errors}"
