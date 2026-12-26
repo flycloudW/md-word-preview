@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { createServer as createNetServer } from 'node:net';
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { listBlockTags, upsertBlockTag } from '../core/lib/block-tags.mjs';
@@ -14,9 +16,20 @@ import {
   collectLiveTextBlockSignatures, listProposals, markProposalStatus, submitProposal,
 } from '../core/lib/proposals.mjs';
 import { callInstanceApi, findActiveInstance } from '../core/lib/runtime-registry.mjs';
+import {
+  buildCodexAppTools, buildCodexAppShellHtml, buildUiResourceMeta,
+  getCodexPreferredPorts, isCodexLoopbackUrl, listUiResources,
+  MCP_APP_MIME, MCP_UI_EXTENSION_ID, resolveSurfaceByUri,
+} from './codex-app-shell.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const CLI_APP_ENTRY = resolve(__dirname, '..', 'adapters', 'cli-app', 'index.mjs');
+const CORE_SERVER_ENTRY = resolve(__dirname, '..', 'core', 'server.mjs');
+let mcpAppsEnabled = process.env.MD_WORD_PREVIEW_MCP_APPS === '1';
+
+function getActiveTools() {
+  return mcpAppsEnabled ? [...TOOLS, ...buildCodexAppTools()] : TOOLS;
+}
 
 function getDataPaths() {
   return resolveDataPaths(resolveDataDir(process.env.MD_WORD_PREVIEW_DATA_DIR || ''));
@@ -355,8 +368,10 @@ async function handleOpenInPreview(args) {
       hint: '当前未检测到运行中的 md-word-preview 侧栏或伴侣窗，可设 launch_if_closed=true 自动拉起。',
     };
   }
-  const cliArgs = [CLI_APP_ENTRY, '--file', abs, '--data-dir', paths.dataDir];
-  if (noExternalWin) cliArgs.push('--no-browser');
+  const useCli = existsSync(CLI_APP_ENTRY);
+  const cliArgs = useCli
+    ? [CLI_APP_ENTRY, '--file', abs, '--data-dir', paths.dataDir, ...(noExternalWin ? ['--no-browser'] : [])]
+    : [CORE_SERVER_ENTRY, '--host', '127.0.0.1', '--port', '0', '--mode', 'standalone', '--token', randomBytes(12).toString('hex'), '--data-dir', paths.dataDir, '--file', abs];
   const child = spawn(process.execPath, cliArgs, {
     detached: true,
     stdio: 'ignore',
@@ -805,8 +820,97 @@ async function handleClearStaleProposals(args = {}) {
   };
 }
 
-export async function executeTool(name, args = {}) {
+function tryListenPort(port) {
+  return new Promise((resolveP) => {
+    const s = createNetServer();
+    s.unref();
+    s.once('error', () => resolveP(false));
+    s.listen(port, '127.0.0.1', () => s.close(() => resolveP(true)));
+  });
+}
+
+async function findFreePreferredPort() {
+  for (const p of getCodexPreferredPorts()) {
+    if (await tryListenPort(p)) return p;
+  }
+  return 0;
+}
+
+async function ensureLocalPreviewInstance(filePath = '') {
+  const paths = getDataPaths();
+  let abs = '';
+  if (filePath) {
+    abs = assertSafeDocPath(filePath, paths.dataDir);
+    if (!existsSync(abs) || !statSync(abs).isFile()) abs = '';
+  }
+  const codexPred = (info) => isCodexLoopbackUrl(info && (info.url || `http://${info.host || '127.0.0.1'}:${info.port}`));
+  let inst = await findActiveInstance(paths.runtimePath, 2500, codexPred);
+  if (!inst) {
+    const port = await findFreePreferredPort();
+    const tok = randomBytes(12).toString('hex');
+    const childArgs = [
+      CORE_SERVER_ENTRY, '--host', '127.0.0.1', '--port', String(port),
+      '--mode', 'standalone', '--token', tok, '--data-dir', paths.dataDir,
+    ];
+    const child = spawn(process.execPath, childArgs, { detached: true, stdio: 'ignore', windowsHide: true });
+    child.unref();
+    for (let i = 0; i < 60; i++) {
+      await new Promise((r) => setTimeout(r, 150));
+      const cand = await findActiveInstance(paths.runtimePath, 600, port === 0 ? null : codexPred);
+      if (cand) { inst = cand; break; }
+    }
+  }
+  if (!inst) throw new Error('本地 PaperPane 服务启动超时（请检查 Node.js 与端口权限）');
+  const openUrl = new URL('/', inst.baseUrl);
+  if (inst.token) openUrl.searchParams.set('token', inst.token);
+  openUrl.searchParams.set('host', 'codex-app');
+  if (abs) openUrl.searchParams.set('file', abs);
+  return {
+    ok: true,
+    baseUrl: inst.baseUrl,
+    token: inst.token || '',
+    url: openUrl.toString(),
+    filePath: abs,
+    mode: inst.mode || 'standalone',
+  };
+}
+
+function extractHostResourcePath(rpcMeta) {
+  const res = rpcMeta && typeof rpcMeta === 'object' ? rpcMeta['openai/resource'] : null;
+  return res && typeof res === 'object' && typeof res.path === 'string' ? res.path.trim() : '';
+}
+
+async function handleCodexAppEntrypoint(surface, args = {}, rpcMeta = null, includeSecret = false) {
+  const hostPath = extractHostResourcePath(rpcMeta);
+  const rawPath = hostPath || (args && typeof args.file_path === 'string' ? args.file_path.trim() : '');
+  const sess = await ensureLocalPreviewInstance(rawPath);
+  const hostPathResolved = Boolean(hostPath && sess.filePath);
+  const fileName = (args && args.file && args.file.name) || (args && args.file_name) || '';
+  if (!includeSecret) {
+    return {
+      ok: true,
+      surface,
+      opened: true,
+      filePath: sess.filePath,
+      fileName,
+      hostPathResolved,
+    };
+  }
+  return {
+    ...sess,
+    surface,
+    hostPathResolved,
+    file: args && args.file ? args.file : null,
+    fileName,
+  };
+}
+
+export async function executeTool(name, args = {}, rpcMeta = null) {
   if (name === 'open_in_preview') return handleOpenInPreview(args);
+  if (name === 'paperpane_open_file') return handleCodexAppEntrypoint('file', args, rpcMeta, false);
+  if (name === 'paperpane_thread_editor') return handleCodexAppEntrypoint('thread', args, rpcMeta, false);
+  if (name === 'paperpane_workspace') return handleCodexAppEntrypoint('global', args, rpcMeta, false);
+  if (name === 'paperpane_bootstrap_session') return handleCodexAppEntrypoint(String(args.surface || 'file'), args, rpcMeta, true);
   if (name === 'list_figure_tags') return handleListFigureTags(args);
   if (name === 'update_figure_tag') return handleUpdateFigureTag(args);
   if (name === 'list_block_tags') return handleListBlockTags(args);
@@ -852,12 +956,21 @@ async function handleRpcMessage(msg) {
 
   if (method === 'initialize') {
     const proto = (params && params.protocolVersion) || '2024-11-05';
+    const clientExt = (params && params.capabilities && (params.capabilities.extensions || params.capabilities.experimental)) || {};
+    if (clientExt[MCP_UI_EXTENSION_ID]) mcpAppsEnabled = true;
+    const capabilities = mcpAppsEnabled
+      ? {
+          tools: {},
+          resources: {},
+          extensions: { [MCP_UI_EXTENSION_ID]: { mimeTypes: [MCP_APP_MIME] } },
+        }
+      : { tools: {} };
     writeMessage({
       jsonrpc: '2.0',
       id,
       result: {
         protocolVersion: proto,
-        capabilities: { tools: {} },
+        capabilities,
         serverInfo: { name: 'md-word-preview-mcp', version: '2.4.0' },
         instructions: SERVER_INSTRUCTIONS,
       },
@@ -870,19 +983,55 @@ async function handleRpcMessage(msg) {
     return;
   }
   if (method === 'tools/list') {
-    writeMessage({ jsonrpc: '2.0', id, result: { tools: TOOLS } });
+    writeMessage({ jsonrpc: '2.0', id, result: { tools: getActiveTools() } });
+    return;
+  }
+  if (method === 'resources/list') {
+    writeMessage({ jsonrpc: '2.0', id, result: { resources: mcpAppsEnabled ? listUiResources() : [] } });
+    return;
+  }
+  if (method === 'resources/read') {
+    const uri = String((params && params.uri) || '').trim();
+    const surface = resolveSurfaceByUri(uri);
+    if (!surface) {
+      writeMessage({ jsonrpc: '2.0', id, error: { code: -32602, message: `Unknown UI resource: ${uri}` } });
+      return;
+    }
+    try {
+      const html = buildCodexAppShellHtml({ surface });
+      writeMessage({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          contents: [{
+            uri,
+            mimeType: MCP_APP_MIME,
+            text: html,
+            _meta: buildUiResourceMeta('', surface),
+          }],
+        },
+      });
+    } catch (err) {
+      writeMessage({ jsonrpc: '2.0', id, error: { code: -32603, message: err.message || String(err) } });
+    }
     return;
   }
   if (method === 'tools/call') {
     const toolName = params && params.name;
     const toolArgs = (params && params.arguments) || {};
+    const rpcMeta = (params && params._meta) || null;
     try {
-      const out = await executeTool(toolName, toolArgs);
+      const out = await executeTool(toolName, toolArgs, rpcMeta);
+      const isAppTool = toolName && toolName.startsWith('paperpane_');
+      const textPayload = toolName === 'paperpane_bootstrap_session' && out && typeof out === 'object'
+        ? { ok: out.ok, surface: out.surface, baseUrl: out.baseUrl, filePath: out.filePath, hostPathResolved: out.hostPathResolved }
+        : out;
       writeMessage({
         jsonrpc: '2.0',
         id,
         result: {
-          content: [{ type: 'text', text: JSON.stringify(out, null, 2) }],
+          content: [{ type: 'text', text: JSON.stringify(textPayload, null, 2) }],
+          ...(isAppTool && out && typeof out === 'object' ? { structuredContent: out } : {}),
           isError: Boolean(out && out.ok === false),
         },
       });

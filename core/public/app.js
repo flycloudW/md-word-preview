@@ -1,6 +1,21 @@
 (function () {
   const $ = (id) => document.getElementById(id);
 
+  const urlQuery = new URLSearchParams(window.location.search || '');
+  const codexSurface = urlQuery.get('surface') || '';
+  const noRestoreLastFile = urlQuery.get('noRestoreLast') === '1';
+  let codexShellNonce = '';
+  let codexParentOrigin = '';
+  try {
+    const hm = String(window.location.hash || '').match(/(?:^|[#&])codexNonce=([^&]+)/);
+    if (hm && hm[1]) {
+      codexShellNonce = decodeURIComponent(hm[1]);
+      if (window.history && typeof window.history.replaceState === 'function') {
+        window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      }
+    }
+  } catch {}
+
   const state = {
     filePath: '',
     docKind: 'md',
@@ -18,7 +33,7 @@
     presets: [],
     presetId: 'cn-thesis',
     capabilities: null,
-    hostMode: window.__WORD_PREVIEW_HOST__ || 'standalone',
+    hostMode: urlQuery.get('host') || window.__WORD_PREVIEW_HOST__ || 'standalone',
     agentDispatch: { agyAgentApi: false, proposalCliPath: '' },
     agentModelId: 'inherit',
     agentModels: [],
@@ -80,11 +95,97 @@
     return s.replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
   }
 
+  function isCodexAppHost() {
+    const mode = state.hostMode || window.__WORD_PREVIEW_HOST__ || '';
+    return mode === 'codex-app' && Boolean(window.parent && window.parent !== window);
+  }
+
   function postToHostParent(payload) {
     const mode = state.hostMode || window.__WORD_PREVIEW_HOST__ || '';
-    if (window.parent && window.parent !== window && (mode === 'vscode' || Boolean(window.sidecar))) {
-      try { window.parent.postMessage(payload, '*'); } catch {}
+    if (window.parent && window.parent !== window && (mode === 'vscode' || mode === 'codex-app' || Boolean(window.sidecar))) {
+      const msg = (mode === 'codex-app' && codexShellNonce && payload && typeof payload === 'object')
+        ? { ...payload, nonce: codexShellNonce }
+        : payload;
+      const targetOrigin = (mode === 'codex-app' && codexParentOrigin) ? codexParentOrigin : '*';
+      try { window.parent.postMessage(msg, targetOrigin); } catch {}
     }
+  }
+
+  let codexDispatchSeq = 1;
+  const pendingCodexDispatches = new Map();
+
+  function dispatchViaCodexApp(payload) {
+    const requestId = `cdx_${Date.now().toString(36)}_${codexDispatchSeq++}`;
+    return new Promise((resolveP) => {
+      const timer = setTimeout(() => {
+        if (pendingCodexDispatches.delete(requestId)) {
+          resolveP({ ok: false, error: '等待 Codex 宿主响应超时' });
+        }
+      }, 12000);
+      pendingCodexDispatches.set(requestId, (res) => {
+        clearTimeout(timer);
+        resolveP(res || { ok: false, error: '空响应' });
+      });
+      postToHostParent({ type: 'mdwp:dispatch-agent', requestId, ...payload });
+    });
+  }
+
+  let activePaperSelection = '';
+
+  function emitCodexContextUpdate(selection = undefined) {
+    if (!isCodexAppHost()) return;
+    if (selection !== undefined) activePaperSelection = String(selection || '').trim().slice(0, 1200);
+    const openBlocks = Object.values(state.blockTags || {}).filter((t) => t && t.status && t.status !== 'done').length;
+    const openFigures = (state.figureTagItems || []).filter((t) => t && t.status && t.status !== 'done').length;
+    const pendingProposals = (state.proposals || []).filter((p) => p && p.status === 'pending_review').length;
+    postToHostParent({
+      type: 'mdwp:context-update',
+      filePath: state.filePath || '',
+      fileName: state.filePath ? baseName(state.filePath) : '',
+      openBlockCount: openBlocks,
+      openFigureCount: openFigures,
+      pendingProposalCount: pendingProposals,
+      selection: activePaperSelection,
+    });
+  }
+
+  function bindCodexSelectionSync() {
+    if (!isCodexAppHost()) return;
+    let selTimer = null;
+    document.addEventListener('selectionchange', () => {
+      clearTimeout(selTimer);
+      selTimer = setTimeout(() => {
+        if (!state.filePath || state.mode !== 'paper') {
+          if (activePaperSelection) emitCodexContextUpdate('');
+          return;
+        }
+        const sheet = $('paperSheet');
+        const sel = window.getSelection ? window.getSelection() : null;
+        if (!sheet || !sel || sel.isCollapsed || !sel.rangeCount) {
+          if (activePaperSelection) emitCodexContextUpdate('');
+          return;
+        }
+        const anchorNode = sel.anchorNode;
+        const focusNode = sel.focusNode;
+        const inSheet = anchorNode && focusNode && sheet.contains(anchorNode) && sheet.contains(focusNode);
+        if (!inSheet) {
+          if (activePaperSelection) emitCodexContextUpdate('');
+          return;
+        }
+        const excludeSel = 'button, input, textarea, select, [contenteditable="true"], .be-wysiwyg-wrap, .wys-math-pop, .paper-page-break, .paper-page-badge, .prop-review-card, .blk-tag-banner, .fig-tag-banner, .block-editor-box';
+        const anchorEl = anchorNode.nodeType === 1 ? anchorNode : anchorNode.parentElement;
+        const focusEl = focusNode.nodeType === 1 ? focusNode : focusNode.parentElement;
+        if (
+          (anchorEl && (anchorEl.isContentEditable || (anchorEl.closest && anchorEl.closest(excludeSel))))
+          || (focusEl && (focusEl.isContentEditable || (focusEl.closest && focusEl.closest(excludeSel))))
+        ) {
+          if (activePaperSelection) emitCodexContextUpdate('');
+          return;
+        }
+        const txt = String(sel.toString() || '').replace(/\s+/g, ' ').trim().slice(0, 1200);
+        if (txt !== activePaperSelection) emitCodexContextUpdate(txt);
+      }, 260);
+    });
   }
 
   function formatDispatchError(err) {
@@ -465,7 +566,7 @@
     detected: { order: 3, title: '本机检测' },
     local: { order: 3, title: '本机检测' },
     cli: { order: 3, title: '本机检测' },
-    codex: { order: 3, title: '本机检测' },
+    codex: { order: 1, title: 'Codex 可用模型' },
     custom: { order: 4, title: '自定义模型' },
   };
 
@@ -575,7 +676,10 @@
       postToHostParent({ type: 'mdwp:request-models', refresh: Boolean(refresh) });
     }
     try {
-      const url = refresh ? '/api/agent/models?refresh=1' : '/api/agent/models';
+      const qs = new URLSearchParams();
+      if (refresh) qs.set('refresh', '1');
+      if (isCodexAppHost()) qs.set('host', 'codex-app');
+      const url = qs.toString() ? `/api/agent/models?${qs.toString()}` : '/api/agent/models';
       const res = await api(url);
       if (Array.isArray(res.models)) state.agentModels = res.models;
       state.agentModelsLive = Boolean(res.live);
@@ -602,7 +706,9 @@
     renderAgentModelUi();
     if (closeAfter) closeAgentModelPopover(false);
     try {
-      const res = await api('/api/agent/models/select', { method: 'POST', body: { modelId: id, hostProvided } });
+      const body = { modelId: id, hostProvided };
+      if (isCodexAppHost()) body.host = 'codex-app';
+      const res = await api('/api/agent/models/select', { method: 'POST', body });
       if (mySeq !== agentModelSelectSeq) return;
       if (Array.isArray(res.models)) state.agentModels = res.models;
       if (typeof res.selectedModel === 'string' && res.selectedModel.trim()) {
@@ -624,9 +730,11 @@
     }
     const mySeq = ++agentModelSelectSeq;
     try {
+      const body = { action: 'add', modelId: id, select: true };
+      if (isCodexAppHost()) body.host = 'codex-app';
       const res = await api('/api/agent/models/custom', {
         method: 'POST',
-        body: { action: 'add', modelId: id, select: true },
+        body,
       });
       if (mySeq !== agentModelSelectSeq) return;
       if (Array.isArray(res.models)) state.agentModels = res.models;
@@ -647,9 +755,11 @@
     if (!id) return;
     const mySeq = ++agentModelSelectSeq;
     try {
+      const body = { action: 'remove', modelId: id };
+      if (isCodexAppHost()) body.host = 'codex-app';
       const res = await api('/api/agent/models/custom', {
         method: 'POST',
-        body: { action: 'remove', modelId: id },
+        body,
       });
       if (mySeq !== agentModelSelectSeq) return;
       if (Array.isArray(res.models)) state.agentModels = res.models;
@@ -1041,6 +1151,7 @@
     state.figureTagItems = [];
     state.blockTags = {};
     state.proposals = [];
+    activePaperSelection = '';
     applyBookmarkState(null);
     state.eol = content.includes('\r\n') ? '\r\n' : '\n';
     state.mtimeMs = data.mtimeMs;
@@ -1129,6 +1240,7 @@
     state.figureTagItems = [];
     state.blockTags = {};
     state.proposals = [];
+    activePaperSelection = '';
     state.bookmark = null;
     state.mtimeMs = 0;
     state.contentHash = '';
@@ -1160,6 +1272,7 @@
     syncDocxUiBar();
     updateMeta();
     await api('/api/state', { method: 'POST', body: { lastFile: '' } }).catch(() => {});
+    emitCodexContextUpdate('');
     if (window.sidecar && window.sidecar.ui && typeof window.sidecar.ui.setTabTitle === 'function') {
       try { window.sidecar.ui.setTabTitle('PaperPane 论文侧栏'); } catch {}
     }
@@ -2121,6 +2234,7 @@
       const qs = new URLSearchParams();
       if (root) qs.set('root', root);
       if (q) qs.set('q', q);
+      if (isCodexAppHost()) qs.set('host', 'codex-app');
       const res = await api(`/api/files?${qs.toString()}`);
       cachedFileList = res.files || [];
       renderFileListItems();
@@ -2826,6 +2940,7 @@
     state.figureTagItems = Array.isArray(res.items) ? res.items : [];
     paperEditor.setFigureTags(state.figureTags);
     if (reviewQueue && reviewQueue.setTags) reviewQueue.setTags(state.figureTagItems, state.blockTags);
+    emitCodexContextUpdate();
   }
 
   async function saveFigureTagItem(payload) {
@@ -2855,6 +2970,7 @@
     state.blockTags = res.byAnchor || {};
     paperEditor.setBlockTags(state.blockTags);
     if (reviewQueue && reviewQueue.setTags) reviewQueue.setTags(state.figureTagItems, state.blockTags);
+    emitCodexContextUpdate();
   }
 
   async function saveBlockTagItem(payload) {
@@ -2882,6 +2998,7 @@
     state.proposals = items;
     if (paperEditor && paperEditor.setProposals) paperEditor.setProposals(items);
     if (reviewQueue) reviewQueue.setProposals(items);
+    emitCodexContextUpdate();
   }
 
   function jumpToBookmarkInPaper() {
@@ -3094,12 +3211,29 @@
 
   async function dispatchPromptToAgent(prompt, { title = 'PaperPane 论文修改', selection = '', mode = getDispatchMode(), modelId = state.agentModelId } = {}) {
     const sc = window.sidecar || null;
-    const canAgyAgent = Boolean(state.agentDispatch && state.agentDispatch.agyAgentApi && sc && sc.agent);
-    const canComment = Boolean(sc && sc.ui && typeof sc.ui.addArtifactComment === 'function');
-    const isVscode = isVscodeHost();
+    const isCodex = isCodexAppHost();
+    const canAgyAgent = !isCodex && Boolean(state.agentDispatch && state.agentDispatch.agyAgentApi && sc && sc.agent);
+    const canComment = !isCodex && Boolean(sc && sc.ui && typeof sc.ui.addArtifactComment === 'function');
+    const isVscode = !isCodex && isVscodeHost();
     const selectedModelId = String(modelId || 'inherit').trim() || 'inherit';
     let fallbackReason = '';
 
+    if (mode !== 'copy' && isCodexAppHost()) {
+      const hostModelId = selectedModelId === 'inherit' ? '' : selectedModelId;
+      const res = await dispatchViaCodexApp({
+        prompt, mode, modelId: hostModelId, title, selection, filePath: state.filePath || '',
+      });
+      if (res && res.ok) {
+        const msgMap = {
+          new_conv: '已通知 Codex 开启独立新对话处理修改，完成后将原地弹 Diff 供采纳或打回',
+          comment: '已将修改指令填回 Codex 输入框，确认后发送即可触发子代理审阅',
+          main: '已直接发给当前 Codex 对话启动子代理修改，完成后将原地弹 Diff 供采纳或打回',
+        };
+        toast(msgMap[mode] || msgMap.main);
+        return { ok: true, channel: 'codex_ui_message', mode, target: res.target, send: res.send };
+      }
+      fallbackReason = `Codex 直发通道暂不可用: ${formatDispatchError((res && res.error) || '宿主未响应')}`;
+    }
     if (mode === 'comment' && canComment) {
       sc.ui.addArtifactComment({
         id: `pp_${Date.now().toString(36)}`,
@@ -3190,6 +3324,7 @@
         extraFeedback,
         modelId: selModel.id,
         modelLabel: selModel.label,
+        hostKind: isCodexAppHost() ? 'codex-app' : state.hostMode,
       });
       const label = item.targetKind === 'figure' ? `改图: ${item.alt || item.relSrc}` : `改段: ${(item.snippet || '').slice(0, 24)}`;
       const res = await dispatchPromptToAgent(prompt, {
@@ -3253,6 +3388,7 @@
         proposalCliPath: state.agentDispatch.proposalCliPath || '',
         modelId: selModel.id,
         modelLabel: selModel.label,
+        hostKind: isCodexAppHost() ? 'codex-app' : state.hostMode,
       });
       const res = await dispatchPromptToAgent(txt, {
         title: `PaperPane 批量修改 · ${baseName(targetPath)}`,
@@ -3441,6 +3577,10 @@
       prop.proposedText ? `- 候选新稿：\n\`\`\`\n${prop.proposedText}\n\`\`\`` : '',
       '请先不要直接覆写原文件，帮我结合上述方案讨论并给出下一版 `submit_revision_proposal`。',
     ].filter(Boolean).join('\n');
+    if (isCodexAppHost()) {
+      await dispatchPromptToAgent(lines, { title: `PaperPane 讨论提案 ${prop.ticketId || prop.id}`, mode: 'comment' });
+      return;
+    }
     const ok = await copyTextSafe(lines);
     toast(ok ? '已复制该条提案上下文，可直接粘贴到主对话细聊' : '复制失败', !ok);
   }
@@ -3489,6 +3629,7 @@
     try {
       es = new EventSource(`/api/events${qs}`);
       es.addEventListener('open-file', (ev) => {
+        if (isCodexAppHost() && codexSurface === 'file') return;
         try {
           const payload = JSON.parse(ev.data || '{}');
           if (payload.path && !isSameFilePath(payload.path, state.filePath)) {
@@ -3599,6 +3740,7 @@
 
   async function openFromClipboardText() {
     let warned = false;
+    let clipDenied = false;
     try {
       if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
         const txt = (await navigator.clipboard.readText()) || '';
@@ -3609,10 +3751,18 @@
           warned = true;
         }
       }
-    } catch {}
+    } catch {
+      clipDenied = true;
+    }
     $('pathInputBar').classList.remove('hidden');
     $('filePathInput').focus();
-    if (!warned) toast('请在此粘贴绝对路径后按回车，或在空白处直接按 Ctrl+V');
+    if (!warned) {
+      toast(
+        isCodexAppHost() && clipDenied
+          ? 'Codex 沙箱限制了按钮读取剪贴板，请直接在此粘贴路径回车，或在空白处按 Ctrl+V'
+          : '请在此粘贴绝对路径后按回车，或在空白处直接按 Ctrl+V'
+      );
+    }
   }
 
   function bindGlobalPasteOpen() {
@@ -3641,6 +3791,10 @@
       if (e.source !== window && e.source !== window.parent) return;
       const msg = e && e.data;
       if (!msg || typeof msg !== 'object') return;
+      if (isCodexAppHost() && codexShellNonce && e.source === window.parent && String(msg.type || '').startsWith('mdwp:')) {
+        if (msg.nonce !== codexShellNonce) return;
+        if (!codexParentOrigin && e.origin && e.origin !== 'null') codexParentOrigin = e.origin;
+      }
       if (msg.type === 'theme-change' && msg.payload && msg.payload.cssVariables) {
         syncHostTheme(msg.payload.cssVariables);
       } else if (msg.type === 'workspace-change' && msg.payload && Array.isArray(msg.payload.workspaceUris)) {
@@ -3656,6 +3810,23 @@
         loadBlockTagsForFile(state.filePath).catch(() => {});
         loadProposalsForFile(state.filePath).catch(() => {});
         loadBookmarkForFile(state.filePath).catch(() => {});
+      } else if (msg.type === 'mdwp:dispatch-result' && msg.requestId) {
+        const done = pendingCodexDispatches.get(msg.requestId);
+        if (done) {
+          pendingCodexDispatches.delete(msg.requestId);
+          done(msg);
+        }
+      } else if (msg.type === 'mdwp:codex-host-context') {
+        if (msg.theme === 'dark' || msg.theme === 'light') {
+          document.documentElement.dataset.theme = msg.theme;
+          document.documentElement.style.colorScheme = msg.theme;
+        }
+        if (typeof msg.occludingBottom === 'number' && Number.isFinite(msg.occludingBottom)) {
+          document.documentElement.style.setProperty('--codex-occ-bottom', `${Math.max(0, Math.round(msg.occludingBottom))}px`);
+        }
+        if (reviewQueue && typeof reviewQueue.setHostMode === 'function') {
+          reviewQueue.setHostMode('codex-app', msg.capabilities || null);
+        }
       } else if (msg.type === 'mdwp:host-models') {
         state.hostModelsMeta = {
           source: String(msg.source || 'vscode.lm').trim() || 'vscode.lm',
@@ -3669,6 +3840,9 @@
       }
     });
     syncHostTheme();
+    if (isCodexAppHost()) {
+      postToHostParent({ type: 'mdwp:codex-app-ready' });
+    }
     if (window.sidecar && typeof window.sidecar.getWorkspaceUris === 'function') {
       Promise.resolve(window.sidecar.getWorkspaceUris()).then((uris) => {
         if (Array.isArray(uris) && uris.length) hostWorkspaceRoots = uris;
@@ -3882,8 +4056,17 @@
     bindDragAndDrop();
     bindGlobalPasteOpen();
     bindHostMessages();
+    bindCodexSelectionSync();
+    if (isCodexAppHost()) {
+      const customInp = $('customModelInput');
+      if (customInp) customInp.placeholder = '输入自定义模型 ID（如 gpt-6.2-sol）';
+    }
+    if (isCodexAppHost() && reviewQueue && typeof reviewQueue.setHostMode === 'function') {
+      reviewQueue.setHostMode('codex-app', null);
+    }
     if (window.PaperPaneOnboarding && typeof window.PaperPaneOnboarding.init === 'function') {
       window.PaperPaneOnboarding.init({
+        autoShow: !isCodexAppHost(),
         onOpenPicker: () => { $('fileModal').classList.remove('hidden'); loadFileList(); },
         onJumpReview: () => {
           if (!state.filePath) return toast('请先打开一个论文文档后再使用子代理审阅');
@@ -3894,7 +4077,11 @@
     }
     connectEventStream();
     try {
-      const boot = await api('/api/bootstrap');
+      const bootUrl = isCodexAppHost() ? '/api/bootstrap?host=codex-app' : '/api/bootstrap';
+      const boot = await api(bootUrl);
+      if (Array.isArray(boot.workspaceRoots) && boot.workspaceRoots.length && !hostWorkspaceRoots.length) {
+        hostWorkspaceRoots = boot.workspaceRoots.filter((u) => typeof u === 'string' && u.trim());
+      }
       state.presets = boot.presets || [];
       state.capabilities = boot.capabilities || null;
       state.agentDispatch = boot.agentDispatch || { agyAgentApi: false, proposalCliPath: '' };
@@ -3911,8 +4098,8 @@
       $('chkAutoRefresh').checked = state.autoRefresh;
       syncWordToggleStates();
       renderPresetOptions();
-      const queryFile = new URLSearchParams(window.location.search || '').get('file') || '';
-      const targetFile = queryFile || (boot.state && boot.state.lastFile) || boot.initialFile || '';
+      const queryFile = urlQuery.get('file') || '';
+      const targetFile = queryFile || (noRestoreLastFile ? '' : ((boot.state && boot.state.lastFile) || boot.initialFile || ''));
       if (targetFile) {
         await openFile(targetFile, false, { restoreSavedScroll: true }).catch(() => { syncDocxUiBar(); setMode('welcome'); loadRecentFiles(); });
       } else {

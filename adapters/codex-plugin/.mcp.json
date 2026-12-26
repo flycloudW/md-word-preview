@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "paper-pane": {
+      "command": "node",
+      "args": ["./mcp/server.mjs"],
+      "enabled": true,
+      "env": {
+        "MD_WORD_PREVIEW_MCP_APPS": "1",
+        "MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW": "1",
+        "NODE_USE_ENV_PROXY": "0"
+      }
+    }
+  }
+}

@@ -105,12 +105,13 @@ async function probeInstance(info, timeoutMs) {
   }
 }
 
-export async function findActiveInstance(runtimePath, timeoutMs = 2500) {
+export async function findActiveInstance(runtimePath, timeoutMs = 2500, predicate = null) {
   const map = readRegistryMap(runtimePath);
   const entries = Object.entries(map).sort((a, b) =>
     String(b[1]?.startedAt || '').localeCompare(String(a[1]?.startedAt || '')));
   const deadKeys = [];
   for (const [k, info] of entries) {
+    if (typeof predicate === 'function' && !predicate(info)) continue;
     const res = await probeInstance(info, timeoutMs);
     if (res.status === 'alive') {
       pruneDeadKeys(runtimePath, deadKeys);

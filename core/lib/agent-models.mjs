@@ -1,18 +1,22 @@
 import { execFile } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { atomicWriteFileSync } from './env.mjs';
 import { readFileRetrySync, withFileLock } from './figure-tags.mjs';
 
 export const AGENT_MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9 ._()/:+-]{0,119}$/;
 
 const MAX_CUSTOM_MODELS = 20;
-const MAX_CODEX_CONFIG_BYTES = 64 * 1024;
+const MAX_CODEX_CONFIG_BYTES = 128 * 1024;
+const MAX_CODEX_CATALOG_BYTES = 4 * 1024 * 1024;
+const MAX_CODEX_MODELS = 24;
+const MAX_CODEX_PROJECTS = 12;
 const PROBE_TIMEOUT_MS = 3000;
 const PROBE_CACHE_TTL_MS = 5 * 60 * 1000;
 const PLACEHOLDER_RE = /^(?:model[_-]?id|model|id|name|tier|custom|\.\.\.)$/i;
 const CODEX_MODEL_LINE_RE = /^\s*model\s*=\s*["']([^"'\r\n]+)["']/;
+const CODEX_CATALOG_LINE_RE = /^\s*model_catalog_json\s*=\s*(?:'([^'\r\n]+)'|"([^"\r\n]+)")/;
 
 const INHERIT_ITEM = Object.freeze({
   id: 'inherit',
@@ -189,34 +193,130 @@ function probeAgyCliTiers(forceRefresh = false) {
   });
 }
 
-function detectCodexModel(codexConfigPath = '') {
-  const cfgPath = codexConfigPath || join(homedir(), '.codex', 'config.toml');
+function resolveCodexConfigPath(codexConfigPath = '') {
+  if (codexConfigPath) return codexConfigPath;
+  const codexHome = process.env.CODEX_HOME ? resolve(process.env.CODEX_HOME) : join(homedir(), '.codex');
+  return join(codexHome, 'config.toml');
+}
+
+function readCodexConfigTopMeta(codexConfigPath = '') {
+  const cfgPath = resolveCodexConfigPath(codexConfigPath);
+  const out = { cfgPath, codexDir: dirname(cfgPath), defaultModel: '', catalogFile: '', text: '' };
   try {
-    if (!existsSync(cfgPath)) return null;
+    if (!existsSync(cfgPath)) return out;
     const st = statSync(cfgPath);
-    if (!st.isFile() || st.size <= 0 || st.size >= MAX_CODEX_CONFIG_BYTES) return null;
+    if (!st.isFile() || st.size <= 0 || st.size >= MAX_CODEX_CONFIG_BYTES) return out;
     const text = readFileRetrySync(cfgPath, 'utf8').replace(/^\uFEFF/, '');
+    out.text = text;
     for (const line of text.split(/\r?\n/)) {
       const trimmed = line.trim();
       if (!trimmed || trimmed.startsWith('#')) continue;
       if (trimmed.startsWith('[')) break;
-      const m = line.match(CODEX_MODEL_LINE_RE);
-      if (!m) continue;
-      const modelName = normalizeModelId(m[1]);
-      if (!modelName) return null;
-      const id = normalizeModelId(`codex:${modelName}`);
-      if (!id) return null;
-      return {
-        id,
-        label: `Codex: ${modelName}`,
-        shortLabel: modelName.slice(0, 14),
-        group: 'detected',
-        desc: '从本机 ~/.codex/config.toml 检测到（派发给主对话委派）',
-        removable: false,
-      };
+      const mm = line.match(CODEX_MODEL_LINE_RE);
+      if (mm && !out.defaultModel) out.defaultModel = normalizeModelId(mm[1]);
+      const mc = line.match(CODEX_CATALOG_LINE_RE);
+      if (mc && !out.catalogFile) {
+        const raw = mc[1] !== undefined ? mc[1] : mc[2].replace(/\\\\/g, '\\');
+        out.catalogFile = String(raw || '').trim();
+      }
     }
   } catch {}
-  return null;
+  return out;
+}
+
+function detectCodexModel(codexConfigPath = '') {
+  const meta = readCodexConfigTopMeta(codexConfigPath);
+  if (!meta.defaultModel) return null;
+  const id = normalizeModelId(`codex:${meta.defaultModel}`);
+  if (!id) return null;
+  return {
+    id,
+    label: `Codex: ${meta.defaultModel}`,
+    shortLabel: meta.defaultModel.slice(0, 14),
+    group: 'detected',
+    desc: '从本机 ~/.codex/config.toml 检测到（派发给主对话委派）',
+    removable: false,
+  };
+}
+
+function discoverCodexCatalogModels(codexConfigPath = '') {
+  const meta = readCodexConfigTopMeta(codexConfigPath);
+  const candidates = [];
+  if (meta.catalogFile) {
+    candidates.push(isAbsolute(meta.catalogFile) ? meta.catalogFile : join(meta.codexDir, meta.catalogFile));
+  }
+  candidates.push(join(meta.codexDir, 'models_cache.json'));
+
+  let rawModels = [];
+  for (const fp of candidates) {
+    try {
+      if (!existsSync(fp)) continue;
+      const st = statSync(fp);
+      if (!st.isFile() || st.size <= 0 || st.size > MAX_CODEX_CATALOG_BYTES) continue;
+      const parsed = JSON.parse(readFileRetrySync(fp, 'utf8'));
+      const arr = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.models) ? parsed.models : []);
+      if (arr.length) { rawModels = arr; break; }
+    } catch {}
+  }
+
+  const out = [];
+  const seen = new Set();
+  const pushItem = (slug, name, isDefault) => {
+    const id = normalizeModelId(slug);
+    if (!id || id.toLowerCase() === 'inherit') return;
+    const key = id.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    const label = sanitizeLabel(name) || id;
+    out.push({
+      id,
+      label: isDefault ? `${label}（当前默认）` : label,
+      shortLabel: label.slice(0, 14),
+      group: 'codex',
+      desc: isDefault ? 'Codex 当前默认模型（派单将附带模型提示）' : 'Codex 本地模型目录（派单将附带模型提示）',
+      removable: false,
+    });
+  };
+
+  const numPrio = (v) => (v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v)) ? Number(v) : 999);
+  const visible = rawModels
+    .filter((m) => m && typeof m === 'object' && (!m.visibility || m.visibility === 'list'))
+    .sort((a, b) => numPrio(a.priority) - numPrio(b.priority));
+
+  if (meta.defaultModel) {
+    const hit = visible.find((m) => String(m.slug || '').toLowerCase() === meta.defaultModel.toLowerCase());
+    pushItem(meta.defaultModel, (hit && (hit.display_name || hit.name)) || meta.defaultModel, true);
+  }
+  for (const m of visible) {
+    if (out.length >= MAX_CODEX_MODELS) break;
+    pushItem(String(m.slug || m.id || ''), m.display_name || m.name || m.slug || '', false);
+  }
+  return out;
+}
+
+export function discoverCodexWorkspaceRoots(codexConfigPath = '') {
+  const meta = readCodexConfigTopMeta(codexConfigPath);
+  if (!meta.text) return [];
+  const out = [];
+  const seen = new Set();
+  for (const line of meta.text.split(/\r?\n/)) {
+    const m = line.match(/^\s*\[\s*projects\s*\.\s*(?:'([^'\r\n]+)'|"([^"\r\n]+)")\s*\]\s*(?:#.*)?$/);
+    if (!m) continue;
+    const raw = m[1] !== undefined ? m[1] : m[2].replace(/\\\\/g, '\\');
+    const clean = String(raw || '').trim().replace(/^\\\\\?\\([A-Za-z]:[\\/])/, '$1');
+    if (!clean || clean.includes('\0') || /^[\\/]{2}[?.][\\/]/.test(clean)) continue;
+    try {
+      const abs = resolve(clean);
+      const key = process.platform === 'win32' ? abs.toLowerCase() : abs;
+      if (seen.has(key)) continue;
+      if (existsSync(abs) && statSync(abs).isDirectory()) {
+        seen.add(key);
+        out.push(abs);
+        if (out.length >= MAX_CODEX_PROJECTS) break;
+      }
+    } catch {}
+  }
+  return out;
 }
 
 function buildTierItem(tierId) {
@@ -235,18 +335,20 @@ function buildTierItem(tierId) {
 
 export async function discoverAgentModels({
   mode = 'standalone',
+  clientHost = '',
   agyAgentReady = false,
   statePath = '',
   forceRefresh = false,
   loadCurrentState = null,
   codexConfigPath = '',
 } = {}) {
-  let host = mode === 'vscode' ? 'vscode' : 'standalone';
-  let sourceLabel = mode === 'vscode' ? 'VS Code 宿主' : '本机环境';
+  const isCodexClient = clientHost === 'codex-app';
+  let host = isCodexClient ? 'codex-app' : (mode === 'vscode' ? 'vscode' : 'standalone');
+  let sourceLabel = isCodexClient ? 'Codex 本机目录' : (mode === 'vscode' ? 'VS Code 宿主' : '本机环境');
   let live = false;
   let tierIds = [...BUILTIN_TIER_ORDER];
 
-  if (agyAgentReady) {
+  if (!isCodexClient && agyAgentReady) {
     host = 'agy';
     sourceLabel = 'Antigravity 宿主';
     const probe = await probeAgyCliTiers(Boolean(forceRefresh));
@@ -257,17 +359,28 @@ export async function discoverAgentModels({
   const models = [{ ...INHERIT_ITEM }];
   const seen = new Set(['inherit']);
 
-  for (const tid of tierIds) {
-    const key = tid.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    models.push(buildTierItem(tid));
-  }
+  if (isCodexClient) {
+    const codexItems = discoverCodexCatalogModels(codexConfigPath);
+    live = codexItems.length > 0;
+    for (const item of codexItems) {
+      const key = item.id.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      models.push(item);
+    }
+  } else {
+    for (const tid of tierIds) {
+      const key = tid.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      models.push(buildTierItem(tid));
+    }
 
-  const codex = detectCodexModel(codexConfigPath);
-  if (codex && !seen.has(codex.id.toLowerCase())) {
-    seen.add(codex.id.toLowerCase());
-    models.push(codex);
+    const codex = detectCodexModel(codexConfigPath);
+    if (codex && !seen.has(codex.id.toLowerCase())) {
+      seen.add(codex.id.toLowerCase());
+      models.push(codex);
+    }
   }
 
   const config = loadAgentModelConfig(statePath, loadCurrentState);
@@ -336,7 +449,9 @@ export async function mutateCustomAgentModel(statePath, payload = {}, opts = {})
     throw Object.assign(new Error('非法模型 ID（须以字母或数字开头，长度 ≤ 120，禁止前导 -、控制字符与引号）'), { statusCode: 400 });
   }
   const catalog = await discoverAgentModels({ ...opts, statePath, forceRefresh: false });
-  const tierIdSet = new Set(['inherit', ...BUILTIN_TIER_ORDER]);
+  const tierIdSet = opts.clientHost === 'codex-app'
+    ? new Set(['inherit'])
+    : new Set(['inherit', ...BUILTIN_TIER_ORDER]);
   for (const m of catalog.models) {
     if (m.group === 'tier') tierIdSet.add(m.id.toLowerCase());
   }

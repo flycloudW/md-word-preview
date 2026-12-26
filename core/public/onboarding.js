@@ -453,6 +453,9 @@
 
   function safeFocus(node) {
     if (!node || typeof node.focus !== 'function') return;
+    if (global.parent && global.parent !== global && global.navigator && global.navigator.userActivation && !global.navigator.userActivation.isActive) {
+      return;
+    }
     try { node.focus({ preventScroll: true }); } catch (_) {
       try { node.focus(); } catch (__) {}
     }

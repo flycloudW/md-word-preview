@@ -635,25 +635,30 @@
     return `**严禁直接修改或覆盖原文档/原图！** 改完后统一调用 MCP \`submit_revision_proposal(...)\` 暂存提案${cli}。提交后侧栏将自动弹出原地红绿 Diff / 新旧图对比卡片，由我点击「✓ 采纳修改」或「✕ 不修改」决定是否落盘。`;
   }
 
-  function buildModelDirectiveLine(modelId, modelLabel) {
+  function buildModelDirectiveLine(modelId, modelLabel, { hostKind = '' } = {}) {
     const id = String(modelId || '').trim();
     if (!id || id === 'inherit') return '';
     if (/^codex:/i.test(id)) {
+      if (hostKind === 'codex-app') {
+        const bare = id.replace(/^codex:/i, '');
+        return `> 指定执行模型：\`${bare}\`（请优先使用该模型执行本工单并提交暂存提案）`;
+      }
       return `> 指定子代理执行模型：\`${id}\`（请委派给对应本机 Codex 模型执行，完成后提交暂存提案）`;
     }
+    if (hostKind === 'codex-app' && /^(?:flash|flash_lite|pro)$/i.test(id)) return '';
     const cleanLabel = String(modelLabel || '').trim();
     const labelSuffix = cleanLabel && cleanLabel !== id ? `（${cleanLabel}）` : '';
     return `> 指定子代理模型：\`${id}\`${labelSuffix}（请优先使用该模型/档位开启子代理执行本工单）`;
   }
 
-  function buildSingleTicketPrompt(item, { proposalCliPath = '', extraFeedback = '', modelId = '', modelLabel = '' } = {}) {
+  function buildSingleTicketPrompt(item, { proposalCliPath = '', extraFeedback = '', modelId = '', modelLabel = '', hostKind = '' } = {}) {
     const isFig = item.targetKind === 'figure';
     const isDocxBlock = !isFig && (/\.docx$/i.test(String(item.mdPath || '')) || (Number.isInteger(item.bodyIndex) && item.bodyIndex >= 0));
     const lines = [
       `请开启一个**独立子代理**针对以下 1 处 PaperPane 论文标注进行修改（1-to-1 暂存提案模式）：`,
       `- 目标文档：\`${item.mdPath || ''}\``,
     ];
-    const modelLine = buildModelDirectiveLine(modelId, modelLabel);
+    const modelLine = buildModelDirectiveLine(modelId, modelLabel, { hostKind });
     if (modelLine) lines.unshift(modelLine);
     if (isFig) {
       lines.push(`- 目标插图：\`${item.relSrc || ''}\`（本机路径：\`${item.absPath || ''}\`）`);
@@ -691,7 +696,7 @@
     return lines.join('\n');
   }
 
-  function buildDispatchPromptText(filePath, openBlocks = [], openFigs = [], rejectedProps = [], { proposalCliPath = '', modelId = '', modelLabel = '' } = {}) {
+  function buildDispatchPromptText(filePath, openBlocks = [], openFigs = [], rejectedProps = [], { proposalCliPath = '', modelId = '', modelLabel = '', hostKind = '' } = {}) {
     const cliQueue = proposalCliPath ? `（若无 MCP 可运行 \`node "${proposalCliPath}" queue "${filePath || ''}"\` 获取）` : '';
     const lines = [
       `请针对文档 \`${filePath || '(当前文档)'}\` 启动 **1-to-1 子代理并发修改（暂存提案模式）**：`,
@@ -699,7 +704,7 @@
       '2. 为每一项待修改工单（段落 B* 或插图 F*）各派一个独立子代理并发处理；',
       `3. ${buildSubmitInstruction(proposalCliPath)}`,
     ];
-    const modelLine = buildModelDirectiveLine(modelId, modelLabel);
+    const modelLine = buildModelDirectiveLine(modelId, modelLabel, { hostKind });
     if (modelLine) lines.unshift(modelLine);
     if (openBlocks.length || openFigs.length || rejectedProps.length) {
       lines.push('', `当前队列：待改段落 ${openBlocks.length} 处、待改插图 ${openFigs.length} 幅、已打回待重改 ${rejectedProps.length} 条。`);
@@ -892,7 +897,7 @@
       detected: { order: 3, title: '本机检测' },
       local: { order: 3, title: '本机检测' },
       cli: { order: 3, title: '本机检测' },
-      codex: { order: 3, title: '本机检测' },
+      codex: { order: 1, title: 'Codex 可用模型' },
       custom: { order: 4, title: '自定义模型' },
     };
 
@@ -1637,6 +1642,28 @@
       return selectedModelId || 'inherit';
     }
 
+    function setHostMode(hostKind, hostCaps = null) {
+      if (!dom.modeSel) return;
+      const isCodex = hostKind === 'codex-app';
+      const labels = isCodex
+        ? { main: '⚡ 发给当前对话', new_conv: '🧵 新开独立对话', comment: '📎 填入输入框', copy: '📋 仅复制指令' }
+        : { main: '⚡ 发给主对话', new_conv: '🧵 新开子代理', comment: '📎 填入输入框', copy: '📋 仅复制指令' };
+      const hasCaps = Boolean(hostCaps && typeof hostCaps === 'object' && Object.keys(hostCaps).length > 0);
+      const supportsOaiMsg = Boolean(hostCaps && hostCaps.experimental && hostCaps.experimental['openai/message']);
+      for (const opt of Array.from(dom.modeSel.options)) {
+        if (labels[opt.value]) opt.textContent = labels[opt.value];
+        if (isCodex && hasCaps && (opt.value === 'new_conv' || opt.value === 'comment')) {
+          opt.disabled = !supportsOaiMsg;
+        } else {
+          opt.disabled = false;
+        }
+      }
+      if (dom.modeSel.selectedOptions && dom.modeSel.selectedOptions[0] && dom.modeSel.selectedOptions[0].disabled) {
+        dom.modeSel.value = 'main';
+        if (opts.setDispatchMode) opts.setDispatchMode('main');
+      }
+    }
+
     renderModelSelect();
     render();
 
@@ -1653,6 +1680,7 @@
       refreshStaleState,
       setAgentModels,
       setModelsRefreshing,
+      setHostMode,
       getSelectedModel,
       clear,
       destroy,

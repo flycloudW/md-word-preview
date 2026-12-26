@@ -74,11 +74,14 @@ paper-pane/ (package: md-word-preview)
 │   ├── lib/                   # bridge · env · figure-tags · block-tags · bookmarks · proposals · history · agent-models · runtime-registry
 │   ├── engine/                # docx_bridge.py (OOXML 手术刀) · latex_template.py · render_word.py · format_builder.py
 │   └── public/                # 所见即所得块编辑 (wysiwyg-block.js) · 多页 A4 视觉分页与可视表格编辑 · 双边缘极简刻度条 · 渲染态段内审阅与微调 · 论文格式体检 · 按块回退时光机 · 交互式引导 · 离线 Temml/KaTeX
-├── mcp/server.mjs             # 零依赖标准 stdio MCP（16 项工具：预览联动 / 图段标签 / 统一段内提案与失效锚点清理 / 改前快照 / .docx 手术刀改写）
+├── mcp/
+│   ├── server.mjs             # 零依赖标准 stdio MCP（16 项核心工具 + Codex MCP Apps UI 资源与 4 项原生入口）
+│   └── codex-app-shell.mjs    # OpenAI MCP Extensions / MCP Apps 宿主壳（.docx/.md/.tex 文件接管、ui/message 派发与选区上下文桥接）
 ├── adapters/
 │   ├── vscode-ext/            # 1 个 .vsix 通吃 VS Code / Cursor / Windsurf / Trae
 │   ├── cli-app/               # 零 Electron 系统 Edge/Chrome --app 无边框伴侣窗
-│   ├── codex-skill/           # Codex 桌面端内置浏览器侧栏联动技能
+│   ├── codex-plugin/          # OpenAI Codex Desktop 原生 MCP App 插件包 + 本地市场一键安装脚本（sync-to-codex.mjs）
+│   ├── codex-skill/           # Codex 内置浏览器侧栏兼容技能（旧版/CLI 回退）
 │   ├── alma-skill/            # Alma 原生 Skill-first + 内置 Browser 侧栏联动技能
 │   ├── alma-plugin/           # Alma 官方插件市场包（零依赖纯 ESM、10 项工具、MIT）
 │   └── agy-plugin/            # Antigravity 原生右侧栏插件（内置 mcp_config.json + rules/AGENTS.md + 同步脚本）
@@ -97,7 +100,7 @@ paper-pane/ (package: md-word-preview)
    请帮我把 https://github.com/flycloudW/paper-pane 克隆到本地合适目录，并根据我当前使用的 IDE / Agent 自动完成一站式配置：
    1. 检查 Node.js (>=18.17) 并运行 `npm run test:composite` 验证环境正常；
    2. 若我用 VS Code / Cursor / Windsurf / Trae：运行 `npm run build:vsix` 并安装生成的 `dist/md-word-preview-2.4.0.vsix`；
-   3. 若我用 OpenAI Codex：在 `~/.codex/config.toml` 注册 `mcp/server.mjs`（加环境变量 `MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW=1`，使界面直接嵌在 Codex 内置浏览器侧栏）并复制 `adapters/codex-skill/SKILL.md` 到 `~/.codex/skills/md-word-preview/SKILL.md`；
+   3. 若我用 OpenAI Codex：优先运行 `node adapters/codex-plugin/sync-to-codex.mjs --apply` 一行安装原生 Codex Desktop MCP App 插件（原生接管 `.docx/.md/.tex` 文件打开、直发对话/新开对话派单、划词选区上下文同步与本机模型目录）；若仅用旧版内置浏览器侧栏，再回退注册 `mcp/server.mjs`（`MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW=1`）+ `adapters/codex-skill/SKILL.md`；
    4. 若我用 Antigravity：运行 `node adapters/agy-plugin/sync-to-agy.mjs --apply` 一行安装原生右侧栏插件（已自动打包内置 MCP 服务、mcp_config.json 与 rules/AGENTS.md，无需手动额外配 MCP）；
    5. 若我用 Alma：在 Alma Settings → MCP 注册 `mcp/server.mjs`（命令 `node`，环境变量 `MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW=1`），并将 `adapters/alma-skill/SKILL.md` 复制到项目的 `.alma/skills/md-word-preview/SKILL.md`，用右侧内置 Browser 侧栏打开预览；
    6. 全部配好后给我验证结果，并告诉我怎么打开第一个 `.md` / `.tex` / `.docx` 文件。
@@ -112,8 +115,13 @@ paper-pane/ (package: md-word-preview)
    ```
    安装后在活动栏打开 **PaperPane 论文侧栏** 并拖入右侧 **Secondary Side Bar（辅助侧栏）** 常驻，支持自动跟随当前 `.md` / `.tex` 文件，也支持右键 `.docx`、拖入文件夹或空白处 `Ctrl+V` 粘贴路径打开。
 
-2. **OpenAI Codex（桌面端内置浏览器侧栏 + MCP）**：
-   - 在 `~/.codex/config.toml` 注册 MCP（`MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW = "1"` 避免弹外部窗，直接嵌进 Codex 内置 `@browser` 侧栏）：
+2. **OpenAI Codex（原生 MCP App 插件 · 推荐，也兼容内置浏览器回退）**：
+   - **方式 A（原生 Codex Desktop 插件，支持直接点击 `.docx/.md/.tex` 接管打开 + `ui/message` 一键派单 + 划词选区同步 + Codex 本机模型目录）**：
+   ```bash
+   node adapters/codex-plugin/sync-to-codex.mjs --apply
+   ```
+   运行后重启 Codex Desktop，点击任意 `.docx` / `.md` / `.tex` 文件（或左侧边栏 **PaperPane** 图标）即可直接原生打开，首次权限提示选 **Always allow**。
+   - **方式 B（内置 `@browser` 侧栏手动配置回退）**：在 `~/.codex/config.toml` 注册 MCP（`MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW = "1"`）：
    ```toml
    [mcp_servers.md-word-preview]
    type = "stdio"
@@ -182,7 +190,7 @@ A local-first **Markdown (`.md`), LaTeX (`.tex`), and Word (`.docx`)** live pape
    Clone https://github.com/flycloudW/paper-pane to a clean local folder and configure it automatically for my current IDE / Agent:
    1. Verify Node.js (>=18.17) and run `npm run test:composite` to confirm the environment works;
    2. If I'm using VS Code / Cursor / Windsurf / Trae: run `npm run build:vsix` and install the generated `dist/md-word-preview-2.4.0.vsix`;
-   3. If I'm using OpenAI Codex: register `mcp/server.mjs` in `~/.codex/config.toml` (with `MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW=1` so it opens inside Codex's built-in browser sidebar) and copy `adapters/codex-skill/SKILL.md` to `~/.codex/skills/md-word-preview/SKILL.md`;
+   3. If I'm using OpenAI Codex: prefer running `node adapters/codex-plugin/sync-to-codex.mjs --apply` to install the native Codex Desktop MCP App plugin (native `.docx/.md/.tex` file viewer, `ui/message` dispatch, live selection context sync, and local Codex model catalog); or fall back to registering `mcp/server.mjs` (`MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW=1`) + `adapters/codex-skill/SKILL.md` for the built-in browser sidebar;
    4. If I'm using Antigravity: run `node adapters/agy-plugin/sync-to-agy.mjs --apply` to install the native side-pane plugin (includes bundled MCP server, mcp_config.json, and rules/AGENTS.md out of the box);
    5. If I'm using Alma: register `mcp/server.mjs` in Alma Settings → MCP (`node`, with `MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW=1`), copy `adapters/alma-skill/SKILL.md` to `.alma/skills/md-word-preview/SKILL.md`, and open the preview URL inside Alma's built-in Browser side pane;
    6. Verify the setup and tell me how to open my first `.md` / `.tex` / `.docx` file.
@@ -195,8 +203,8 @@ A local-first **Markdown (`.md`), LaTeX (`.tex`), and Word (`.docx`)** live pape
    code --install-extension dist/md-word-preview-2.4.0.vsix
    ```
    Open **PaperPane 论文侧栏** in the Activity Bar and drag it into the **Secondary Side Bar** (auto-follows active `.md` / `.tex` files; right-click `.docx`, drag folders in, or paste a file path with `Ctrl+V` on blank areas).
-2. **OpenAI Codex (In-App Browser Side Pane + MCP)**:
-   Register `mcp/server.mjs` in `~/.codex/config.toml` with `MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW = "1"` (see config snippet above) and optionally copy `adapters/codex-skill/SKILL.md` to `~/.codex/skills/md-word-preview/SKILL.md`, or run `node core/server.mjs --port 3789` and open `http://127.0.0.1:3789` in Codex's right-side Browser pane.
+2. **OpenAI Codex (Native MCP App Plugin — Recommended, plus In-App Browser Fallback)**:
+   Run `node adapters/codex-plugin/sync-to-codex.mjs --apply` and restart Codex Desktop to natively open `.docx` / `.md` / `.tex` files with PaperPane, dispatch revisions directly via `ui/message` (active thread / new thread / composer draft), sync live paper selections via `ui/update-model-context`, and use your local Codex model catalog + trusted project roots. (Legacy In-App Browser fallback: register `mcp/server.mjs` with `MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW = "1"` + `adapters/codex-skill/SKILL.md`.)
 3. **Antigravity (Native Side-Pane Plugin with Bundled MCP & Rules)**:
    Unzip `md-word-preview-agy-plugin.zip` into `~/.gemini/config/plugins/` or run `node adapters/agy-plugin/sync-to-agy.mjs --apply`. The bundle natively ships `sidecars/word-preview/mcp`, `mcp_config.json` (`NODE_USE_ENV_PROXY=0`), and `rules/AGENTS.md`, enabling the sidebar UI, 16 MCP tools, and inline-proposal workflow out of the box.
 4. **Alma (Marketplace Tool Plugin or MCP + Skill + Built-in Browser Side Pane)**: Copy `adapters/alma-plugin/` into Alma's global plugins folder (`~/.config/alma/plugins/paper-pane` across Windows, macOS, and Linux) for 10 zero-dep native tools (with auto-discovery via `runtime.json` and on-demand local server start), or register `mcp/server.mjs` (`MD_WORD_PREVIEW_NO_EXTERNAL_WINDOW = "1"`) + `adapters/alma-skill/SKILL.md` and open PaperPane inside Alma's `Artifacts → Browser` side pane.

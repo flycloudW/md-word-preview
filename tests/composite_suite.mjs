@@ -16,10 +16,10 @@ const MCP_BIN = join(REPO, 'mcp', 'server.mjs');
 const CLI_BIN = join(REPO, 'adapters', 'cli-app', 'index.mjs');
 const PNG_1X1 = Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c6360000000020001e221bc330000000049454e44ae426082', 'hex');
 
-function runMcpRaw(dataDir, chunks) {
+function runMcpRaw(dataDir, chunks, extraEnv = {}) {
   return new Promise((resolveP, rejectP) => {
     const child = spawn(process.execPath, [MCP_BIN], {
-      env: { ...process.env, MD_WORD_PREVIEW_DATA_DIR: dataDir },
+      env: { ...process.env, MD_WORD_PREVIEW_DATA_DIR: dataDir, ...extraEnv },
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
@@ -1788,6 +1788,163 @@ async function testProposalSupersedeDismissAndClearStale(root) {
   console.log('PASS [17] Proposal supersede orphan cleanup + MCP dismiss_proposal + clear_stale_proposals (.md & .docx) + CLI');
 }
 
+async function testCodexMcpAppsAndPluginBundle(root) {
+  const dataDir = join(root, 'codex_app_data');
+  const workDir = join(root, 'codex_app_work');
+  const stageDir = join(root, 'codex_mkt');
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(workDir, { recursive: true });
+  const mdPath = join(workDir, 'thesis_codex.md');
+  writeFileSync(mdPath, '# Codex 原生测试\n\n这是用于验证 MCP Apps 原生接管的正文段落。\n', 'utf8');
+
+  const srv = await startServer({ port: 0, mode: 'cli-app', dataDir, token: 'codex_tok_18', registerRuntime: true });
+  try {
+    // 1. core/server.mjs CSP (including cli-app mode) + Referrer-Policy
+    const rCodexOk = await fetch(`${srv.url}/?host=codex-app&token=${encodeURIComponent(srv.token)}`);
+    const cspOk = rCodexOk.headers.get('content-security-policy') || '';
+    assert.equal(rCodexOk.status, 200);
+    assert.equal(rCodexOk.headers.get('referrer-policy'), 'no-referrer');
+    assert.ok(!cspOk.includes('frame-ancestors'), `Authenticated codex-app must omit frame-ancestors, got: ${cspOk}`);
+
+    const rCodexBad = await fetch(`${srv.url}/?host=codex-app&token=wrong_tok`);
+    assert.ok((rCodexBad.headers.get('content-security-policy') || '').includes("frame-ancestors 'self'"), 'Bad token on cli-app must keep frame-ancestors');
+
+    const rWys = await fetch(`${srv.url}/wysiwyg-block.js`);
+    assert.equal(rWys.status, 200, 'wysiwyg-block.js must be served in Codex mode');
+
+    const rStd = await fetch(`${srv.url}/?token=${encodeURIComponent(srv.token)}`);
+    assert.ok((rStd.headers.get('content-security-policy') || '').includes("frame-ancestors 'self'"), 'cli-app without host=codex-app must keep frame-ancestors');
+
+    // 2. MCP initialize capability negotiation + 20 tools + 3 UI resources + script syntax validation + token redaction
+    const rpcOut = await runMcpRaw(dataDir, [
+      JSON.stringify({
+        jsonrpc: '2.0', id: 1, method: 'initialize',
+        params: { protocolVersion: '2026-01-26', capabilities: { extensions: { 'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] } } } },
+      }) + '\n',
+      JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }) + '\n',
+      JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'resources/list' }) + '\n',
+      JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'resources/read', params: { uri: 'ui://paper-pane/file-v1' } }) + '\n',
+      JSON.stringify({
+        jsonrpc: '2.0', id: 5, method: 'tools/call',
+        params: {
+          name: 'paperpane_open_file',
+          arguments: { file: { name: 'thesis_codex.md', resourceUri: 'codex://file/1' } },
+          _meta: { 'openai/resource': { path: mdPath } },
+        },
+      }) + '\n',
+      JSON.stringify({
+        jsonrpc: '2.0', id: 6, method: 'tools/call',
+        params: {
+          name: 'paperpane_bootstrap_session',
+          arguments: { surface: 'file', file_name: 'thesis_codex.md' },
+          _meta: { 'openai/resource': { path: mdPath } },
+        },
+      }) + '\n',
+    ], { MD_WORD_PREVIEW_PORT: String(srv.port) });
+    assert.equal(rpcOut.code, 0, rpcOut.stderr);
+    const msgs = rpcOut.stdout.trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    const initRes = msgs.find((m) => m.id === 1).result;
+    assert.ok(initRes.capabilities.extensions && initRes.capabilities.extensions['io.modelcontextprotocol/ui'], 'Must advertise MCP UI extension');
+
+    const tools = msgs.find((m) => m.id === 2).result.tools;
+    assert.equal(tools.length, 20, `Expected 20 tools in MCP Apps mode, got ${tools.length}`);
+    const openFileTool = tools.find((t) => t.name === 'paperpane_open_file');
+    assert.deepEqual(openFileTool._meta['openai/ui'].entrypoints[0].extensions, ['.docx', '.md', '.tex']);
+    assert.equal(openFileTool._meta.ui.resourceUri, 'ui://paper-pane/file-v1');
+    const threadTool = tools.find((t) => t.name === 'paperpane_thread_editor');
+    assert.ok(threadTool.inputSchema.properties.file_path, 'paperpane_thread_editor must declare optional file_path');
+
+    const resources = msgs.find((m) => m.id === 3).result.resources;
+    assert.equal(resources.length, 3, `Expected 3 UI resources, got ${resources.length}`);
+
+    const readRes = msgs.find((m) => m.id === 4).result.contents[0];
+    assert.equal(readRes.mimeType, 'text/html;profile=mcp-app');
+    const scriptMatch = readRes.text.match(/<script>([\s\S]*)<\/script>/);
+    assert.ok(scriptMatch && scriptMatch[1], 'Shell HTML must include inline script');
+    new Function(scriptMatch[1]);
+    assert.ok(scriptMatch[1].includes('/[\\\\/]/'), 'Shell script must preserve Windows backslash path split regex');
+    assert.ok(readRes._meta.ui.csp.frameDomains.includes(srv.url), JSON.stringify(readRes._meta));
+    assert.ok(readRes._meta['openai/ui'].permissions.loopbackNetwork, JSON.stringify(readRes._meta));
+
+    const openCall = msgs.find((m) => m.id === 5).result;
+    assert.equal(openCall.isError, false, JSON.stringify(openCall));
+    assert.ok(!openCall.content[0].text.includes(srv.token), 'Model-visible entrypoint must never leak auth token');
+    assert.equal(openCall.structuredContent.token, undefined, 'Model-visible structuredContent must not include token');
+
+    const bootCall = msgs.find((m) => m.id === 6).result;
+    assert.equal(bootCall.isError, false, JSON.stringify(bootCall));
+    assert.ok(!bootCall.content[0].text.includes(srv.token), 'Bootstrap text content must redact auth token');
+    assert.equal(bootCall.structuredContent.hostPathResolved, true);
+    assert.equal(resolve(bootCall.structuredContent.filePath), resolve(mdPath));
+    assert.ok(bootCall.structuredContent.url.includes('host=codex-app') && bootCall.structuredContent.url.includes(srv.token));
+
+    // 3. TOML deduper unit check (preserves [[array]], multiline strings, strips quoted/commented legacy blocks)
+    const { stripLegacyMcpTomlSections } = await import('../adapters/codex-plugin/sync-to-codex.mjs');
+    const sampleToml = [
+      'model = "gpt-5"',
+      '[mcp_servers."md-word-preview"] # legacy',
+      'command = "node"',
+      '[mcp_servers.md-word-preview.env]',
+      'NODE_USE_ENV_PROXY = "0"',
+      '[[projects]]',
+      'path = "D:/demo"',
+      'note = """',
+      '[mcp_servers.md-word-preview]',
+      '"""',
+    ].join('\n');
+    const stripped = stripLegacyMcpTomlSections(sampleToml);
+    assert.equal(stripped.removedMcp, true);
+    assert.ok(stripped.text.includes('[[projects]]') && stripped.text.includes('path = "D:/demo"'), stripped.text);
+    assert.ok(!stripped.text.includes('command = "node"'), stripped.text);
+
+    // 4. Codex model catalog + trusted workspace roots discovery
+    const { discoverAgentModels, discoverCodexWorkspaceRoots } = await import('../core/lib/agent-models.mjs');
+    const mockCodexDir = join(root, 'mock_codex_home');
+    const mockProjDir = join(root, 'mock_thesis_proj');
+    mkdirSync(mockCodexDir, { recursive: true });
+    mkdirSync(mockProjDir, { recursive: true });
+    writeFileSync(join(mockCodexDir, 'catalog.json'), JSON.stringify({
+      models: [
+        { slug: 'gpt-6.2-sol', display_name: 'GPT-6.2-Sol', visibility: 'list', priority: 2 },
+        { slug: 'gpt-6.3-astra', display_name: 'GPT-6.3-Astra', visibility: 'list', priority: 1 },
+        { slug: 'hidden-internal', display_name: 'Hidden', visibility: 'hide', priority: 0 },
+      ],
+    }), 'utf8');
+    const mockCfg = join(mockCodexDir, 'config.toml');
+    writeFileSync(mockCfg, [
+      'model = "gpt-6.2-sol"',
+      'model_catalog_json = "catalog.json"',
+      `[projects.'${mockProjDir}']`,
+      'trust_level = "trusted"',
+      "[projects.'Z:\\nonexistent_dir_xyz']",
+      'trust_level = "trusted"',
+    ].join('\n'), 'utf8');
+    const cdxModels = await discoverAgentModels({ clientHost: 'codex-app', statePath: join(dataDir, 'state.json'), codexConfigPath: mockCfg });
+    assert.equal(cdxModels.host, 'codex-app');
+    assert.ok(!cdxModels.models.some((m) => m.id === 'flash' || m.id === 'flash_lite' || m.id === 'pro'), 'Codex mode must hide Antigravity tiers');
+    assert.equal(cdxModels.models[1].id, 'gpt-6.2-sol', 'Configured default Codex model must be promoted first');
+    assert.ok(cdxModels.models.some((m) => m.id === 'gpt-6.3-astra') && !cdxModels.models.some((m) => m.id === 'hidden-internal'));
+    const cdxRoots = discoverCodexWorkspaceRoots(mockCfg);
+    assert.deepEqual(cdxRoots, [resolve(mockProjDir)]);
+
+    // 5. Stage local Codex plugin marketplace cleanly without invoking external CLI
+    const syncBin = join(REPO, 'adapters', 'codex-plugin', 'sync-to-codex.mjs');
+    const st = spawnSync(process.execPath, [syncBin, '--apply', '--no-cli', '--marketplace-dir', stageDir], { encoding: 'utf8' });
+    assert.equal(st.status, 0, st.stderr || st.stdout);
+    const mktJson = JSON.parse(readFileSync(join(stageDir, '.agents', 'plugins', 'marketplace.json'), 'utf8'));
+    assert.equal(mktJson.plugins[0].name, 'paper-pane');
+    const stagedMcp = JSON.parse(readFileSync(join(stageDir, 'plugins', 'paper-pane', '.mcp.json'), 'utf8'));
+    assert.equal(stagedMcp.mcpServers['paper-pane'].env.MD_WORD_PREVIEW_MCP_APPS, '1');
+    assert.ok(existsSync(join(stageDir, 'plugins', 'paper-pane', 'mcp', 'codex-app-shell.mjs')));
+    assert.ok(existsSync(join(stageDir, 'plugins', 'paper-pane', 'skills', 'paper-pane', 'SKILL.md')));
+    assert.ok(existsSync(join(stageDir, 'plugins', 'paper-pane', 'core', 'public', 'wysiwyg-block.js')));
+    assert.ok(existsSync(join(stageDir, 'plugins', 'paper-pane', 'adapters', 'cli-app', 'index.mjs')));
+  } finally {
+    await srv.close();
+  }
+  console.log('PASS [18] Codex MCP Apps UI resources + script syntax + token redaction + cli-app CSP + TOML & bundle');
+}
+
 async function main() {
   const root = mkdtempSync(join(tmpdir(), 'mdwp-composite-'));
   try {
@@ -1808,6 +1965,7 @@ async function main() {
     await testAgentModelDiscoveryCustomAndDispatch(root);
     await testProgressBookmarkAndDocxOmmlCopyPaste(root);
     await testProposalSupersedeDismissAndClearStale(root);
+    await testCodexMcpAppsAndPluginBundle(root);
     console.log('ALL_COMPOSITE_SUITE_PASSED!');
   } finally {
     rmSync(root, { recursive: true, force: true });

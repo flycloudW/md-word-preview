@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
-  AGENT_MODEL_ID_RE, discoverAgentModels, loadAgentModelConfig,
+  AGENT_MODEL_ID_RE, discoverAgentModels, discoverCodexWorkspaceRoots, loadAgentModelConfig,
   mutateCustomAgentModel, selectAgentModel,
 } from './lib/agent-models.mjs';
 import { computeBlockAnchor, listBlockTags, normalizeBlockRaw, upsertBlockTag } from './lib/block-tags.mjs';
@@ -84,6 +84,13 @@ const UNIVERSAL_PRELOAD = `(function(){
   var tok = (inj && typeof inj.token === 'string' ? inj.token : null) || q.get('token') || '';
   window.__WORD_PREVIEW_TOKEN__ = tok;
   window.__WORD_PREVIEW_HOST__ = q.get('host') || (inj ? 'agy' : 'standalone');
+  if (q.has('token') && window.history && typeof window.history.replaceState === 'function') {
+    try {
+      q.delete('token');
+      var qs = q.toString();
+      window.history.replaceState(null, '', window.location.pathname + (qs ? '?' + qs : '') + (window.location.hash || ''));
+    } catch (_) {}
+  }
   window.sidecar = {
     fetch: function(url, opts) {
       var o = Object.assign({}, opts || {});
@@ -98,9 +105,11 @@ const UNIVERSAL_PRELOAD = `(function(){
 })();\n`;
 
 const AGY_TOKEN_SHIM = `\n;(function(){
+  var q = new URLSearchParams(window.__ANTIGRAVITY_SIDECAR_SEARCH__ || window.location.search || '');
+  var hostParam = q.get('host');
+  if (hostParam) window.__WORD_PREVIEW_HOST__ = hostParam;
   if (!window.__WORD_PREVIEW_TOKEN__) {
     var inj = window.__ANTIGRAVITY_SIDECAR_CONFIG__ || null;
-    var q = new URLSearchParams(window.__ANTIGRAVITY_SIDECAR_SEARCH__ || window.location.search || '');
     window.__WORD_PREVIEW_TOKEN__ = (inj && typeof inj.token === 'string' ? inj.token : '') || q.get('token') || '';
   }
 })();\n`;
@@ -618,6 +627,7 @@ export async function startServer(options = {}) {
       const state = bridge.loadState();
       const presets = bridge.listPresets();
       const agyAgentReady = isAgyAgentReady();
+      const clientHost = String(url.searchParams.get('host') || '').trim();
       const modelCfg = loadAgentModelConfig(bridge.paths.statePath, () => state);
       return sendJson(res, 200, {
         ok: true, state, presets,
@@ -627,6 +637,7 @@ export async function startServer(options = {}) {
           proposalCliPath: join(CORE_DIR, 'lib', 'proposal-cli.mjs'),
           selectedModel: modelCfg.selectedModel,
         },
+        ...(clientHost === 'codex-app' ? { workspaceRoots: discoverCodexWorkspaceRoots() } : {}),
         initialFile, mode, bootId,
         assetVersion: computeUiAssetVersion(),
         dataDir: bridge.paths.dataDir,
@@ -636,8 +647,10 @@ export async function startServer(options = {}) {
     if (method === 'GET' && p === '/api/agent/models') {
       const refreshRaw = String(url.searchParams.get('refresh') || '').trim().toLowerCase();
       const forceRefresh = refreshRaw === '1' || refreshRaw === 'true';
+      const clientHost = String(url.searchParams.get('host') || '').trim();
       const out = await discoverAgentModels({
         mode,
+        clientHost,
         agyAgentReady: isAgyAgentReady(),
         statePath: bridge.paths.statePath,
         forceRefresh,
@@ -651,8 +664,10 @@ export async function startServer(options = {}) {
       if (!body || typeof body !== 'object' || Array.isArray(body)) {
         return sendJson(res, 400, { ok: false, error: '请求体必须为 JSON 对象' });
       }
+      const clientHost = String(body.host || url.searchParams.get('host') || '').trim();
       const out = await selectAgentModel(bridge.paths.statePath, body.modelId, {
         mode,
+        clientHost,
         agyAgentReady: isAgyAgentReady(),
         hostProvided: Boolean(body.hostProvided),
         loadCurrentState: () => bridge.loadState(),
@@ -665,8 +680,10 @@ export async function startServer(options = {}) {
       if (!body || typeof body !== 'object' || Array.isArray(body)) {
         return sendJson(res, 400, { ok: false, error: '请求体必须为 JSON 对象' });
       }
+      const clientHost = String(body.host || url.searchParams.get('host') || '').trim();
       const out = await mutateCustomAgentModel(bridge.paths.statePath, body, {
         mode,
+        clientHost,
         agyAgentReady: isAgyAgentReady(),
         loadCurrentState: () => bridge.loadState(),
       });
@@ -689,10 +706,12 @@ export async function startServer(options = {}) {
     if (method === 'GET' && p === '/api/files') {
       const state = bridge.loadState();
       const rootParam = (url.searchParams.get('root') || '').trim();
+      const clientHost = String(url.searchParams.get('host') || '').trim();
       const q = url.searchParams.get('q') || '';
+      const codexRoots = (!rootParam && clientHost === 'codex-app') ? discoverCodexWorkspaceRoots() : [];
       const roots = rootParam
         ? [rootParam]
-        : [...new Set([state.lastFile ? dirname(state.lastFile) : '', ...(state.scanRoots || [])].filter(Boolean))];
+        : [...new Set([state.lastFile ? dirname(state.lastFile) : '', ...(state.scanRoots || []), ...codexRoots].filter(Boolean))];
       if (rootParam && existsSync(rootParam)) {
         bridge.saveState({ scanRoots: [...new Set([rootParam, ...(state.scanRoots || [])])].slice(0, 8) });
       }
@@ -1713,12 +1732,14 @@ export async function startServer(options = {}) {
         const hdrs = { 'Content-Type': entry.type, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
         if (entry.file === 'index.html') {
           let csp = "default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; object-src 'none'; base-uri 'none'";
-          if (mode === 'standalone') {
+          const isAuthedCodexApp = url.searchParams.get('host') === 'codex-app' && Boolean(uiToken) && verifyToken(req, url, uiToken);
+          if ((mode === 'standalone' || mode === 'cli-app') && !isAuthedCodexApp) {
             csp += "; frame-ancestors 'self' http://127.0.0.1:* http://localhost:*";
-          } else if (mode === 'vscode') {
+          } else if (mode === 'vscode' && !isAuthedCodexApp) {
             csp += "; frame-ancestors 'self' vscode-webview: http://127.0.0.1:* http://localhost:*";
           }
           hdrs['Content-Security-Policy'] = csp;
+          hdrs['Referrer-Policy'] = 'no-referrer';
         }
         res.writeHead(200, hdrs);
         return res.end(readFileSync(join(PUBLIC_DIR, entry.file), 'utf8'));
