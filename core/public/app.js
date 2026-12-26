@@ -684,9 +684,118 @@
   let readingScrollState = { filePath: '', ratio: 0, paperTop: 0, editTop: 0, previewTop: 0, lastSource: 'paper' };
   let previewRenderSeq = 0;
   let activePreviewScrollCleanup = null;
+  const SCROLL_PERSIST_MAX_AGE_MS = 6 * 60 * 60 * 1000;
+  let scrollPersistTimer = null;
+
+  function scrollPersistKey(p) { return `wp_scroll_v1::${String(p || '').toLowerCase()}`; }
+
+  function savePersistedScroll(path = state.filePath) {
+    const target = String(path || state.filePath || '').trim();
+    if (!state.filePath || !target) return;
+    if (state.mode !== 'paper' && state.mode !== 'edit') return;
+    clearTimeout(scrollPersistTimer);
+    scrollPersistTimer = null;
+    const sc = $('paperCanvas');
+    let anchorSnap = null;
+    if (state.mode === 'paper' && paperEditor && typeof paperEditor.getViewportAnchor === 'function') {
+      try { anchorSnap = paperEditor.getViewportAnchor() || null; } catch {}
+    }
+    const rawPaperTop = sc && Number.isFinite(sc.scrollTop) ? Math.max(0, sc.scrollTop) : 0;
+    const scrollTop = state.mode === 'paper'
+      ? rawPaperTop
+      : (rawPaperTop || (isSameFilePath(readingScrollState.filePath, target) && Number.isFinite(readingScrollState.paperTop) ? Math.max(0, readingScrollState.paperTop) : 0));
+    try {
+      sessionStorage.setItem(scrollPersistKey(target), JSON.stringify({
+        filePath: target,
+        anchorSnap,
+        scrollTop,
+        savedAt: Date.now(),
+      }));
+    } catch {}
+  }
+
+  function loadPersistedScroll(path) {
+    const target = String(path || '').trim();
+    if (!target) return null;
+    try {
+      const key = scrollPersistKey(target);
+      const raw = sessionStorage.getItem(key);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+      if (parsed.filePath && !isSameFilePath(parsed.filePath, target)) return null;
+      if (typeof parsed.savedAt !== 'number' || !Number.isFinite(parsed.savedAt)) return null;
+      if (Date.now() - parsed.savedAt > SCROLL_PERSIST_MAX_AGE_MS) {
+        try { sessionStorage.removeItem(key); } catch {}
+        return null;
+      }
+      const scrollTop = (typeof parsed.scrollTop === 'number' && Number.isFinite(parsed.scrollTop) && parsed.scrollTop >= 0)
+        ? parsed.scrollTop
+        : 0;
+      let anchorSnap = null;
+      if (parsed.anchorSnap && typeof parsed.anchorSnap === 'object' && !Array.isArray(parsed.anchorSnap)) {
+        if (!parsed.anchorSnap.filePath || isSameFilePath(parsed.anchorSnap.filePath, target)) {
+          anchorSnap = parsed.anchorSnap;
+        }
+      }
+      return { filePath: parsed.filePath || target, anchorSnap, scrollTop, savedAt: parsed.savedAt };
+    } catch {
+      return null;
+    }
+  }
+
+  function clearPersistedScroll(path = state.filePath) {
+    clearTimeout(scrollPersistTimer);
+    scrollPersistTimer = null;
+    const target = String(path || '').trim();
+    if (!target) return;
+    try { sessionStorage.removeItem(scrollPersistKey(target)); } catch {}
+  }
+
+  function schedulePersistedScrollSave(delay = 250) {
+    if (!state.filePath || state.mode !== 'paper') return;
+    const scheduledPath = state.filePath;
+    clearTimeout(scrollPersistTimer);
+    scrollPersistTimer = setTimeout(() => {
+      scrollPersistTimer = null;
+      if (!state.filePath || state.mode !== 'paper' || !isSameFilePath(scheduledPath, state.filePath)) return;
+      savePersistedScroll(scheduledPath);
+    }, delay);
+  }
+
+  function restorePersistedScrollForFile(filePath) {
+    if (!filePath || state.mode !== 'paper') return false;
+    const saved = loadPersistedScroll(filePath);
+    if (!saved) return false;
+    let restored = false;
+    const snap = saved.anchorSnap && (!saved.anchorSnap.filePath || isSameFilePath(saved.anchorSnap.filePath, filePath))
+      ? (saved.anchorSnap.filePath === filePath ? saved.anchorSnap : { ...saved.anchorSnap, filePath })
+      : null;
+    if (snap && paperEditor && typeof paperEditor.restoreViewportAnchor === 'function') {
+      try {
+        restored = Boolean(paperEditor.restoreViewportAnchor(snap, { keepLockMs: 1200 }));
+      } catch {}
+    }
+    const sc = $('paperCanvas');
+    if (!restored && sc && Number.isFinite(saved.scrollTop) && saved.scrollTop > 0) {
+      sc.scrollTop = saved.scrollTop;
+      restored = true;
+    }
+    if (sc) {
+      const curTop = Math.max(0, Number(sc.scrollTop) || 0);
+      const maxSc = Math.max(0, sc.scrollHeight - sc.clientHeight);
+      readingScrollState.filePath = filePath;
+      readingScrollState.paperTop = curTop;
+      readingScrollState.ratio = maxSc > 0 ? Math.max(0, Math.min(1, curTop / maxSc)) : 0;
+      readingScrollState.lastSource = 'paper';
+    }
+    return restored;
+  }
 
   function resetReadingScrollState(nextPath = '', resetDom = false) {
     ++previewRenderSeq;
+    clearTimeout(scrollPersistTimer);
+    scrollPersistTimer = null;
     if (activePreviewScrollCleanup) { activePreviewScrollCleanup(); activePreviewScrollCleanup = null; }
     readingScrollState = { filePath: nextPath || '', ratio: 0, paperTop: 0, editTop: 0, previewTop: 0, lastSource: 'paper' };
     if (resetDom) {
@@ -766,6 +875,9 @@
           if (!sc) return true;
           const maxSc = Math.max(0, sc.scrollHeight - sc.clientHeight);
           if (maxSc <= 0 && (snap.paperTop > 0 || snap.ratio > 0)) return false;
+          if (paperEditor && typeof paperEditor.clearPendingAnchorLock === 'function') {
+            paperEditor.clearPendingAnchorLock();
+          }
           sc.scrollTop = snap.lastSource === 'paper'
             ? Math.min(snap.paperTop, maxSc)
             : Math.round(snap.ratio * maxSc);
@@ -880,7 +992,7 @@
 
   let openingFileTarget = '';
 
-  async function openFile(filePath, autoPreview = false) {
+  async function openFile(filePath, autoPreview = false, { restoreSavedScroll = false } = {}) {
     const p = String(filePath || '').trim();
     if (!p) return;
     if (openingFileTarget && isSameFilePath(openingFileTarget, p)) return;
@@ -946,8 +1058,12 @@
     $('fileNameLabel').title = data.path;
     $('mdEditor').value = content;
     $('pathInputBar').classList.add('hidden');
-    if (switchingFile) resetReadingScrollState(data.path, true);
-    else if (!readingScrollState.filePath) readingScrollState.filePath = data.path;
+    if (switchingFile) {
+      resetReadingScrollState(data.path, true);
+      if (!restoreSavedScroll) clearPersistedScroll(data.path);
+    } else if (!readingScrollState.filePath) {
+      readingScrollState.filePath = data.path;
+    }
     if (formatChecker) formatChecker.close();
     closeMoreMenu();
     closeAgentModelPopover();
@@ -982,6 +1098,9 @@
       if (!recovered) toast(`已打开 ${baseName(data.path)}`);
     } else {
       setMode('paper');
+      if (restoreSavedScroll && state.mode === 'paper') {
+        restorePersistedScrollForFile(data.path);
+      }
       if (!recovered) toast(`已打开 ${baseName(data.path)}（已开启自动保存，双击段落原地编辑，单击可选中文字）`);
     }
     } finally {
@@ -991,6 +1110,7 @@
 
   async function closeCurrentFile() {
     if (!state.filePath) { setMode('welcome'); loadRecentFiles(); return; }
+    const prevPath = state.filePath;
     clearTimeout(autoSaveTimer);
     if (paperEditor && paperEditor.isEditing()) paperEditor.commitActive(false);
     if (state.docKind === 'docx') {
@@ -1003,6 +1123,7 @@
     conflictForceArmedUntil = 0;
     lastConflictDiskHash = '';
     state.filePath = '';
+    clearPersistedScroll(prevPath);
     state.docKind = 'md';
     state.figureTags = {};
     state.figureTagItems = [];
@@ -1665,9 +1786,13 @@
           const ok = await saveFile({ silent: true, keepEditing: false }).catch(() => false);
           if (!ok) return;
         }
+        savePersistedScroll();
         reloadScheduled = true;
         toast('检测到侧栏插件已更新，已自动保存并正在刷新…');
-        setTimeout(() => location.reload(), 260);
+        setTimeout(() => {
+          savePersistedScroll();
+          location.reload();
+        }, 260);
         return;
       }
 
@@ -2223,6 +2348,12 @@
       }
     });
 
+    if ($('paperCanvas')) {
+      $('paperCanvas').addEventListener('scroll', () => {
+        if (state.filePath && state.mode === 'paper') schedulePersistedScrollSave(250);
+      }, { passive: true });
+    }
+
     window.addEventListener('blur', () => {
       if (state.dirty && !activeSavePromise) saveFile({ silent: true, keepEditing: true }).catch(() => emergencyFlush());
     });
@@ -2231,8 +2362,14 @@
         saveFile({ silent: true, keepEditing: true }).catch(() => emergencyFlush());
       }
     });
-    window.addEventListener('pagehide', emergencyFlush);
-    window.addEventListener('beforeunload', emergencyFlush);
+    window.addEventListener('pagehide', () => {
+      savePersistedScroll();
+      emergencyFlush();
+    });
+    window.addEventListener('beforeunload', () => {
+      savePersistedScroll();
+      emergencyFlush();
+    });
 
     document.addEventListener('keydown', (e) => {
       const inEditable = Boolean(e.target && e.target.closest && e.target.closest('input, textarea, [contenteditable="true"]'));
@@ -2240,9 +2377,13 @@
         e.preventDefault();
         saveFile().then((ok) => { if (ok && state.autoRefresh && state.mode === 'preview') renderPreview(false); });
       } else if (((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'r') || e.key === 'F5') {
+        savePersistedScroll();
         if ((state.dirty || activeSavePromise) && state.filePath) {
           e.preventDefault();
-          saveFile({ silent: true, keepEditing: true }).finally(() => location.reload());
+          saveFile({ silent: true, keepEditing: true }).finally(() => {
+            savePersistedScroll();
+            location.reload();
+          });
         }
       } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key === 'Enter') {
         e.preventDefault();
@@ -2554,7 +2695,7 @@
     document.addEventListener('dragstart', (e) => {
       const t = e && e.target;
       const el = t && t.nodeType === 1 ? t : (t && t.parentElement);
-      if (el && typeof el.closest === 'function' && el.closest('textarea, input')) {
+      if (el && typeof el.closest === 'function' && el.closest('textarea, input, [contenteditable="true"]')) {
         draggingInsideEditor = true;
       }
     }, true);
@@ -3597,6 +3738,7 @@
         getSelectedModel: () => state.agentModelId,
         onSelectModel: (modelId) => selectAgentModel(modelId, { closeAfter: false }),
         onRefreshModels: () => loadAgentModels({ refresh: true, silent: false }).catch(() => {}),
+        onBeforeJump: () => { if (paperEditor && paperEditor.clearPendingAnchorLock) paperEditor.clearPendingAnchorLock(); },
         onJump: (p) => {
           if (state.mode !== 'paper') setMode('paper');
           if (paperEditor && paperEditor.scrollToProposal) {
@@ -3630,6 +3772,7 @@
         paperWrapEl: $('paperWrap'),
         canvasEl: $('paperCanvas'),
         sheetEl: $('paperSheet'),
+        onBeforeJump: () => { if (paperEditor && paperEditor.clearPendingAnchorLock) paperEditor.clearPendingAnchorLock(); },
       });
     }
     for (const railNode of [reviewQueue && reviewQueue.railEl, $('outlineRail'), $('outlineCrumbBar')]) {
@@ -3771,7 +3914,7 @@
       const queryFile = new URLSearchParams(window.location.search || '').get('file') || '';
       const targetFile = queryFile || (boot.state && boot.state.lastFile) || boot.initialFile || '';
       if (targetFile) {
-        await openFile(targetFile, false).catch(() => { syncDocxUiBar(); setMode('welcome'); loadRecentFiles(); });
+        await openFile(targetFile, false, { restoreSavedScroll: true }).catch(() => { syncDocxUiBar(); setMode('welcome'); loadRecentFiles(); });
       } else {
         syncDocxUiBar();
         setMode('welcome');

@@ -740,14 +740,6 @@
     return out;
   }
 
-  function pulseTargetEl(el) {
-    if (!el) return;
-    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    el.classList.remove('prop-jump-highlight', 'sync-flash');
-    void el.offsetWidth;
-    el.classList.add('prop-jump-highlight');
-  }
-
   function buildRailDom(mountHost, isFixed) {
     let railEl = document.getElementById('reviewRail');
     if (!railEl) {
@@ -1234,6 +1226,23 @@
       }
       syncPopoverOpenClass();
       updateStepperUi();
+    }
+
+    function pulseTargetEl(el) {
+      if (!el) return;
+      if (typeof opts.onBeforeJump === 'function') opts.onBeforeJump();
+      const sc = el.closest ? el.closest('.paper-canvas') : null;
+      if (sc && sc.clientHeight > 0) {
+        const er = el.getBoundingClientRect();
+        const sr = sc.getBoundingClientRect();
+        const targetTop = sc.scrollTop + (er.top - sr.top) - Math.max(24, Math.round((sc.clientHeight - er.height) / 2));
+        sc.scrollTop = Math.max(0, Math.round(targetTop));
+      } else {
+        el.scrollIntoView({ behavior: 'auto', block: 'center' });
+      }
+      el.classList.remove('prop-jump-highlight', 'sync-flash');
+      void el.offsetWidth;
+      el.classList.add('prop-jump-highlight');
     }
 
     function jumpToProposalTarget(prop) {

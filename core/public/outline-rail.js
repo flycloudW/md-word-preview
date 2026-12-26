@@ -690,6 +690,7 @@
       jumpLockUntil = Date.now() + JUMP_LOCK_MS;
       activeIdx = i;
       syncActiveVisuals();
+      if (typeof opts.onBeforeJump === 'function') opts.onBeforeJump();
       if (h.el && typeof h.el.scrollIntoView === 'function') {
         h.el.scrollIntoView({ behavior: 'smooth', block: 'start' });
       }

@@ -1183,9 +1183,11 @@ def verify_table_editor_and_fmt_bar(cdp, work_dir: Path, base_url: str):
     disk_tbl = tbl_md.read_text(encoding="utf-8")
     assert "98.6%" in disk_tbl and "所提方法" in disk_tbl, disk_tbl
 
-    # 2. Double-click Markdown heading -> B keeps '# ' prefix intact (I6)
+    # 2. Double-click Markdown heading -> toggle to Source mode -> B keeps '# ' prefix intact (I6)
     cdp.eval("document.querySelector('.paper-block.paper-type-heading').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))")
-    wait_for(cdp, "Boolean(document.querySelector('.be-fmt-btn[data-fmt=\"bold\"]'))")
+    wait_for(cdp, "Boolean(document.querySelector('[data-act=\"toggle-wysiwyg-mode\"]')) && Boolean(document.querySelector('.be-fmt-btn[data-fmt=\"bold\"]'))")
+    cdp.eval("document.querySelector('[data-act=\"toggle-wysiwyg-mode\"]').click()")
+    wait_for(cdp, "!document.querySelector('.block-editor-ta').classList.contains('hidden')")
     cdp.eval("""(() => {
       const ta = document.querySelector('.block-editor-ta');
       ta.focus(); ta.setSelectionRange(0, ta.value.length);
@@ -1195,9 +1197,11 @@ def verify_table_editor_and_fmt_bar(cdp, work_dir: Path, base_url: str):
     cdp.eval("document.querySelector('.block-editor-bar [data-act=\"cancel\"]').click()")
     wait_for(cdp, "!document.querySelector('.block-editor-box')")
 
-    # 2b. Double-click Markdown paragraph -> B + I combo (***核心段落***), I/code live preview (I8), ∑ math
+    # 2b. Double-click Markdown paragraph -> toggle to Source mode -> B + I combo (***核心段落***), I/code live preview (I8), ∑ math
     cdp.eval("document.querySelector('.paper-block.paper-type-paragraph').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))")
-    wait_for(cdp, "Boolean(document.querySelector('.be-fmt-btn[data-fmt=\"bold\"]')) && Boolean(document.querySelector('.be-fmt-btn[data-fmt=\"math\"]'))")
+    wait_for(cdp, "Boolean(document.querySelector('[data-act=\"toggle-wysiwyg-mode\"]')) && Boolean(document.querySelector('.be-fmt-btn[data-fmt=\"bold\"]')) && Boolean(document.querySelector('.be-fmt-btn[data-fmt=\"math\"]'))")
+    cdp.eval("document.querySelector('[data-act=\"toggle-wysiwyg-mode\"]').click()")
+    wait_for(cdp, "!document.querySelector('.block-editor-ta').classList.contains('hidden')")
     cdp.eval("""(() => {
       const ta = document.querySelector('.block-editor-ta');
       const idx = ta.value.indexOf('核心段落');
@@ -1236,7 +1240,9 @@ def verify_table_editor_and_fmt_bar(cdp, work_dir: Path, base_url: str):
     }})()""")
     wait_for(cdp, "document.getElementById('fileNameLabel').textContent === 'table_fmt_sample.docx' && document.querySelectorAll('.paper-block').length >= 2")
     cdp.eval("document.querySelector('.paper-block.paper-type-paragraph').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))")
-    wait_for(cdp, "Boolean(document.querySelector('.be-fmt-btn[data-fmt=\"sup\"]')) && !document.querySelector('.be-fmt-btn[data-fmt=\"math\"]')")
+    wait_for(cdp, "Boolean(document.querySelector('[data-act=\"toggle-wysiwyg-mode\"]')) && Boolean(document.querySelector('.be-fmt-btn[data-fmt=\"sup\"]')) && !document.querySelector('.be-fmt-btn[data-fmt=\"math\"]')")
+    cdp.eval("document.querySelector('[data-act=\"toggle-wysiwyg-mode\"]').click()")
+    wait_for(cdp, "!document.querySelector('.block-editor-ta').classList.contains('hidden')")
     cdp.eval("""(() => {
       const ta = document.querySelector('.block-editor-ta');
       const phPos = ta.value.indexOf('⟦公式1⟧');
@@ -1363,6 +1369,281 @@ def verify_scroll_sync(cdp, work_dir):
     print("SCROLL_SYNC_E2E_PASSED")
 
 
+def verify_wysiwyg_and_bookmark_layout(cdp, work_dir):
+    md_f = work_dir / "wysiwyg_sample.md"
+    md_f.write_text(
+        "# 所见即所得直改测试\n\n"
+        "在优化问题中引入 $X(\\omega)$、**对偶空间 \\(X^{**}\\)** 与 **bold *italic***，验证 2 * 3 * 4 = 24 与直改。\n\n"
+        "单行短段落测试。\n",
+        encoding="utf-8",
+    )
+    cdp.eval(f"""(() => {{
+      const bar = document.getElementById('pathInputBar');
+      if (bar.classList.contains('hidden')) document.getElementById('btnTogglePathEdit').click();
+      document.getElementById('filePathInput').value = {json.dumps(str(md_f))};
+      document.getElementById('btnOpenPath').click();
+    }})()""")
+    wait_for(cdp, "document.getElementById('fileNameLabel').textContent === 'wysiwyg_sample.md' && document.querySelectorAll('.paper-block').length >= 3")
+
+    # 1. Bookmark ribbon below paragraph under compact 1-line preset (academic-en-default): neutral wording & zero overlap
+    cdp.eval("""(() => {
+      const sel = document.getElementById('presetSelect');
+      window.__prevPresetId = sel.value;
+      if (Array.from(sel.options).some(o => o.value === 'academic-en-default')) {
+        sel.value = 'academic-en-default';
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+    })()""")
+    cdp.eval("document.querySelectorAll('.paper-block')[2].querySelector('.blk-bm-btn').click()")
+    wait_for(cdp, "Boolean(document.querySelector('.bm-ribbon'))")
+    cdp.eval("document.querySelector('.bm-ribbon .bm-btn-note').click()")
+    wait_for(cdp, "Boolean(document.querySelector('.bm-note-input'))")
+    bm_chk = cdp.eval("""(() => {
+      const b2 = document.querySelectorAll('.paper-block')[2];
+      const rib = b2.querySelector('.bm-ribbon');
+      const h2 = b2.querySelector('.block-hover-tag');
+      const bmBtn = b2.querySelector('.blk-bm-btn');
+      const inp = b2.querySelector('.bm-note-input');
+      const rr = rib.getBoundingClientRect();
+      const r2 = h2.getBoundingClientRect();
+      return {
+        txt: rib.innerText,
+        btnTitle: bmBtn ? bmBtn.title : '',
+        ph: inp ? inp.placeholder : '',
+        noOverlapSame: r2.bottom <= rr.top + 1,
+        hoverHiddenOnNoteFocus: parseFloat(getComputedStyle(h2).opacity) === 0,
+      };
+    })()""")
+    for s in (bm_chk["txt"], bm_chk["btnTitle"], bm_chk["ph"]):
+        assert "明天" not in s and "昨天" not in s and "今天" not in s, bm_chk
+    assert "上次改到这里" in bm_chk["txt"] and bm_chk["noOverlapSame"] and bm_chk["hoverHiddenOnNoteFocus"], bm_chk
+    cdp.eval("document.querySelector('.bm-ribbon .bm-btn-clear').click()")
+    wait_for(cdp, "!document.querySelector('.bm-ribbon')")
+    cdp.eval("""(() => {
+      const sel = document.getElementById('presetSelect');
+      if (window.__prevPresetId) { sel.value = window.__prevPresetId; sel.dispatchEvent(new Event('change', { bubbles: true })); }
+    })()""")
+
+    # 2. Double-click Markdown paragraph -> opens directly in WYSIWYG mode with clickable Cambria Math chips
+    cdp.eval("document.querySelectorAll('.paper-block')[1].dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))")
+    wait_for(
+        cdp,
+        "Boolean(document.querySelector('.be-wysiwyg-surface[contenteditable=\"true\"]'))"
+        " && document.querySelector('.block-editor-ta').classList.contains('hidden')"
+        " && document.querySelector('.block-live-preview').classList.contains('hidden')"
+        " && document.querySelectorAll('.be-wysiwyg-surface .wys-math-chip math').length >= 2",
+    )
+    # 2a. Insert new math chip via ∑ then press Escape -> placeholder $x$ must be removed cleanly (Important 5)
+    cdp.eval("document.querySelector('.be-fmt-btn[data-fmt=\"math\"]').click()")
+    wait_for(cdp, "Boolean(document.querySelector('.wys-math-pop:not(.hidden) .wys-mp-input')) && document.querySelector('.wys-mp-input').value === 'x'")
+    cdp.eval("document.querySelector('.wys-mp-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))")
+    wait_for(cdp, "document.querySelector('.wys-math-pop').classList.contains('hidden') && !document.querySelector('.block-editor-ta').value.includes('$x$')")
+
+    # 2b. Click first math chip -> miniature LaTeX popover -> edit to X(\omega, t) -> capture visual screenshot -> commit
+    cdp.eval("document.querySelector('.be-wysiwyg-surface .wys-math-chip').click()")
+    wait_for(cdp, "Boolean(document.querySelector('.wys-math-pop:not(.hidden) .wys-mp-input')) && document.querySelector('.wys-mp-input').value.includes('omega')")
+    cdp.eval("""(() => {
+      const inp = document.querySelector('.wys-mp-input');
+      inp.value = 'X(\\\\omega, t)';
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+    })()""")
+    wait_for(cdp, "document.querySelector('.block-editor-ta').value.includes('$X(\\\\omega, t)$')")
+    time.sleep(0.2)
+    cdp.shot(SHOT_DIR / "16_wysiwyg_inline_editor.png")
+    cdp.eval("document.querySelector('.wys-math-pop .be-primary').click()")
+    wait_for(cdp, "document.querySelector('.wys-math-pop').classList.contains('hidden')")
+    # 2c. Format plain text '直改' inside WYSIWYG with B button, and verify partial toggle on 'bold' does not emit nested **
+    cdp.eval("""(() => {
+      const surf = document.querySelector('.be-wysiwyg-surface');
+      const w = document.createTreeWalker(surf, NodeFilter.SHOW_TEXT);
+      let n;
+      while ((n = w.nextNode())) {
+        const idx = n.nodeValue.indexOf('直改');
+        if (idx >= 0) {
+          const r = document.createRange();
+          r.setStart(n, idx); r.setEnd(n, idx + 2);
+          const sel = window.getSelection();
+          sel.removeAllRanges(); sel.addRange(r);
+          break;
+        }
+      }
+      document.querySelector('.be-fmt-btn[data-fmt="bold"]').click();
+    })()""")
+    wait_for(cdp, "document.querySelector('.block-editor-ta').value.includes('**直改**')")
+    cdp.eval("document.querySelector('.block-editor-bar [data-act=\"save\"]').click()")
+    wait_for(cdp, "!document.querySelector('.block-editor-box') && document.getElementById('dirtyDot').classList.contains('hidden')")
+    disk_md = md_f.read_text(encoding="utf-8")
+    assert "$X(\\omega, t)$" in disk_md and "**对偶空间 \\(X^{**}\\)**" in disk_md and "**bold *italic***" in disk_md and "2 * 3 * 4 = 24" in disk_md and "**直改**" in disk_md, disk_md
+
+    # 3. Double-click Markdown heading -> edits rendered paper-h1 without exposing '# ' and preserves '# ' on save
+    cdp.eval("document.querySelector('.paper-block.paper-type-heading').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))")
+    wait_for(cdp, "Boolean(document.querySelector('.be-wysiwyg-surface.paper-h1')) && !document.querySelector('.be-wysiwyg-surface.paper-h1').textContent.startsWith('#')")
+    cdp.eval("""(() => {
+      const s = document.querySelector('.be-wysiwyg-surface.paper-h1');
+      s.textContent = '所见即所得直改标题';
+      s.dispatchEvent(new Event('input', { bubbles: true }));
+    })()""")
+    wait_for(cdp, "document.querySelector('.block-editor-ta').value === '# 所见即所得直改标题'")
+    cdp.eval("document.querySelector('.block-editor-bar [data-act=\"save\"]').click()")
+    wait_for(cdp, "!document.querySelector('.block-editor-box') && document.getElementById('dirtyDot').classList.contains('hidden')")
+    assert md_f.read_text(encoding="utf-8").startswith("# 所见即所得直改标题"), md_f.read_text(encoding="utf-8")
+
+    # 4. .docx WYSIWYG protects ⟦公式1⟧ as rendered MathML chip & keeps placeholder intact after bold + sup
+    docx_w = work_dir / "wysiwyg_docx.docx"
+    W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    M = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+    with zipfile.ZipFile(docx_w, "w") as z:
+        z.writestr("[Content_Types].xml", '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>')
+        z.writestr("_rels/.rels", '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>')
+        z.writestr("word/document.xml", f'<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="{W}" xmlns:m="{M}"><w:body><w:p><w:r><w:t>关键参数 </w:t></w:r><m:oMath><m:r><m:t>y=2x</m:t></m:r></m:oMath><w:r><w:t> 实测有效。</w:t></w:r></w:p></w:body></w:document>')
+    cdp.eval(f"""(() => {{
+      const bar = document.getElementById('pathInputBar');
+      if (bar.classList.contains('hidden')) document.getElementById('btnTogglePathEdit').click();
+      document.getElementById('filePathInput').value = {json.dumps(str(docx_w))};
+      document.getElementById('btnOpenPath').click();
+    }})()""")
+    wait_for(cdp, "document.getElementById('fileNameLabel').textContent === 'wysiwyg_docx.docx' && document.querySelectorAll('.paper-block').length >= 1")
+    cdp.eval("document.querySelector('.paper-block.paper-type-paragraph').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))")
+    wait_for(cdp, "Boolean(document.querySelector('.be-wysiwyg-surface .wys-docx-math-chip math'))")
+    cdp.eval("document.querySelector('.be-wysiwyg-surface .wys-docx-math-chip').click()")
+    wait_for(cdp, "Boolean(document.querySelector('.wys-math-pop:not(.hidden)')) && document.querySelector('.wys-math-pop').textContent.includes('⟦公式1⟧')")
+    cdp.eval("document.querySelector('.wys-math-pop .wys-mp-close').click()")
+    wait_for(cdp, "document.querySelector('.wys-math-pop').classList.contains('hidden')")
+    cdp.eval("""(() => {
+      const surf = document.querySelector('.be-wysiwyg-surface');
+      const w = document.createTreeWalker(surf, NodeFilter.SHOW_TEXT);
+      let n;
+      while ((n = w.nextNode())) {
+        const idx = n.nodeValue.indexOf('实测有效');
+        if (idx >= 0) {
+          const r = document.createRange();
+          r.setStart(n, idx); r.setEnd(n, idx + 4);
+          const sel = window.getSelection();
+          sel.removeAllRanges(); sel.addRange(r);
+          break;
+        }
+      }
+      document.querySelector('.be-fmt-btn[data-fmt="bold"]').click();
+    })()""")
+    wait_for(cdp, "document.querySelector('.block-editor-ta').value.includes('⟦公式1⟧') && document.querySelector('.block-editor-ta').value.includes('<b>实测有效</b>')")
+    cdp.eval("document.querySelector('.block-editor-bar [data-act=\"done\"]').click()")
+    wait_for(cdp, "!document.querySelector('.block-editor-box') && document.querySelector('.paper-block strong, .paper-block b')?.textContent === '实测有效'")
+    print("WYSIWYG_AND_BOOKMARK_LAYOUT_E2E_PASSED")
+
+
+def verify_scroll_anchor_stability(cdp, work_dir, base_url):
+    doc = work_dir / "anchor_stability.md"
+    parts = ["# 视口锚点防偏移测试\n", "首段用于接收上方 AI 提案卡片，验证下方阅读区不发生位移。\n"]
+    for i in range(1, 26):
+        parts.append(f"## 1.{i} 章节 {i}\n\n" + (f"第 {i} 节稳定锚点验证正文内容，用于检测推送更新、自我编辑提交及刷新页面后的像素级位置保持。" * 3) + "\n")
+    doc.write_text("\n".join(parts), encoding="utf-8")
+
+    cdp.eval(f"""(() => {{
+      const bar = document.getElementById('pathInputBar');
+      if (bar.classList.contains('hidden')) document.getElementById('btnTogglePathEdit').click();
+      document.getElementById('filePathInput').value = {json.dumps(str(doc))};
+      document.getElementById('btnOpenPath').click();
+    }})()""")
+    wait_for(cdp, "document.getElementById('fileNameLabel').textContent === 'anchor_stability.md' && document.querySelectorAll('.paper-block').length >= 30 && document.querySelectorAll('.paper-page-break').length >= 1")
+
+    # Scroll to mid-document (block index 24) and capture its viewport top offset
+    before = cdp.eval("""(() => {
+      const sc = document.getElementById('paperCanvas');
+      const target = document.querySelector('.paper-block[data-idx="24"]');
+      sc.scrollTop = Math.max(0, Math.round(target.offsetTop - 90));
+      const sr = sc.getBoundingClientRect();
+      const tr = target.getBoundingClientRect();
+      return { top: Math.round(tr.top - sr.top), scrollTop: sc.scrollTop, txt: target.innerText.slice(0, 16) };
+    })()""")
+    assert before["scrollTop"] > 400, before
+
+    # 1. Push an AI proposal onto block 1 (FAR ABOVE current viewport) -> block 24 must NOT shift!
+    sub_req = urllib.request.Request(
+        f"{base_url}/api/proposals/submit",
+        data=json.dumps({
+            "mdPath": str(doc), "targetKind": "block",
+            "baseText": "首段用于接收上方 AI 提案卡片，验证下方阅读区不发生位移。",
+            "proposedText": "首段已被 AI 推送扩展为更长的新版本，用来制造上方高度突变并验证下方阅读段落保持纹丝不动。",
+            "rationale": "验证上方推送提案卡片时不造成视口偏移",
+            "workerLabel": "主对话",
+        }).encode("utf-8"),
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    with urllib.request.urlopen(sub_req, timeout=15) as resp:
+        assert json.loads(resp.read().decode("utf-8"))["ok"]
+    wait_for(cdp, "document.querySelectorAll('.prop-review-card').length >= 1")
+    time.sleep(0.25)
+    after_push = cdp.eval("""(() => {
+      const sc = document.getElementById('paperCanvas');
+      const target = document.querySelector('.paper-block[data-idx="24"]');
+      return { top: Math.round(target.getBoundingClientRect().top - sc.getBoundingClientRect().top), scrollTop: sc.scrollTop };
+    })()""")
+    assert after_push["scrollTop"] > before["scrollTop"] + 30, f"Expected scrollTop compensation above viewport: before={before} after={after_push}"
+    assert abs(after_push["top"] - before["top"]) <= 8, f"Proposal push shifted viewport! before={before} after={after_push}"
+
+    # 2. Self-edit & commit block 24 mid-document -> viewport must NOT jump after '完成' + re-pagination!
+    cdp.eval("document.querySelector('.paper-block[data-idx=\"24\"]').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))")
+    wait_for(cdp, "Boolean(document.querySelector('.be-wysiwyg-surface'))")
+    cdp.eval("""(() => {
+      const s = document.querySelector('.be-wysiwyg-surface');
+      s.appendChild(document.createTextNode('（已自改验证）'));
+      s.dispatchEvent(new Event('input', { bubbles: true }));
+    })()""")
+    cdp.eval("document.querySelector('.block-editor-bar [data-act=\"done\"]').click()")
+    wait_for(cdp, "!document.querySelector('.block-editor-box') && document.getElementById('dirtyDot').classList.contains('hidden')")
+    time.sleep(0.25)
+    after_edit = cdp.eval("""(() => {
+      const sc = document.getElementById('paperCanvas');
+      const target = document.querySelector('.paper-block[data-idx="24"]');
+      return { top: Math.round(target.getBoundingClientRect().top - sc.getBoundingClientRect().top), scrollTop: sc.scrollTop };
+    })()""")
+    assert abs(after_edit["top"] - before["top"]) <= 12, f"Self-edit commit shifted viewport! before={before} after={after_edit}"
+
+    # 3. Full Page.reload -> restores exact reading block & scroll offset (with proposal mounted)!
+    cdp.eval("window.__ANCHOR_RELOAD_MARK = 1")
+    cdp.send("Page.reload")
+    wait_for(
+        cdp,
+        "window.__ANCHOR_RELOAD_MARK !== 1"
+        " && document.getElementById('fileNameLabel')?.textContent === 'anchor_stability.md'"
+        " && document.querySelectorAll('.paper-page-break').length >= 1"
+        " && document.querySelectorAll('.prop-review-card').length >= 1"
+        " && (document.getElementById('paperCanvas')?.scrollTop || 0) > 300",
+    )
+    time.sleep(0.25)
+    after_reload = cdp.eval("""(() => {
+      const sc = document.getElementById('paperCanvas');
+      const target = document.querySelector('.paper-block[data-idx="24"]');
+      return { top: Math.round(target.getBoundingClientRect().top - sc.getBoundingClientRect().top), scrollTop: sc.scrollTop };
+    })()""")
+    assert abs(after_reload["top"] - before["top"]) <= 18, f"Page reload shifted viewport! before={before} after={after_reload}"
+
+    # 4. Immediate Alt+J proposal jump inside reload anchor-lock window must NOT snap back!
+    cdp.eval("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', code: 'KeyJ', altKey: true, bubbles: true }))")
+    wait_for(cdp, "document.getElementById('paperCanvas').scrollTop < 350")
+    time.sleep(0.35)
+    assert cdp.eval("document.getElementById('paperCanvas').scrollTop < 350"), "Explicit Alt+J jump snapped back!"
+
+    # 5. Populated sessionStorage cleared on closeCurrentFile() -> reopen starts at 0; corrupt JSON tolerated
+    cdp.eval("document.getElementById('paperCanvas').scrollTop = 600")
+    time.sleep(0.35)
+    assert cdp.eval("Object.keys(sessionStorage).some(k => k.startsWith('wp_scroll_v1::'))"), "Expected persisted scroll entry"
+    cdp.eval("document.getElementById('btnCloseFile').click()")
+    wait_for(cdp, "document.getElementById('welcomeView').classList.contains('active')")
+    cdp.eval(f"""(() => {{
+      const bar = document.getElementById('pathInputBar');
+      if (bar.classList.contains('hidden')) document.getElementById('btnTogglePathEdit').click();
+      document.getElementById('filePathInput').value = {json.dumps(str(doc))};
+      document.getElementById('btnOpenPath').click();
+    }})()""")
+    wait_for(cdp, "document.getElementById('fileNameLabel').textContent === 'anchor_stability.md' && document.getElementById('paperCanvas').scrollTop === 0")
+    cdp.eval(f"sessionStorage.setItem('wp_scroll_v1::' + {json.dumps(str(doc).lower())}, '{{corrupt-json')")
+    cdp.eval("window.__CORRUPT_RELOAD_MARK = 1")
+    cdp.send("Page.reload")
+    wait_for(cdp, "window.__CORRUPT_RELOAD_MARK !== 1 && document.getElementById('fileNameLabel')?.textContent === 'anchor_stability.md'")
+    print("SCROLL_ANCHOR_STABILITY_E2E_PASSED")
+
+
 def main():
     assert SAMPLE_MD.exists(), f"Missing sample fixture: {SAMPLE_MD}"
     assert EDGE_BIN.exists(), f"Missing browser binary: {EDGE_BIN}"
@@ -1392,6 +1673,8 @@ def main():
         verify_format_checker(cdp, work_dir, base_url)
         verify_table_editor_and_fmt_bar(cdp, work_dir, base_url)
         verify_scroll_sync(cdp, work_dir)
+        verify_wysiwyg_and_bookmark_layout(cdp, work_dir)
+        verify_scroll_anchor_stability(cdp, work_dir, base_url)
         verify_real_word_render(base_url, work_dir)
 
         assert len(cdp.errors) == 0, f"Console/JS errors: {cdp.errors}"

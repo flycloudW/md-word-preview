@@ -717,7 +717,7 @@ body.vscode-high-contrast .ext-badge-docx { background: rgba(52, 211, 153, 0.14)
   border: 1px solid #d4d4d8;
   box-shadow: 0 2px 8px rgba(16, 24, 40, 0.08);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
-  font-size: 10.5px; font-weight: 500; line-height: 1.4;
+  font-size: 10.5px; font-weight: 500; line-height: 1.4; white-space: nowrap;
   opacity: 0; pointer-events: none; transition: opacity .12s ease;
 }
 .paper-block:hover > .block-hover-tag,
@@ -781,8 +781,18 @@ body.vscode-high-contrast .ext-badge-docx { background: rgba(52, 211, 153, 0.14)
 .paper-block.blk-has-bookmark {
   background: rgba(79, 70, 229, 0.025);
 }
+.paper-block.blk-has-bookmark > .paper-p,
+.paper-block.blk-has-bookmark > .paper-caption,
+.paper-block.blk-has-bookmark > .tex-meta-chip {
+  min-height: 22px;
+}
+.paper-block.blk-has-bookmark:has(> .bm-ribbon:hover) > .block-hover-tag,
+.paper-block.blk-has-bookmark:has(> .bm-ribbon:focus-within) > .block-hover-tag {
+  opacity: 0;
+  pointer-events: none;
+}
 .bm-ribbon {
-  margin: 0 0 6px; padding: 5px 9px; border-radius: 7px;
+  margin: 6px 0 4px; padding: 5px 9px; border-radius: 7px;
   border: 1px solid rgba(79, 70, 229, 0.24); border-left: 3px solid #4f46e5;
   background: #f5f7ff; color: #18181b;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
@@ -2001,3 +2011,109 @@ body.vscode-high-contrast .rr-tick-doing.is-active { background: #6ee7b7; box-sh
   padding: 5px 9px; border-radius: 6px; font-size: 11.5px; line-height: 1.45;
   background: #fef2f2; border: 1px solid rgba(220, 38, 38, 0.30); color: #b91c1c;
 }
+
+/* === Stage R1: WYSIWYG Inline Block Editor & Math Chip Popover === */
+.block-editor-box.is-wysiwyg-mode {
+  background: #ffffff;
+  border-color: rgba(79, 70, 229, 0.28);
+  padding: 6px 8px 8px;
+}
+.be-wysiwyg-wrap {
+  display: flex; flex-direction: column; gap: 6px;
+}
+.be-wysiwyg-surface {
+  min-height: 28px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1.5px solid #4f46e5;
+  background: #ffffff;
+  color: #111111;
+  box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.12);
+  outline: none;
+  white-space: pre-wrap;
+  word-break: break-word;
+  cursor: text;
+}
+.be-wysiwyg-surface.paper-p { margin: 0; }
+.be-wysiwyg-surface.paper-h { margin: 2px 0; }
+.be-wysiwyg-surface.paper-caption { margin: 2px 0; }
+.wys-chip {
+  display: inline-flex; align-items: center; gap: 2px;
+  padding: 0 4px; margin: 0 2px; border-radius: 4px;
+  text-indent: 0; vertical-align: baseline; user-select: none;
+  transition: background .12s, border-color .12s;
+}
+.wys-math-chip,
+.wys-docx-math-chip {
+  background: rgba(79, 70, 229, 0.06);
+  border: 1px dashed rgba(79, 70, 229, 0.36);
+  cursor: pointer;
+}
+.wys-math-chip:hover,
+.wys-math-chip.is-active,
+.wys-docx-math-chip:hover,
+.wys-docx-math-chip.is-active {
+  background: rgba(79, 70, 229, 0.14);
+  border-style: solid;
+  border-color: #4f46e5;
+}
+.wys-math-chip math,
+.wys-docx-math-chip math {
+  font-family: "Cambria Math", "STIX Two Math", STIXTwoMath-Regular, "Latin Modern Math", "Apple Symbols", "Times New Roman", serif;
+}
+.wys-link-chip {
+  background: rgba(37, 99, 235, 0.08);
+  border: 1px dashed rgba(37, 99, 235, 0.32);
+  color: #1d4ed8;
+  text-decoration: underline;
+  font-size: 0.96em;
+}
+.wys-tex-chip {
+  background: rgba(124, 58, 237, 0.08);
+  border: 1px solid rgba(124, 58, 237, 0.25);
+  color: #5b21b6;
+  font-family: "Cascadia Mono", Consolas, "Microsoft YaHei UI", monospace;
+  font-size: 0.85em;
+}
+.wys-esc-chip {
+  background: rgba(100, 116, 139, 0.08);
+  border-bottom: 1px dotted rgba(100, 116, 139, 0.5);
+}
+.wys-math-pop {
+  padding: 8px 10px; border-radius: 8px;
+  border: 1px solid rgba(79, 70, 229, 0.32);
+  background: #f5f7ff; color: #18181b;
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.08);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+  font-size: 12px; display: flex; flex-direction: column; gap: 7px;
+  text-indent: 0; text-align: left;
+}
+.wys-mp-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.wys-mp-title { font-size: 11.5px; font-weight: 700; color: #3730a3; }
+.wys-mp-close {
+  border: none; background: transparent; color: #64748b; cursor: pointer;
+  font-size: 12px; padding: 1px 5px; border-radius: 4px;
+}
+.wys-mp-close:hover { background: rgba(79, 70, 229, 0.12); color: #18181b; }
+.wys-mp-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.wys-mp-input {
+  flex: 1 1 180px; min-width: 140px; height: 28px; padding: 0 8px;
+  border-radius: 6px; border: 1px solid #c7d2fe; background: #ffffff; color: #18181b;
+  font-family: "Cascadia Mono", Consolas, monospace; font-size: 12px; outline: none;
+}
+.wys-mp-input:focus { border-color: #4f46e5; box-shadow: 0 0 0 2px rgba(79, 70, 229, 0.16); }
+.wys-mp-preview {
+  padding: 4px 10px; border-radius: 6px; border: 1px solid #e2e8f0; background: #ffffff;
+  color: #111111; min-height: 28px; display: inline-flex; align-items: center;
+  font-size: 14px;
+}
+.wys-mp-docx-body { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.wys-mp-latex {
+  padding: 3px 7px; border-radius: 5px; background: #ffffff; border: 1px solid #e2e8f0;
+  color: #334155; font-family: "Cascadia Mono", Consolas, monospace; font-size: 11.5px;
+  word-break: break-all;
+}
+.wys-mp-empty { font-size: 11px; color: #94a3b8; }
+.wys-mp-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.wys-mp-hint { font-size: 11px; color: #64748b; }
+.wys-mp-acts { display: inline-flex; align-items: center; gap: 5px; }

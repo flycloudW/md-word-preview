@@ -34,6 +34,7 @@ const STATIC_FILES = {
   '/paper-editor.js': { file: 'paper-editor.js', type: 'application/javascript; charset=utf-8' },
   '/history-panel.js': { file: 'history-panel.js', type: 'application/javascript; charset=utf-8' },
   '/review-queue.js': { file: 'review-queue.js', type: 'application/javascript; charset=utf-8' },
+  '/wysiwyg-block.js': { file: 'wysiwyg-block.js', type: 'application/javascript; charset=utf-8' },
   '/format-checker.js': { file: 'format-checker.js', type: 'application/javascript; charset=utf-8' },
   '/app.js': { file: 'app.js', type: 'application/javascript; charset=utf-8' },
 };
@@ -45,7 +46,7 @@ const ASSET_MIME = {
   '.css': 'text/css; charset=utf-8', '.woff2': 'font/woff2', '.woff': 'font/woff', '.ttf': 'font/ttf',
 };
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.bmp']);
-const WATCHED_UI_FILES = ['index.html', 'styles.css', 'onboarding.css', 'onboarding.js', 'outline-rail.css', 'outline-rail.js', 'tex-parser.js', 'paper-editor.js', 'history-panel.js', 'review-queue.js', 'format-checker.js', 'app.js'].map((f) => join(PUBLIC_DIR, f));
+const WATCHED_UI_FILES = ['index.html', 'styles.css', 'onboarding.css', 'onboarding.js', 'outline-rail.css', 'outline-rail.js', 'tex-parser.js', 'wysiwyg-block.js', 'paper-editor.js', 'history-panel.js', 'review-queue.js', 'format-checker.js', 'app.js'].map((f) => join(PUBLIC_DIR, f));
 
 function sha1Hex(data) {
   return createHash('sha1').update(data).digest('hex');
