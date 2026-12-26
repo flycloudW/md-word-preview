@@ -472,7 +472,7 @@ export async function startServer(options = {}) {
         const preset = presets.find((x) => x.id === bridge.loadState().lastPresetId) || presets[0];
         const patched = await bridge.runPython('docx_bridge.py', ['patch', abs], JSON.stringify({
           expectedHash: prevHash, op: 'update', bodyIndex: targetBlk.bodyIndex,
-          text: nextBodyText, role: prop.role || targetBlk.role || '', spec: preset, enforceSpec: Boolean(prop.role),
+          text: nextBodyText, role: prop.role || '', spec: prop.role ? preset : null, enforceSpec: Boolean(prop.role),
         }));
         if (patched && patched.conflict) throw Object.assign(new Error(patched.error || '并发冲突'), { statusCode: 409, conflict: true });
         const nextBuf = readFileSync(abs);

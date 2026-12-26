@@ -2032,15 +2032,60 @@ async function testDocxFormulaEditingAndLatexToOmml(root) {
       assert.ok(!/\[fonts\]|\[extensions\]|win\.ini|c:[\\/]+windows/i.test(errTxt), `Leaked file content or path: ${errTxt}`);
     }
     const rMulti = await (await fetch(`${srv.url}/api/docx/latex-to-omml`, {
-      method: 'POST', headers: hdr, body: JSON.stringify({ latex: 'a = 1 \\\\ b = 2', display: true }),
+      method: 'POST', headers: hdr,
+      body: JSON.stringify({
+        latex: 'a = 1 \\\\ b = 2',
+        display: true,
+        mathml: '<math xmlns="http://www.w3.org/1998/Math/MathML"><mtable><mtr><mtd><mi>a</mi><mo>=</mo><mn>1</mn></mtd></mtr><mtr><mtd><mi>b</mi><mo>=</mo><mn>2</mn></mtd></mtr></mtable></math>',
+      }),
     })).json();
     assert.equal(rMulti.ok, true, JSON.stringify(rMulti));
     assert.ok(rMulti.ommlXml.includes('oMath') && rMulti.mathml.includes('<math'), JSON.stringify(rMulti));
     const rConv = await (await fetch(`${srv.url}/api/docx/latex-to-omml`, {
-      method: 'POST', headers: hdr, body: JSON.stringify({ latex: '\\frac{\\alpha}{\\beta} + x^2', display: false }),
+      method: 'POST', headers: hdr,
+      body: JSON.stringify({
+        latex: '\\frac{\\alpha}{\\beta} + x^2',
+        display: false,
+        mathml: '<math xmlns="http://www.w3.org/1998/Math/MathML"><mrow><mfrac><mi>α</mi><mi>β</mi></mfrac><mo>+</mo><msup><mi>x</mi><mn>2</mn></msup></mrow></math>',
+      }),
     })).json();
     assert.equal(rConv.ok, true, JSON.stringify(rConv));
     assert.ok(rConv.ommlXml.includes('oMath') && rConv.mathml.includes('<math'), JSON.stringify(rConv));
+
+    // Tier-3 zero-dependency pure-Python builtin MathML->OMML converter + security & caption regression checks
+    const builtinCheckPy = [
+      'import sys; sys.path.insert(0, sys.argv[1]); import docx_bridge as db',
+      'from lxml import etree',
+      'orig_pandoc, orig_xsl, orig_run = db._find_pandoc_exe, db._find_office_mml2omml_xsl, db._latex_to_omml_pandoc',
+      'db._find_pandoc_exe = lambda: ""; db._find_office_mml2omml_xsl = lambda: ""',
+      'mml = \'<math xmlns="http://www.w3.org/1998/Math/MathML"><mrow><munderover><mo>∑</mo><mrow><mi>i</mi><mo>=</mo><mn>1</mn></mrow><mi>N</mi></munderover><mfrac><msqrt><msub><mi>x</mi><mi>i</mi></msub></msqrt><mover><mi>y</mi><mo>^</mo></mover></mfrac><mo>+</mo><mtext>单位</mtext><mtext mathvariant="bold">粗</mtext><mfenced open="||" close="||"><mi>v</mi></mfenced><mtable><mtr/><mtr><mtd><mn>1</mn></mtd><mtd><mn>0</mn></mtd></mtr></mtable><mtable/></mrow></math>\'',
+      'res = db.latex_to_omml(r"\\sum_{i=1}^{N} \\frac{\\sqrt{x_i}}{\\hat{y}}", True, mml)',
+      'assert res["ok"] and res["engine"] == "builtin_mml" and "<m:nary>" in res["ommlXml"] and "<m:f>" in res["ommlXml"] and "<m:rad>" in res["ommlXml"] and "<m:acc>" in res["ommlXml"] and "<m:m>" in res["ommlXml"], res',
+      'assert "<m:nor/><m:sty" not in res["ommlXml"] and "<m:nor/>" in res["ommlXml"] and "<w:b/>" in res["ommlXml"], res["ommlXml"]',
+      'assert "<m:m/>" not in res["ommlXml"] and "<m:mr/>" not in res["ommlXml"] and \'m:val="‖"\' in res["ommlXml"], res["ommlXml"]',
+      'deep_mml = \'<math xmlns="http://www.w3.org/1998/Math/MathML">\' + ("<mrow>" * 45) + "<mi>x</mi>" + ("</mrow>" * 45) + "</math>"',
+      'for bad in [\'<!DOCTYPE x><math xmlns="http://www.w3.org/1998/Math/MathML"><mi>x</mi></math>\', \'<?xml-stylesheet type="text/xsl" href="http://x/a.xsl"?><math xmlns="http://www.w3.org/1998/Math/MathML"><mi>x</mi></math>\', \'<!-- c --><math xmlns="http://www.w3.org/1998/Math/MathML"><mi>x</mi></math>\', \'<math xmlns="http://evil.example/ns"><mi>x</mi></math>\', \'<svg xmlns="http://www.w3.org/2000/svg"/>\', deep_mml]:',
+      '    try:',
+      '        db.latex_to_omml("x", False, bad); raise AssertionError(f"Expected rejection: {bad[:40]}")',
+      '    except db._SecurityBlockedError: pass',
+      'def _fake_sec_block(*a, **kw): raise db._SecurityBlockedError("mock forbidden tag")',
+      'db._find_pandoc_exe = lambda: "fake_pandoc"; db._latex_to_omml_pandoc = _fake_sec_block',
+      'try:',
+      '    db.latex_to_omml("x", False, \'<math xmlns="http://www.w3.org/1998/Math/MathML"><mi>x</mi></math>\'); raise AssertionError("Security block must not fall back")',
+      'except db._SecurityBlockedError: pass',
+      'W = db.W',
+      'p_prose = etree.fromstring(f\'<w:p xmlns:w="{db.W_NS}"><w:pPr><w:jc w:val="both"/><w:ind w:firstLineChars="200"/></w:pPr></w:p>\')',
+      'assert not db._is_docx_caption_p(p_prose, "图2-4 给出了仿真结果。在图2-4(a)中可见误差增大。", "Normal", "Normal")',
+      'p_plain = etree.fromstring(f\'<w:p xmlns:w="{db.W_NS}"></w:p>\')',
+      'assert not db._is_docx_caption_p(p_plain, "图2-4 给出了模型对比结果。", "", "")',
+      'assert not db._is_docx_caption_p(p_plain, "表2-1 对比了不同参数的性能。", "", "")',
+      'assert db._is_docx_caption_p(p_plain, "图2-4 二维静电场仿真结果", "", "")',
+      'assert db._is_docx_caption_p(p_plain, "图2-1 中心截面的灵敏度分布", "", "")',
+      'assert db._is_docx_caption_p(p_plain, "表2-1 对比实验参数配置", "", "")',
+      'assert db._is_docx_caption_p(p_plain, "图3-5 统计直方图", "", "")',
+    ].join('\n');
+    const bChk = spawnSync(py.command, [...py.prefixArgs, '-c', builtinCheckPy, join(REPO, 'core', 'engine')], { encoding: 'utf8', windowsHide: true });
+    assert.equal(bChk.status, 0, bChk.stderr || bChk.stdout);
 
     const rOpen = await (await fetch(`${srv.url}/api/file?path=${encodeURIComponent(docxPath)}`, { headers: hdr })).json();
     const pBlk = rOpen.docx.blocks[0];
@@ -2070,7 +2115,12 @@ async function testDocxFormulaEditingAndLatexToOmml(root) {
 
     // Display equation table surgical update_math preserves right-aligned "(2-9)" tag
     const rDispConv = await (await fetch(`${srv.url}/api/docx/latex-to-omml`, {
-      method: 'POST', headers: hdr, body: JSON.stringify({ latex: '\\sum_{i=1}^{N} g_i = 1', display: true }),
+      method: 'POST', headers: hdr,
+      body: JSON.stringify({
+        latex: '\\sum_{i=1}^{N} g_i = 1',
+        display: true,
+        mathml: '<math xmlns="http://www.w3.org/1998/Math/MathML"><mrow><munderover><mo>∑</mo><mrow><mi>i</mi><mo>=</mo><mn>1</mn></mrow><mi>N</mi></munderover><msub><mi>g</mi><mi>i</mi></msub><mo>=</mo><mn>1</mn></mrow></math>',
+      }),
     })).json();
     assert.equal(rDispConv.ok, true, JSON.stringify(rDispConv));
     const rEqTbl = await (await fetch(`${srv.url}/api/docx/patch`, {

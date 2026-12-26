@@ -450,7 +450,11 @@
       i++;
       while (i < rawLines.length && !isBlockBoundary(rawLines, i)) i++;
       const raw = rawLines.slice(start, i).join('\n');
-      const isCaption = (i - start === 1) && /^(?:图|表)\s*[0-9A-Za-z]+[-—.][0-9A-Za-z]+/.test(t);
+      const isCaption = (i - start === 1)
+        && t.length <= 80
+        && /^(?:图|表)\s*[0-9A-Za-z]+[-—.][0-9A-Za-z]+(?:\s|[:：]|$)/.test(t)
+        && !/[。；！？]/.test(t)
+        && !/^(?:图|表)\s*[0-9A-Za-z]+[-—.][0-9A-Za-z]+(?:\s*\([A-Za-z0-9]+\))?\s*(?:(?:展示|给出|列出|表明|描绘|反映|呈现|刻画|归纳|揭示|体现)了?|(?:对比|说明|统计|显示|总结|比较|验证|绘制|分析|汇总|记录)了|所示|可见|可以看出|中(?:展示|给出|列出|表明|可见|所示|可以看出|包含|，|的)|为(?:了|此|如下|本文)|是|与|和|分别)/.test(t);
       blocks.push({ startLine: start, endLine: i - 1, type: isCaption ? 'caption' : 'paragraph', raw });
     }
     return { blocks, lines: rawLines, eol: detectEol(String(text || '')) };

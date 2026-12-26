@@ -63,9 +63,13 @@ def _read_zip_capped(zin: zipfile.ZipFile, member: str, max_bytes: int = MAX_XML
     return b"".join(chunks)
 
 
+class _SecurityBlockedError(ValueError):
+    """Raised when an untrusted input triggers an explicit security rejection (must fail closed)."""
+
+
 def _parse_xml_safe(data: bytes):
     if b"<!DOCTYPE" in data[:4096].upper() or b"<!ENTITY" in data[:4096].upper():
-        raise ValueError("OOXML XML 含非法 DOCTYPE/ENTITY 声明（已拦截 XXE）")
+        raise _SecurityBlockedError("OOXML XML 含非法 DOCTYPE/ENTITY 声明（已拦截 XXE）")
     return etree.fromstring(data, parser=SAFE_XML_PARSER)
 
 
@@ -847,6 +851,43 @@ def _extract_header_text(zin: zipfile.ZipFile) -> str:
     return first_body or first_any
 
 
+_CAPTION_PREFIX_RE = re.compile(r"^(?:图|表)\s*[0-9A-Za-z]+[-—.][0-9A-Za-z]+(?:\s|[:：]|$)")
+_CAPTION_PROSE_PRED_RE = re.compile(
+    r"^(?:图|表)\s*[0-9A-Za-z]+[-—.][0-9A-Za-z]+(?:\s*\([A-Za-z0-9]+\))?\s*"
+    r"(?:(?:展示|给出|列出|表明|描绘|反映|呈现|刻画|归纳|揭示|体现)了?|"
+    r"(?:对比|说明|统计|显示|总结|比较|验证|绘制|分析|汇总|记录)了|"
+    r"所示|可见|可以看出|中(?:展示|给出|列出|表明|可见|所示|可以看出|包含|，|的)|"
+    r"为(?:了|此|如下|本文)|是|与|和|分别)"
+)
+
+
+def _is_docx_caption_p(p_el, txt: str, style_id: str, style_name: str) -> bool:
+    if re.search(r"caption|题注|图题|表题", f"{style_id} {style_name}", re.I):
+        return True
+    s = (txt or "").strip()
+    if not s or len(s) > 80:
+        return False
+    if not _CAPTION_PREFIX_RE.match(s):
+        return False
+    if any(ch in s for ch in ("。", "；", "！", "？")):
+        return False
+    if _CAPTION_PROSE_PRED_RE.match(s):
+        return False
+    ppr = p_el.find(f"{W}pPr") if p_el is not None else None
+    if ppr is not None:
+        jc = ppr.find(f"{W}jc")
+        jc_val = (jc.get(f"{W}val") or "").lower() if jc is not None else ""
+        if jc_val in ("both", "left"):
+            return False
+        ind = ppr.find(f"{W}ind")
+        if ind is not None:
+            for attr in (f"{W}firstLine", f"{W}firstLineChars"):
+                raw_v = ind.get(attr) or ""
+                if raw_v.isdigit() and int(raw_v) > 0:
+                    return False
+    return True
+
+
 def parse_docx(docx_path: str) -> dict:
     abs_path = os.path.abspath(docx_path)
     if not os.path.isfile(abs_path):
@@ -986,9 +1027,7 @@ def parse_docx(docx_path: str) -> dict:
             ps_el = child.find(f"{W}pPr/{W}pStyle")
             style_id = ps_el.get(f"{W}val", "") if ps_el is not None else ""
             style_name = (style_meta.get(style_id, {}).get("name", "") if style_id else "")
-            is_cap = bool(re.search(r"caption|题注", f"{style_id} {style_name}", re.I)) or bool(
-                re.match(r"^(?:图|表)\s*[0-9A-Za-z]+[-—.][0-9A-Za-z]+", txt.strip())
-            )
+            is_cap = _is_docx_caption_p(child, txt, style_id, style_name)
             lock_kind, lock_reason = _classify_p_lock(child, allow_inline_math=True)
 
             if lvl > 0:
@@ -1465,42 +1504,42 @@ def _validate_omml_subtree(om_el, key: str):
         node, depth, parent_ns, parent_loc = stack.pop()
         node_count += 1
         if node_count > MAX_EXTRA_OMML_NODES:
-            raise ValueError(f"粘贴公式 {key} 子树节点数超过安全上限 ({MAX_EXTRA_OMML_NODES})")
+            raise _SecurityBlockedError(f"粘贴公式 {key} 子树节点数超过安全上限 ({MAX_EXTRA_OMML_NODES})")
         if depth > MAX_OMML_DEPTH:
-            raise ValueError(f"粘贴公式 {key} 嵌套深度超过安全上限 ({MAX_OMML_DEPTH})")
+            raise _SecurityBlockedError(f"粘贴公式 {key} 嵌套深度超过安全上限 ({MAX_OMML_DEPTH})")
         if _is_forbidden_xml_node(node):
-            raise ValueError(f"粘贴公式 {key} 含非法 XML 注释、处理指令或实体节点（已拦截）")
+            raise _SecurityBlockedError(f"粘贴公式 {key} 含非法 XML 注释、处理指令或实体节点（已拦截）")
         for attr_k in node.attrib:
             attr_ns, _ = _split_xml_tag(attr_k)
             if attr_ns not in _ALLOWED_OMML_ATTR_NS:
-                raise ValueError(f"粘贴公式 {key} 含禁止的属性命名空间: {attr_k}")
+                raise _SecurityBlockedError(f"粘贴公式 {key} 含禁止的属性命名空间: {attr_k}")
         ns, loc = _split_xml_tag(node.tag)
         if depth == 0:
             if ns != M_NS or loc != "oMath":
-                raise ValueError(f"粘贴公式 {key} 根节点必须为 <m:oMath>")
+                raise _SecurityBlockedError(f"粘贴公式 {key} 根节点必须为 <m:oMath>")
         elif ns == M_NS:
             if loc in ("oMathPara", "oMathParaPr"):
-                raise ValueError(f"粘贴公式 {key} 后代禁止嵌套 <m:{loc}>")
+                raise _SecurityBlockedError(f"粘贴公式 {key} 后代禁止嵌套 <m:{loc}>")
             if parent_ns == W_NS:
-                raise ValueError(f"粘贴公式 {key} 禁止在 <w:{parent_loc}> 内嵌入 <m:{loc}>")
+                raise _SecurityBlockedError(f"粘贴公式 {key} 禁止在 <w:{parent_loc}> 内嵌入 <m:{loc}>")
         elif ns == W_NS:
             if parent_ns == W_NS and parent_loc == "rPr":
                 if loc not in _SAFE_W_RPR_CHILDREN or len(node) > 0:
-                    raise ValueError(f"粘贴公式 {key} <w:rPr> 内含禁止标签: <w:{loc}>")
+                    raise _SecurityBlockedError(f"粘贴公式 {key} <w:rPr> 内含禁止标签: <w:{loc}>")
             elif parent_ns == W_NS and parent_loc == "r":
                 if loc not in ("rPr", "t"):
-                    raise ValueError(f"粘贴公式 {key} <w:r> 内仅允许 <w:rPr>/<w:t>，禁止 <w:{loc}>")
+                    raise _SecurityBlockedError(f"粘贴公式 {key} <w:r> 内仅允许 <w:rPr>/<w:t>，禁止 <w:{loc}>")
                 if loc == "t" and len(node) > 0:
-                    raise ValueError(f"粘贴公式 {key} <w:t> 禁止含子元素")
+                    raise _SecurityBlockedError(f"粘贴公式 {key} <w:t> 禁止含子元素")
             elif parent_ns == W_NS:
-                raise ValueError(f"粘贴公式 {key} 禁止在 <w:{parent_loc}> 内嵌套 <w:{loc}>")
+                raise _SecurityBlockedError(f"粘贴公式 {key} 禁止在 <w:{parent_loc}> 内嵌套 <w:{loc}>")
             else:
                 if loc not in ("rPr", "r", "t", "br", "tab"):
-                    raise ValueError(f"粘贴公式 {key} 含禁止的 WordprocessingML 标签: <w:{loc}>")
+                    raise _SecurityBlockedError(f"粘贴公式 {key} 含禁止的 WordprocessingML 标签: <w:{loc}>")
                 if loc in ("t", "br", "tab") and len(node) > 0:
-                    raise ValueError(f"粘贴公式 {key} <w:{loc}> 禁止含子元素")
+                    raise _SecurityBlockedError(f"粘贴公式 {key} <w:{loc}> 禁止含子元素")
         else:
-            raise ValueError(f"粘贴公式 {key} 含禁止的 XML 命名空间标签: {node.tag}")
+            raise _SecurityBlockedError(f"粘贴公式 {key} 含禁止的 XML 命名空间标签: {node.tag}")
         for ch in reversed(list(node)):
             stack.append((ch, depth + 1, ns, loc))
 
@@ -1720,16 +1759,16 @@ def _latex_to_omml_pandoc(latex_clean: str, display: bool, pandoc_exe: str) -> d
             detail = stderr_safe or f"退出码 {proc.returncode}"
             raise ValueError(f"Pandoc 解析 LaTeX 失败: {detail}")
         if "Could not load include file" in stderr_raw or "Could not fetch resource" in stderr_raw:
-            raise ValueError(f"Pandoc 沙箱已拦截外部文件或资源访问: {stderr_safe}")
+            raise _SecurityBlockedError(f"Pandoc 沙箱已拦截外部文件或资源访问: {stderr_safe}")
         with zipfile.ZipFile(out_docx, "r") as zin:
             if "word/document.xml" not in zin.namelist():
                 raise ValueError("Pandoc 输出缺少 word/document.xml")
             doc_root = _parse_xml_safe(_read_zip_capped(zin, "word/document.xml"))
     if doc_root.find(f".//{W}drawing") is not None or doc_root.find(f".//{W}pict") is not None:
-        raise ValueError("Pandoc 输出包含非公式图形对象（已拦截）")
+        raise _SecurityBlockedError("Pandoc 输出包含非公式图形对象（已拦截）")
     for t_el in doc_root.findall(f".//{W}t"):
         if (t_el.text or "").strip() and not any(anc.tag == f"{M}oMath" for anc in t_el.iterancestors()):
-            raise ValueError("Pandoc 输出包含脱离数学模式的非公式文本（已拦截）")
+            raise _SecurityBlockedError("Pandoc 输出包含脱离数学模式的非公式文本（已拦截）")
     oms = doc_root.findall(f".//{M}oMath")
     if not oms:
         detail = stderr_safe or "未生成有效 <m:oMath> 节点"
@@ -1737,17 +1776,244 @@ def _latex_to_omml_pandoc(latex_clean: str, display: bool, pandoc_exe: str) -> d
     return _finalize_omml_result(_combine_omaths(oms), latex_clean, display, "pandoc")
 
 
-def _mathml_to_omml_office_xsl(mathml_fallback: str, latex_clean: str, display: bool, xsl_path: str) -> dict:
+MATHML_NS = "http://www.w3.org/1998/Math/MathML"
+
+
+def _parse_safe_mathml_root(mathml_fallback: str):
     raw_bytes = mathml_fallback.strip().encode("utf-8")
+    if not raw_bytes:
+        raise ValueError("MathML 回退内容为空")
     if len(raw_bytes) > MAX_EXTRA_OMML_BYTES:
-        raise ValueError("MathML 回退内容超过 64KB 安全上限")
+        raise _SecurityBlockedError("MathML 回退内容超过 64KB 安全上限")
     upper_bytes = raw_bytes.upper()
     if b"<!DOCTYPE" in upper_bytes or b"<!ENTITY" in upper_bytes:
-        raise ValueError("MathML 含非法 DOCTYPE/ENTITY 声明（已拦截 XXE）")
+        raise _SecurityBlockedError("MathML 含非法 DOCTYPE/ENTITY 声明（已拦截 XXE）")
     try:
         mml_root = etree.fromstring(raw_bytes, parser=_EXTRA_OMML_PARSER)
     except etree.XMLSyntaxError as exc:
         raise ValueError(f"MathML 语法非法: {exc}") from exc
+    for nav in ("getprevious", "getnext"):
+        sib = getattr(mml_root, nav)()
+        while sib is not None:
+            if _is_forbidden_xml_node(sib):
+                raise _SecurityBlockedError("MathML 含非法顶层 XML 注释、处理指令或实体节点（已拦截）")
+            sib = getattr(sib, nav)()
+    ns, loc = _split_xml_tag(mml_root.tag)
+    if loc != "math" or ns not in (None, MATHML_NS):
+        raise _SecurityBlockedError(f"MathML 根节点必须为 MathML <math>，实际为 {mml_root.tag}")
+    stack = [(mml_root, 0)]
+    node_count = 0
+    while stack:
+        node, depth = stack.pop()
+        node_count += 1
+        if node_count > MAX_EXTRA_OMML_NODES:
+            raise _SecurityBlockedError(f"MathML 节点数超过安全上限 ({MAX_EXTRA_OMML_NODES})")
+        if depth > MAX_OMML_DEPTH:
+            raise _SecurityBlockedError(f"MathML 嵌套深度超过安全上限 ({MAX_OMML_DEPTH})")
+        if _is_forbidden_xml_node(node):
+            raise _SecurityBlockedError("MathML 含非法 XML 注释、处理指令或实体节点（已拦截）")
+        for ch in reversed(list(node)):
+            stack.append((ch, depth + 1))
+    return mml_root
+
+
+_MML_NARY_OPS = frozenset(_OMML_NARY_MAP.keys())
+_MML_BAR_CHARS = frozenset({"‾", "¯", "_", "―", "—", "\u0304", "\u0305"})
+_MML_ACC_CHARS = frozenset({"^", "ˆ", "\u0302", "~", "˜", "\u0303", "→", "\u20d7", ".", "˙", "\u0307", "¨", "\u0308", "\u0301", "\u0300", "\u0306", "\u030c"})
+
+
+def _mml_mk_run(text: str, *, normal: bool = False, bold: bool = False, upright: bool = False):
+    r = etree.Element(f"{M}r")
+    if normal:
+        rpr = etree.SubElement(r, f"{M}rPr")
+        etree.SubElement(rpr, f"{M}nor")
+        if bold:
+            wrpr = etree.SubElement(r, f"{W}rPr")
+            etree.SubElement(wrpr, f"{W}b")
+    elif bold or upright:
+        rpr = etree.SubElement(r, f"{M}rPr")
+        if bold and not upright:
+            etree.SubElement(rpr, f"{M}sty").set(f"{M}val", "bi")
+        elif bold:
+            etree.SubElement(rpr, f"{M}sty").set(f"{M}val", "b")
+        else:
+            etree.SubElement(rpr, f"{M}sty").set(f"{M}val", "p")
+    t = etree.SubElement(r, f"{M}t")
+    if text.startswith(" ") or text.endswith(" ") or "  " in text:
+        t.set(f"{{{XML_NS}}}space", "preserve")
+    t.text = text
+    return r
+
+
+def _mml_append_to(parent, el, depth: int):
+    if el is None:
+        return
+    if depth > MAX_OMML_DEPTH:
+        raise _SecurityBlockedError(f"MathML 嵌套深度超过安全上限 ({MAX_OMML_DEPTH})")
+    loc = _local(el.tag)
+    if loc in ("annotation", "annotation-xml", "merror"):
+        return
+    if loc == "semantics":
+        kids = [c for c in el if _local(c.tag) not in ("annotation", "annotation-xml")]
+        if kids:
+            _mml_append_to(parent, kids[0], depth + 1)
+        return
+    if loc in ("math", "mrow", "mstyle", "mpadded", "mphantom", "menclose"):
+        for ch in el:
+            _mml_append_to(parent, ch, depth + 1)
+        return
+    if loc == "mspace":
+        if el.get("width"):
+            parent.append(_mml_mk_run(" ", upright=True))
+        return
+    if loc in ("mi", "mn", "mo", "mtext", "ms"):
+        txt = "".join(el.itertext())
+        if not txt:
+            return
+        mv = (el.get("mathvariant") or "").lower()
+        is_normal = loc in ("mtext", "ms")
+        is_bold = "bold" in mv
+        is_upright = is_normal or loc in ("mn", "mo") or mv in ("normal", "bold") or (loc == "mi" and len(txt.strip()) > 1 and "italic" not in mv)
+        parent.append(_mml_mk_run(txt, normal=is_normal, bold=is_bold, upright=is_upright))
+        return
+    kids = list(el)
+    if loc == "mfrac" and len(kids) >= 2:
+        f = etree.SubElement(parent, f"{M}f")
+        if (el.get("linethickness") or "").strip() in ("0", "0px", "0pt", "0em"):
+            fpr = etree.SubElement(f, f"{M}fPr")
+            etree.SubElement(fpr, f"{M}type").set(f"{M}val", "noBar")
+        _mml_append_to(etree.SubElement(f, f"{M}num"), kids[0], depth + 1)
+        _mml_append_to(etree.SubElement(f, f"{M}den"), kids[1], depth + 1)
+        return
+    if loc == "msup" and len(kids) >= 2:
+        sup = etree.SubElement(parent, f"{M}sSup")
+        _mml_append_to(etree.SubElement(sup, f"{M}e"), kids[0], depth + 1)
+        _mml_append_to(etree.SubElement(sup, f"{M}sup"), kids[1], depth + 1)
+        return
+    if loc == "msub" and len(kids) >= 2:
+        sub = etree.SubElement(parent, f"{M}sSub")
+        _mml_append_to(etree.SubElement(sub, f"{M}e"), kids[0], depth + 1)
+        _mml_append_to(etree.SubElement(sub, f"{M}sub"), kids[1], depth + 1)
+        return
+    if loc == "msubsup" and len(kids) >= 3:
+        op_txt = "".join(kids[0].itertext()).strip()
+        if op_txt in _MML_NARY_OPS:
+            nary = etree.SubElement(parent, f"{M}nary")
+            npr = etree.SubElement(nary, f"{M}naryPr")
+            etree.SubElement(npr, f"{M}chr").set(f"{M}val", op_txt)
+            etree.SubElement(npr, f"{M}limLoc").set(f"{M}val", "subSup")
+            _mml_append_to(etree.SubElement(nary, f"{M}sub"), kids[1], depth + 1)
+            _mml_append_to(etree.SubElement(nary, f"{M}sup"), kids[2], depth + 1)
+            etree.SubElement(nary, f"{M}e")
+            return
+        ss = etree.SubElement(parent, f"{M}sSubSup")
+        _mml_append_to(etree.SubElement(ss, f"{M}e"), kids[0], depth + 1)
+        _mml_append_to(etree.SubElement(ss, f"{M}sub"), kids[1], depth + 1)
+        _mml_append_to(etree.SubElement(ss, f"{M}sup"), kids[2], depth + 1)
+        return
+    if loc == "msqrt":
+        rad = etree.SubElement(parent, f"{M}rad")
+        rpr = etree.SubElement(rad, f"{M}radPr")
+        etree.SubElement(rpr, f"{M}degHide").set(f"{M}val", "1")
+        etree.SubElement(rad, f"{M}deg")
+        e_el = etree.SubElement(rad, f"{M}e")
+        for ch in kids:
+            _mml_append_to(e_el, ch, depth + 1)
+        return
+    if loc == "mroot" and len(kids) >= 2:
+        rad = etree.SubElement(parent, f"{M}rad")
+        _mml_append_to(etree.SubElement(rad, f"{M}deg"), kids[1], depth + 1)
+        _mml_append_to(etree.SubElement(rad, f"{M}e"), kids[0], depth + 1)
+        return
+    if loc in ("mover", "munder", "munderover") and len(kids) >= 2:
+        base_txt = "".join(kids[0].itertext()).strip()
+        if base_txt in _MML_NARY_OPS:
+            nary = etree.SubElement(parent, f"{M}nary")
+            npr = etree.SubElement(nary, f"{M}naryPr")
+            etree.SubElement(npr, f"{M}chr").set(f"{M}val", base_txt)
+            etree.SubElement(npr, f"{M}limLoc").set(f"{M}val", "undOvr")
+            sub_el = etree.SubElement(nary, f"{M}sub")
+            sup_el = etree.SubElement(nary, f"{M}sup")
+            if loc == "munder":
+                etree.SubElement(npr, f"{M}supHide").set(f"{M}val", "1")
+                _mml_append_to(sub_el, kids[1], depth + 1)
+            elif loc == "mover":
+                etree.SubElement(npr, f"{M}subHide").set(f"{M}val", "1")
+                _mml_append_to(sup_el, kids[1], depth + 1)
+            elif len(kids) >= 3:
+                _mml_append_to(sub_el, kids[1], depth + 1)
+                _mml_append_to(sup_el, kids[2], depth + 1)
+            etree.SubElement(nary, f"{M}e")
+            return
+        if loc in ("mover", "munder"):
+            mark = "".join(kids[1].itertext()).strip()
+            if mark in _MML_BAR_CHARS:
+                bar = etree.SubElement(parent, f"{M}bar")
+                bpr = etree.SubElement(bar, f"{M}barPr")
+                etree.SubElement(bpr, f"{M}pos").set(f"{M}val", "top" if loc == "mover" else "bot")
+                _mml_append_to(etree.SubElement(bar, f"{M}e"), kids[0], depth + 1)
+                return
+            if loc == "mover" and mark in _MML_ACC_CHARS:
+                acc = etree.SubElement(parent, f"{M}acc")
+                apr = etree.SubElement(acc, f"{M}accPr")
+                etree.SubElement(apr, f"{M}chr").set(f"{M}val", mark)
+                _mml_append_to(etree.SubElement(acc, f"{M}e"), kids[0], depth + 1)
+                return
+            tag = "limUpp" if loc == "mover" else "limLow"
+            lim_el = etree.SubElement(parent, f"{M}{tag}")
+            _mml_append_to(etree.SubElement(lim_el, f"{M}e"), kids[0], depth + 1)
+            _mml_append_to(etree.SubElement(lim_el, f"{M}lim"), kids[1], depth + 1)
+            return
+        if len(kids) >= 3:
+            lu = etree.SubElement(parent, f"{M}limUpp")
+            ll = etree.SubElement(etree.SubElement(lu, f"{M}e"), f"{M}limLow")
+            _mml_append_to(etree.SubElement(ll, f"{M}e"), kids[0], depth + 1)
+            _mml_append_to(etree.SubElement(ll, f"{M}lim"), kids[1], depth + 1)
+            _mml_append_to(etree.SubElement(lu, f"{M}lim"), kids[2], depth + 1)
+            return
+    if loc == "mfenced":
+        def _clamp_delim(val: str, default: str) -> str:
+            s = (val if val is not None else default).strip()
+            if s == "||":
+                return "‖"
+            return s[:1]
+        d_el = etree.SubElement(parent, f"{M}d")
+        dpr = etree.SubElement(d_el, f"{M}dPr")
+        etree.SubElement(dpr, f"{M}begChr").set(f"{M}val", _clamp_delim(el.get("open"), "("))
+        etree.SubElement(dpr, f"{M}endChr").set(f"{M}val", _clamp_delim(el.get("close"), ")"))
+        e_el = etree.SubElement(d_el, f"{M}e")
+        for ch in kids:
+            _mml_append_to(e_el, ch, depth + 1)
+        return
+    if loc == "mtable":
+        m_el = etree.Element(f"{M}m")
+        for tr in kids:
+            if _local(tr.tag) not in ("mtr", "mlabeledtr"):
+                continue
+            tds = [td for td in tr if _local(td.tag) == "mtd"]
+            if not tds:
+                continue
+            mr = etree.SubElement(m_el, f"{M}mr")
+            for td in tds:
+                _mml_append_to(etree.SubElement(mr, f"{M}e"), td, depth + 1)
+        if len(m_el) > 0:
+            parent.append(m_el)
+        return
+    for ch in kids:
+        _mml_append_to(parent, ch, depth + 1)
+
+
+def _mathml_to_omml_builtin(mathml_fallback: str, latex_clean: str, display: bool) -> dict:
+    mml_root = _parse_safe_mathml_root(mathml_fallback)
+    om = etree.Element(f"{M}oMath", nsmap={"m": M_NS, "w": W_NS})
+    _mml_append_to(om, mml_root, 0)
+    if len(om) == 0:
+        raise ValueError("内置 MathML 转换结果为空")
+    return _finalize_omml_result(om, latex_clean, display, "builtin_mml")
+
+
+def _mathml_to_omml_office_xsl(mathml_fallback: str, latex_clean: str, display: bool, xsl_path: str) -> dict:
+    mml_root = _parse_safe_mathml_root(mathml_fallback)
     transform = _OFFICE_XSLT_CACHE.get(xsl_path)
     if transform is None:
         xsl_doc = etree.parse(xsl_path, parser=SAFE_XML_PARSER)
@@ -1790,26 +2056,34 @@ def latex_to_omml(latex: str, display: bool = False, mathml_fallback: str = "") 
     if pandoc_exe:
         try:
             return _latex_to_omml_pandoc(latex_clean, bool(display), pandoc_exe)
+        except _SecurityBlockedError:
+            raise
         except subprocess.TimeoutExpired:
             pandoc_err = "Pandoc 转换超时（>10s）"
         except Exception as exc:
             pandoc_err = str(exc)
 
-    xsl_path = _find_office_mml2omml_xsl()
-    xsl_err = ""
-    if xsl_path and mml_str.strip():
+    fallback_errs = []
+    if mml_str.strip():
+        xsl_path = _find_office_mml2omml_xsl()
+        if xsl_path:
+            try:
+                return _mathml_to_omml_office_xsl(mml_str, latex_clean, bool(display), xsl_path)
+            except _SecurityBlockedError:
+                raise
+            except Exception as exc:
+                fallback_errs.append(f"Office MML2OMML: {exc}")
         try:
-            return _mathml_to_omml_office_xsl(mml_str, latex_clean, bool(display), xsl_path)
+            return _mathml_to_omml_builtin(mml_str, latex_clean, bool(display))
+        except _SecurityBlockedError:
+            raise
         except Exception as exc:
-            xsl_err = str(exc)
+            fallback_errs.append(f"内置 MathML→OMML: {exc}")
 
+    fb_detail = f"；回退失败（{'；'.join(fallback_errs)}）" if fallback_errs else ""
     if pandoc_err:
-        msg = f"LaTeX 转 Word 公式失败，请检查 LaTeX 语法是否正确（{pandoc_err}）"
-        if xsl_err:
-            msg += f"；Office MML2OMML 回退失败（{xsl_err}）"
-        raise ValueError(msg)
-    detail = f"（回退失败：{xsl_err}）" if xsl_err else ""
-    raise ValueError(f"未检测到 Pandoc 且无法使用 Office MML2OMML 回退转换{detail}，请安装 Pandoc 或检查 LaTeX 语法后重试")
+        raise ValueError(f"LaTeX 转 Word 公式失败，请检查 LaTeX 语法是否正确（{pandoc_err}）{fb_detail}")
+    raise ValueError(f"未检测到 Pandoc 且未提供可用 MathML 回退{fb_detail}，请安装 Pandoc 或通过界面实时预览转换")
 
 
 INLINE_TAG_TOKEN_RE = re.compile(r"(⟦公式(\d+)⟧|⟦粘贴公式([1-9]\d?)⟧|<(/)?(b|i|sup|sub)>)")
@@ -2425,9 +2699,7 @@ def apply_spec_to_docx(docx_path: str, spec: dict, expected_hash: str = "") -> d
             ps_el = child.find(f"{W}pPr/{W}pStyle")
             sid = ps_el.get(f"{W}val", "") if ps_el is not None else ""
             sname = style_meta.get(sid, {}).get("name", "") if sid else ""
-            is_cap = bool(re.search(r"caption|题注", f"{sid} {sname}", re.I)) or bool(
-                re.match(r"^(?:图|表)\s*[0-9A-Za-z]+[-—.][0-9A-Za-z]+", txt)
-            )
+            is_cap = _is_docx_caption_p(child, txt, sid, sname)
             if lvl > 0:
                 role = f"h{min(3, lvl)}"
             elif is_cap:
